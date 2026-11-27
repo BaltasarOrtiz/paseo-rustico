@@ -1,0 +1,31 @@
+[package]
+name = "paseo-daemon"
+description = "The Paseo daemon: HTTP and WebSocket server, dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+paseo-model.workspace = true
+paseo-proto.workspace = true
+paseo-store.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = { version = "0.3", features = ["formatting"] }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
+
+[lints]
+workspace = true

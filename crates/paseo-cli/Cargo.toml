@@ -1,0 +1,28 @@
+[package]
+name = "paseo-cli"
+description = "The paseo command line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "paseo"
+path = "src/main.rs"
+
+[dependencies]
+paseo-daemon.workspace = true
+paseo-proto.workspace = true
+paseo-store.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

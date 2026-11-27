@@ -1,0 +1,168 @@
+//! The status surface.
+//!
+//! `status.server_info` is the whole capability contract. A client detects a feature once, at
+//! the connection boundary, and never re-checks per message.
+
+use serde::{Deserialize, Serialize};
+
+/// Wrapper so a status payload can sit inside a `type: "status"` session message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusMessage {
+    /// Which status this is.
+    pub payload: StatusPayload,
+}
+
+/// The status kinds a daemon pushes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StatusPayload {
+    /// The answer to a successful handshake.
+    ServerInfo(Box<ServerInfo>),
+    /// The daemon configuration changed in a way that is live-reloadable.
+    DaemonConfigChanged(DaemonConfigChanged),
+    /// The plugin catalog changed.
+    PluginCatalogChanged(EmptyPayload),
+    /// A plugin's settings changed.
+    PluginSettingsChanged(PluginSettingsChanged),
+}
+
+/// A status payload with no fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmptyPayload {}
+
+/// Emitted when a reloadable config value changed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonConfigChanged {
+    /// The sections that changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<String>,
+}
+
+/// Emitted when one plugin's settings changed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsChanged {
+    /// Which plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+}
+
+/// Feature flags a client gates on.
+///
+/// All optional, all boolean, all whole-feature. Absent means unsupported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Features(pub serde_json::Map<String, serde_json::Value>);
+
+impl Features {
+    /// Creates an empty set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Claims a feature.
+    pub fn claim(&mut self, name: &str) {
+        self.0
+            .insert(name.to_string(), serde_json::Value::Bool(true));
+    }
+
+    /// Claims a feature only when the condition holds.
+    pub fn claim_if(&mut self, name: &str, condition: bool) {
+        if condition {
+            self.claim(name);
+        }
+    }
+
+    /// Whether a feature is claimed.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+/// The capabilities block.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    /// Voice and dictation availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceCapabilities>,
+}
+
+/// Voice feature availability.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VoiceCapabilities {
+    /// Whether dictation is available.
+    pub dictation: bool,
+    /// Whether voice conversation mode is available.
+    pub voice: VoiceFeature,
+}
+
+/// A single voice feature with a reason when unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VoiceFeature {
+    /// Whether it is on.
+    pub enabled: bool,
+    /// Why it is off, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The handshake answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    /// Always `"server_info"`; kept so a payload is self-describing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The negotiated protocol version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    /// The daemon's stable identity.
+    pub server_id: String,
+    /// The machine's hostname.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// The daemon's version string.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// A coarse machine kind, for choosing defaults.
+    #[serde(default)]
+    pub machine_kind: Option<String>,
+    /// The endpoint the daemon is listening on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    /// Whether this daemon is supervised by the desktop app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_managed: Option<bool>,
+    /// Capability blocks that are not feature flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ServerCapabilities>,
+    /// Feature flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Features>,
+}
+
+impl ServerInfo {
+    /// A minimal answer for a daemon with no optional surfaces enabled.
+    #[must_use]
+    pub fn base(server_id: impl Into<String>) -> Self {
+        Self {
+            status: Some("server_info".to_string()),
+            protocol_version: Some(crate::WS_PROTOCOL_VERSION),
+            server_id: server_id.into(),
+            hostname: None,
+            version: None,
+            machine_kind: None,
+            listen: None,
+            desktop_managed: None,
+            capabilities: None,
+            features: None,
+        }
+    }
+}

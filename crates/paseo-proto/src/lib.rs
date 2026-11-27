@@ -1,0 +1,31 @@
+#![forbid(unsafe_code)]
+//! The Paseo wire protocol.
+//!
+//! Everything a client and a daemon must agree on lives here: the WebSocket envelope, the
+//! handshake, the status surface, the RPC error shape, the transport limits and the binary
+//! frame codecs.
+//!
+//! The TypeScript implementation keeps the authoritative catalog in
+//! `packages/protocol/src/messages.ts` (239 inbound and 262 outbound message types). This crate
+//! grows towards that catalog; what exists here is what the daemon currently serves. See
+//! `guidelines/03-wire-protocol.md` and `guidelines/32-parity-harness.md`.
+
+pub mod binary;
+pub mod envelope;
+pub mod hello;
+pub mod limits;
+pub mod project;
+pub mod rpc;
+pub mod session;
+pub mod status;
+
+/// The daemon's WebSocket session protocol version.
+///
+/// Independent from the relay protocol (`"1"`/`"2"`) and from the terminal worker protocol.
+pub const WS_PROTOCOL_VERSION: u32 = 1;
+
+/// Path the WebSocket upgrade must be served on. Nothing else is accepted.
+pub const WS_PATH: &str = "/ws";
+
+/// Default loopback listen address.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:6767";

@@ -1,0 +1,16 @@
+#![forbid(unsafe_code)]
+//! The Paseo daemon.
+//!
+//! One HTTP listener carries two things: the browser client and health endpoints on
+//! `/api/*`, and the protocol on the `/ws` upgrade. Auth sits between them, because
+//! `/api/health`, `/api/files/download` and `/mcp/agents` must be reachable before a session
+//! exists while everything else must not.
+//!
+//! Design and rationale: `guidelines/05-daemon-core.md`.
+
+pub mod server;
+pub mod state;
+pub mod ws;
+
+pub use server::{run, RunOptions};
+pub use state::DaemonState;

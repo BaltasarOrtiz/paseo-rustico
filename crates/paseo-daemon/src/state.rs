@@ -1,0 +1,108 @@
+//! Shared daemon state.
+
+use std::sync::Arc;
+
+use paseo_model::project::Project;
+use paseo_proto::status::{
+    Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
+};
+use paseo_store::{DaemonConfig, PaseoHome};
+use tokio::sync::RwLock;
+
+/// Everything a request handler may read.
+pub struct DaemonState {
+    /// Where state lives.
+    pub home: PaseoHome,
+    /// Effective configuration.
+    pub config: DaemonConfig,
+    /// Daemon identity.
+    pub server_id: String,
+    /// The bound listen target, as advertised to clients.
+    pub listen: String,
+    /// Daemon version.
+    pub version: String,
+    /// When this daemon started, RFC-3339.
+    pub started_at: String,
+    /// Registered projects. A registry write goes through this lock, serially.
+    pub projects: RwLock<Vec<Project>>,
+    /// The password, when one is configured. `None` means the daemon is open, which is only
+    /// acceptable on loopback.
+    pub password: Option<String>,
+}
+
+impl DaemonState {
+    /// Builds the state for a starting daemon.
+    #[must_use]
+    pub fn new(home: PaseoHome, config: DaemonConfig, listen: String) -> Arc<Self> {
+        let server_id = home.server_id().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the server id; falling back to a random one");
+            uuid::Uuid::new_v4().to_string()
+        });
+        Arc::new(Self {
+            home,
+            config,
+            server_id,
+            listen,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: now_rfc3339(),
+            projects: RwLock::new(Vec::new()),
+            password: std::env::var("PASEO_PASSWORD")
+                .ok()
+                .filter(|value| !value.is_empty()),
+        })
+    }
+
+    /// Builds the `server_info` payload this daemon advertises.
+    ///
+    /// Every claim here is a promise: a client gates on it once and stops checking. Claim only
+    /// what is implemented.
+    pub async fn server_info(&self) -> ServerInfo {
+        let mut info = ServerInfo::base(self.server_id.clone());
+        info.hostname = hostname();
+        info.version = Some(self.version.clone());
+        info.listen = Some(self.listen.clone());
+        info.desktop_managed = Some(self.config.desktop_managed);
+        info.capabilities = Some(ServerCapabilities {
+            voice: Some(VoiceCapabilities {
+                dictation: false,
+                voice: VoiceFeature {
+                    enabled: false,
+                    reason: Some("not_implemented".into()),
+                },
+            }),
+        });
+
+        let mut features = Features::new();
+        // Directory and status surface.
+        features.claim("daemonStatusRpc");
+        features.claim("daemonDiagnostics");
+        features.claim("projectList");
+        features.claim_if(
+            "relayProtectedSecurity",
+            self.config.relay.require_protected_security,
+        );
+        features.claim_if("daemonConfigReload", false);
+        features.claim_if("plugins", false);
+        features.claim_if("connectedHosts", false);
+        features.claim_if("hubRelationship", false);
+        features.claim_if("terminalCollection", false);
+        features.claim_if("agentRequestReceipts", false);
+        info.features = Some(features);
+
+        let _ = self.projects.read().await;
+        info
+    }
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|value| !value.is_empty())
+}

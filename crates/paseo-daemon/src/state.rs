@@ -33,7 +33,12 @@ pub struct DaemonState {
 impl DaemonState {
     /// Builds the state for a starting daemon.
     #[must_use]
-    pub fn new(home: PaseoHome, config: DaemonConfig, listen: String) -> Arc<Self> {
+    pub fn new(
+        home: PaseoHome,
+        config: DaemonConfig,
+        listen: String,
+        password: Option<String>,
+    ) -> Arc<Self> {
         let server_id = home.server_id().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read the server id; falling back to a random one");
             uuid::Uuid::new_v4().to_string()
@@ -46,9 +51,7 @@ impl DaemonState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: now_rfc3339(),
             projects: RwLock::new(Vec::new()),
-            password: std::env::var("PASEO_PASSWORD")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            password: password.filter(|value| !value.is_empty()),
         })
     }
 
@@ -56,7 +59,7 @@ impl DaemonState {
     ///
     /// Every claim here is a promise: a client gates on it once and stops checking. Claim only
     /// what is implemented.
-    pub async fn server_info(&self) -> ServerInfo {
+    pub fn server_info(&self) -> ServerInfo {
         let mut info = ServerInfo::base(self.server_id.clone());
         info.hostname = hostname();
         info.version = Some(self.version.clone());
@@ -88,9 +91,20 @@ impl DaemonState {
         features.claim_if("terminalCollection", false);
         features.claim_if("agentRequestReceipts", false);
         info.features = Some(features);
-
-        let _ = self.projects.read().await;
         info
+    }
+
+    /// Whether an HTTP bearer token grants access. Always true when no password is configured,
+    /// which `run` only allows on loopback.
+    #[must_use]
+    pub fn authorizes_bearer(&self, token: Option<&str>) -> bool {
+        match (self.password.as_deref(), token) {
+            (None, _) => true,
+            (Some(expected), Some(token)) => {
+                crate::ws::constant_time_eq(token.as_bytes(), expected.as_bytes())
+            }
+            (Some(_), None) => false,
+        }
     }
 }
 

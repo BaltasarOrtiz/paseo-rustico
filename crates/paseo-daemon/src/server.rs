@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::State;
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use paseo_model::project::Project;
@@ -21,6 +22,8 @@ pub struct RunOptions {
     pub config: DaemonConfig,
     /// Listen override from the command line, which wins over everything.
     pub listen: Option<String>,
+    /// The daemon password, when one is configured. Required unless the daemon binds loopback.
+    pub password: Option<String>,
 }
 
 /// Starts the daemon and serves until shutdown.
@@ -38,10 +41,24 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         );
     }
 
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
-    let bound = listener.local_addr()?.to_string();
+    let password = options.password.filter(|value| !value.is_empty());
 
-    let state = DaemonState::new(options.home.clone(), options.config, bound.clone());
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    let local = listener.local_addr()?;
+    if password.is_none() && !local.ip().is_loopback() {
+        anyhow::bail!(
+            "refusing to listen on {local} without a password: set PASEO_PASSWORD or bind a \
+             loopback address"
+        );
+    }
+    let bound = local.to_string();
+
+    let state = DaemonState::new(
+        options.home.clone(),
+        options.config,
+        bound.clone(),
+        password,
+    );
     load_projects(&state).await;
 
     let record = PidRecord {
@@ -72,10 +89,12 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await;
 
-    PidRecord::remove(&state.home.pid_path())?;
+    // Report the serve failure first; a pid cleanup failure must not hide it.
+    let cleanup = PidRecord::remove(&state.home.pid_path());
     tracing::info!("daemon stopped");
 
-    result.map_err(Into::into)
+    result?;
+    cleanup.map_err(Into::into)
 }
 
 async fn load_projects(state: &Arc<DaemonState>) {
@@ -107,22 +126,63 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
-async fn status(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
-    Json(
-        serde_json::to_value(state.server_info().await).unwrap_or_else(
-            |_| serde_json::json!({ "status": "server_info", "serverId": state.server_id }),
-        ),
-    )
+/// `/api/status` sits behind the bearer token whenever a password is configured. `/api/health`
+/// does not, on purpose: it must answer before any session exists.
+async fn status(State(state): State<Arc<DaemonState>>, headers: HeaderMap) -> Response {
+    if !state.authorizes_bearer(bearer_token(&headers)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    Json(serde_json::to_value(state.server_info()).unwrap_or_else(
+        |_| serde_json::json!({ "status": "server_info", "serverId": state.server_id }),
+    ))
+    .into_response()
+}
+
+/// Reads the token from `Authorization: Bearer <token>`. The scheme is case-insensitive, as in
+/// RFC 9110; surrounding whitespace is ignored.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|token| !token.is_empty())
 }
 
 async fn ws_upgrade(
-    ws: WebSocketUpgrade,
+    upgrade: WebSocketUpgrade,
     State(state): State<Arc<DaemonState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| ws::handle(socket, state))
+    ws::configure(upgrade).on_upgrade(move |socket| ws::handle(socket, state))
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot listen for SIGTERM");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutdown requested");
 }

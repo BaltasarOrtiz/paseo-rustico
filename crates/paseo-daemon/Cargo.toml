@@ -21,6 +21,8 @@ thiserror.workspace = true
 time = { version = "0.3", features = ["formatting"] }
 tokio.workspace = true
 tracing.workspace = true
+# The same version axum already links; used only to recognize a size-limit read error.
+tungstenite = { version = "0.29", default-features = false }
 uuid.workspace = true
 
 [dev-dependencies]

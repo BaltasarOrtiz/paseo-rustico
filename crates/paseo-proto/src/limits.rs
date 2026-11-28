@@ -42,6 +42,4 @@ pub enum CloseCode {
     InvalidHello = 4002,
     /// The client's protocol version is not supported.
     IncompatibleProtocol = 4003,
-    /// Authentication failed.
-    Unauthorized = 4401,
 }

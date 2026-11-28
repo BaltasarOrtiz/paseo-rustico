@@ -7,6 +7,10 @@
 //! daemon serves today and passes everything else through untouched as
 //! [`SessionMessage::Unrecognized`], so an unknown message is never silently mis-parsed as a
 //! known one.
+//!
+//! The reverse also matters: a message whose `type` is modelled but whose body does not match
+//! the model lands in `Unrecognized` too, because the enum is untagged. Use
+//! [`SessionMessage::is_malformed_known`] to tell it apart from a genuinely unknown type.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +46,16 @@ pub enum KnownMessage {
     ProjectListResponse(ProjectListResponse),
 }
 
+impl KnownMessage {
+    /// Every `type` discriminator this crate models.
+    pub const TYPES: &'static [&'static str] = &[
+        "status",
+        "rpc_error",
+        "project.list.request",
+        "project.list.response",
+    ];
+}
+
 impl SessionMessage {
     /// Wraps a `status.server_info` payload.
     #[must_use]
@@ -72,6 +86,25 @@ impl SessionMessage {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown"),
         }
+    }
+
+    /// Whether this is a modelled `type` whose body failed to match its model.
+    #[must_use]
+    pub fn is_malformed_known(&self) -> bool {
+        matches!(self, Self::Unrecognized(_)) && KnownMessage::TYPES.contains(&self.message_type())
+    }
+
+    /// Whether this message expects an answer: it is named as a request (`*.request`,
+    /// `*_request`, `*/request`) or carries a top-level `requestId`.
+    ///
+    /// Anything else is an event, and the daemon never answers an event.
+    #[must_use]
+    pub fn is_request(&self) -> bool {
+        let message_type = self.message_type();
+        self.request_id().is_some()
+            || message_type.ends_with(".request")
+            || message_type.ends_with("_request")
+            || message_type.ends_with("/request")
     }
 
     /// The request id a request carries at its top level, if any.
@@ -140,6 +173,37 @@ mod tests {
             SessionMessage::Known(KnownMessage::ProjectListRequest(_))
         ));
         assert_eq!(message.request_id(), Some("r1"));
+    }
+
+    #[test]
+    fn malformed_known_message_is_distinguished_from_unknown() {
+        let malformed = SessionMessage::from_value(serde_json::json!({
+            "type": "project.list.request",
+            "requestId": "r1",
+            "includeArchived": "yes"
+        }))
+        .unwrap();
+        assert!(matches!(malformed, SessionMessage::Unrecognized(_)));
+        assert!(malformed.is_malformed_known());
+
+        let unknown =
+            SessionMessage::from_value(serde_json::json!({ "type": "agent.list.request" }))
+                .unwrap();
+        assert!(!unknown.is_malformed_known());
+    }
+
+    #[test]
+    fn requests_and_events_are_told_apart() {
+        let request = |value| SessionMessage::from_value(value).unwrap().is_request();
+        assert!(request(serde_json::json!({ "type": "agent.list.request" })));
+        assert!(request(
+            serde_json::json!({ "type": "open_project_request" })
+        ));
+        assert!(request(
+            serde_json::json!({ "type": "schedule/create" , "requestId": "r" })
+        ));
+        assert!(!request(serde_json::json!({ "type": "pong" })));
+        assert!(!request(serde_json::json!({ "type": "agent_update" })));
     }
 
     #[test]

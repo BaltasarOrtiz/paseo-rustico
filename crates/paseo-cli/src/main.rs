@@ -81,6 +81,9 @@ async fn run() -> anyhow::Result<()> {
                     home,
                     config,
                     listen,
+                    password: std::env::var("PASEO_PASSWORD")
+                        .ok()
+                        .filter(|value| !value.is_empty()),
                 })
                 .await
             }

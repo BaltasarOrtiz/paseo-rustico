@@ -6,14 +6,20 @@
 //! 2. protocol version and credentials validated, or `hello.rejected` then `4002`/`4003`;
 //! 3. `status.server_info` sent;
 //! 4. request/response and event traffic until the socket closes or liveness fails.
+//!
+//! Liveness uses transport-level WebSocket pings. The envelope has no outbound `ping`, so the
+//! daemon never sends one as a protocol message. A message larger than
+//! [`MAX_WEBSOCKET_MESSAGE_BYTES`] closes the socket with `1009`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use paseo_proto::envelope::{InboundFrame, OutboundFrame, SessionFrame};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use paseo_proto::envelope::{InboundFrame, OutboundFrame};
 use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
-use paseo_proto::limits::{CloseCode, HELLO_TIMEOUT_MS, LIVENESS_MAX_MISSES, LIVENESS_PING_MS};
+use paseo_proto::limits::{
+    CloseCode, HELLO_TIMEOUT_MS, LIVENESS_MAX_MISSES, LIVENESS_PING_MS, MAX_WEBSOCKET_MESSAGE_BYTES,
+};
 use paseo_proto::project::ProjectListResponse;
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, SessionMessage};
@@ -84,7 +90,7 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         "socket accepted"
     );
 
-    let info = state.server_info().await;
+    let info = state.server_info();
     if !send(&mut socket, &SessionMessage::server_info(info).into()).await {
         return;
     }
@@ -98,7 +104,11 @@ fn authenticate(state: &DaemonState, hello: &Hello) -> Result<(), RejectReason> 
     };
     match hello.auth.as_ref() {
         None => Err(RejectReason::PasswordRequired),
-        Some(paseo_proto::hello::Auth::Password { password }) if password == expected => Ok(()),
+        Some(paseo_proto::hello::Auth::Password { password })
+            if constant_time_eq(password.as_bytes(), expected.as_bytes()) =>
+        {
+            Ok(())
+        }
         Some(_) => Err(RejectReason::IncorrectPassword),
     }
 }
@@ -108,7 +118,13 @@ async fn wait_for_hello(socket: &mut WebSocket) -> Result<Hello, HandshakeFailur
         let message = match socket.recv().await {
             Some(Ok(message)) => message,
             Some(Err(error)) => {
-                tracing::debug!(%error, "socket failed during the handshake");
+                if is_message_too_large(error) {
+                    return Err(HandshakeFailure::Close(
+                        CloseCode::TooLarge,
+                        "message too large",
+                    ));
+                }
+                tracing::debug!("socket failed during the handshake");
                 return Err(HandshakeFailure::Close(
                     CloseCode::InvalidHello,
                     "read failed",
@@ -151,21 +167,29 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
                     }
                 }
                 awaiting_pong = true;
-                let ping = OutboundFrame::Session(SessionFrame {
-                    message: SessionMessage::Unrecognized(serde_json::json!({ "type": "ping" })),
-                });
-                if !send(socket, &ping).await {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }
             incoming = socket.recv() => {
-                let Some(Ok(message)) = incoming else { break };
+                let message = match incoming {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        if is_message_too_large(error) {
+                            tracing::info!("message exceeded the size limit; closing the socket");
+                            close(socket, CloseCode::TooLarge, "message too large").await;
+                            return;
+                        }
+                        break;
+                    }
+                    None => break,
+                };
                 awaiting_pong = false;
                 misses = 0;
 
                 match message {
                     Message::Text(text) => {
-                        if handle_text(socket, &state, text.as_str()).await.is_err() {
+                        if !handle_text(socket, &state, text.as_str()).await {
                             break;
                         }
                     }
@@ -184,38 +208,29 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     close(socket, CloseCode::Normal, "closing").await;
 }
 
-async fn handle_text(
-    socket: &mut WebSocket,
-    state: &Arc<DaemonState>,
-    text: &str,
-) -> Result<(), ()> {
+/// Handles one text frame. Returns `false` when the socket can no longer be written.
+async fn handle_text(socket: &mut WebSocket, state: &Arc<DaemonState>, text: &str) -> bool {
     let frame = match InboundFrame::from_json(text) {
         Ok(frame) => frame,
         Err(error) => {
-            tracing::debug!(%error, "unparsable frame");
-            return Err(());
+            // One bad frame is the sender's problem, not a reason to drop the whole session.
+            tracing::debug!(%error, "ignoring an unparsable frame");
+            return true;
         }
     };
 
     match frame {
-        InboundFrame::Ping => send(socket, &OutboundFrame::Pong)
-            .await
-            .then_some(())
-            .ok_or(()),
-        InboundFrame::RecordingState(_) | InboundFrame::TunnelHello(_) => Ok(()),
+        InboundFrame::Ping => send(socket, &OutboundFrame::Pong).await,
+        InboundFrame::RecordingState(_) | InboundFrame::TunnelHello(_) => true,
         InboundFrame::Hello(_) => {
             // A second hello is a protocol violation.
             tracing::debug!("ignoring a repeated hello");
-            Ok(())
+            true
         }
-        InboundFrame::Session(frame) => {
-            if let Some(response) = dispatch(state, &frame.message).await {
-                if !send(socket, &response.into()).await {
-                    return Err(());
-                }
-            }
-            Ok(())
-        }
+        InboundFrame::Session(frame) => match dispatch(state, &frame.message).await {
+            Some(response) => send(socket, &response.into()).await,
+            None => true,
+        },
     }
 }
 
@@ -236,6 +251,25 @@ async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<
                 serde_json::json!({ "type": "pong" }),
             ))
         }
+        // Only a malformed request is answered; a malformed event is still an event.
+        other if other.is_malformed_known() && other.is_request() => {
+            let message_type = other.message_type().to_string();
+            let request_id = other.request_id().unwrap_or_default().to_string();
+            tracing::debug!(%message_type, "malformed request");
+            Some(SessionMessage::rpc_error(
+                RpcError::new(
+                    request_id,
+                    codes::INVALID_REQUEST,
+                    format!("{message_type} does not match its schema"),
+                )
+                .with_request_type(message_type),
+            ))
+        }
+        other if !other.is_request() => {
+            // Events from the client get no answer.
+            tracing::debug!(message_type = %other.message_type(), "ignoring a client event");
+            None
+        }
         other => {
             let message_type = other.message_type().to_string();
             let request_id = other.request_id().unwrap_or_default().to_string();
@@ -250,6 +284,39 @@ async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<
             ))
         }
     }
+}
+
+/// Whether a read failed because the message exceeded the configured size limit.
+fn is_message_too_large(error: axum::Error) -> bool {
+    use tungstenite::error::{CapacityError, Error};
+
+    matches!(
+        error.into_inner().downcast_ref::<Error>(),
+        Some(Error::Capacity(CapacityError::MessageTooLong { .. }))
+    )
+}
+
+/// Compares two secrets without an early exit on the first differing byte.
+///
+/// The length is not hidden: inputs of different lengths still take time proportional to the
+/// longer one, but they always compare unequal.
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let len = left.len().max(right.len());
+    let mut diff = u8::from(left.len() != right.len());
+    for index in 0..len {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Applies the contract size limits to an upgrade. The transport defaults (64 MiB per message,
+/// 16 MiB per frame) are smaller than the contract and would reject valid messages.
+pub(crate) fn configure(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
+    upgrade
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
 }
 
 async fn send(socket: &mut WebSocket, frame: &OutboundFrame) -> bool {
@@ -269,4 +336,18 @@ async fn close(socket: &mut WebSocket, code: CloseCode, reason: &'static str) {
         reason: reason.into(),
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"s3cret", b"s3cret"));
+        assert!(!constant_time_eq(b"s3cret", b"s3creT"));
+        assert!(!constant_time_eq(b"s3cret", b"s3cret!"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
 }

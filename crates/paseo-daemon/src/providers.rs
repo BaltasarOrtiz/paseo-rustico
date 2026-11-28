@@ -16,6 +16,28 @@ pub const CLAUDE_MODES: [&str; 4] = ["plan", "default", "acceptEdits", "bypassPe
 /// The mode a new Claude agent starts in: every tool that needs permission asks.
 pub const CLAUDE_DEFAULT_MODE: &str = "default";
 
+/// The thinking levels Claude Code takes, in the order the composer lists them, with the label it
+/// shows and whether it is the model's default.
+///
+/// One source of truth: the providers snapshot offers these and `set_agent_thinking_request`
+/// accepts exactly these.
+pub const CLAUDE_THINKING_LEVELS: [(&str, &str, bool); 5] = [
+    ("low", "Low", false),
+    ("medium", "Medium", true),
+    ("high", "High", false),
+    ("xhigh", "Extra High", false),
+    ("max", "Max", false),
+];
+
+/// The ids of [`CLAUDE_THINKING_LEVELS`], for validating a request and for writing the error that
+/// lists what is accepted.
+pub fn claude_thinking_option_ids() -> Vec<&'static str> {
+    CLAUDE_THINKING_LEVELS
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect()
+}
+
 /// Finds the `claude` executable: the configured path if there is one, else the first match on
 /// `PATH`. `None` when it is not there.
 #[must_use]
@@ -59,11 +81,14 @@ pub fn claude_modes() -> Vec<ProviderMode> {
 }
 
 fn model(id: &str, label: &str, is_default: bool) -> ProviderModel {
-    let option = |id: &str, label: &str, is_default: bool| ThinkingOption {
-        id: id.to_string(),
-        label: label.to_string(),
-        is_default,
-    };
+    let thinking_options = CLAUDE_THINKING_LEVELS
+        .iter()
+        .map(|(option_id, option_label, option_default)| ThinkingOption {
+            id: (*option_id).to_string(),
+            label: (*option_label).to_string(),
+            is_default: *option_default,
+        })
+        .collect();
     ProviderModel {
         provider: CLAUDE.to_string(),
         id: id.to_string(),
@@ -71,13 +96,7 @@ fn model(id: &str, label: &str, is_default: bool) -> ProviderModel {
         description: label.to_string(),
         is_default,
         context_window_max_tokens: 1_000_000,
-        thinking_options: vec![
-            option("low", "Low", false),
-            option("medium", "Medium", true),
-            option("high", "High", false),
-            option("xhigh", "Extra High", false),
-            option("max", "Max", false),
-        ],
+        thinking_options,
         default_thinking_option_id: "medium".to_string(),
     }
 }

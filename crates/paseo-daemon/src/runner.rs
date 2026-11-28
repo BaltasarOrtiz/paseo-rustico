@@ -226,6 +226,16 @@ fn claude_args(agent: &StoredAgent) -> Vec<String> {
     {
         args.push(format!("--model={model}"));
     }
+    // A recorded thinking level becomes the effort of this session. Without one, Claude Code keeps
+    // its own default, which is what upstream does too.
+    if let Some(thinking) = agent
+        .config
+        .thinking_option_id
+        .as_deref()
+        .filter(|option| !option.is_empty())
+    {
+        args.push(format!("--effort={thinking}"));
+    }
     if let Some(persistence) = &agent.persistence {
         args.push(format!("--resume={}", persistence.session_id));
     }

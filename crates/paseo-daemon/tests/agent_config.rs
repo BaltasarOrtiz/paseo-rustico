@@ -418,3 +418,214 @@ async fn claude_agents_advertise_the_modes_the_composer_offers() {
         .collect();
     assert_eq!(modes, listed, "directory = {directory}");
 }
+
+async fn set_thinking(ws: &mut Ws, agent_id: &str, thinking_option_id: Value) -> Value {
+    ask(
+        ws,
+        json!({
+            "type": "set_agent_thinking_request",
+            "requestId": "think-1",
+            "agentId": agent_id,
+            "thinkingOptionId": thinking_option_id
+        }),
+    )
+    .await
+}
+
+/// Starts a turn and waits for the command line it ran with, the `expected` one of the transcript.
+async fn next_turn_args(ws: &mut Ws, agent_id: &str, expected: usize) -> String {
+    let sent = ask(
+        ws,
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": "send-1",
+            "agentId": agent_id,
+            "text": "!args"
+        }),
+    )
+    .await;
+    assert_eq!(sent["payload"]["accepted"], true, "reply = {sent}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = ask(
+            ws,
+            json!({ "type": "fetch_agent_timeline_request", "requestId": "tl",
+                    "agentId": agent_id, "direction": "tail", "limit": 0 }),
+        )
+        .await;
+        let texts: Vec<String> = reply["payload"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry["item"]["type"] == "assistant_message")
+            .map(|entry| {
+                entry["item"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        let reported: Vec<&str> = texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| text.starts_with("args: "))
+            .collect();
+        if let Some(args) = reported.get(expected - 1) {
+            return (*args).to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn never answered: {texts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn set_agent_thinking_updates_the_record_and_the_snapshot() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = set_thinking(&mut ws, &agent_id, json!("high")).await;
+
+    assert_eq!(
+        reply["type"], "set_agent_thinking_response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["requestId"], "think-1");
+    assert_eq!(reply["payload"]["agentId"], agent_id.as_str());
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(reply["payload"]["error"], Value::Null, "reply = {reply}");
+    assert!(
+        reply["payload"].get("notice").is_none(),
+        "no turn is running, so there is nothing to defer: {reply}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["thinkingOptionId"], "high", "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"]["thinkingOptionId"], "high",
+        "record = {record}"
+    );
+}
+
+#[tokio::test]
+async fn set_agent_thinking_with_null_clears_the_option() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    assert_eq!(
+        set_thinking(&mut ws, &agent_id, json!("max")).await["payload"]["accepted"],
+        true
+    );
+    let reply = set_thinking(&mut ws, &agent_id, Value::Null).await;
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(reply["payload"]["error"], Value::Null, "reply = {reply}");
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["thinkingOptionId"], Value::Null, "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"].get("thinkingOptionId"),
+        None,
+        "record = {record}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_thinking_option_is_rejected_and_changes_nothing() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = set_thinking(&mut ws, &agent_id, json!("extreme")).await;
+
+    assert_eq!(
+        reply["type"], "set_agent_thinking_response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["error"],
+        "Invalid thinking option 'extreme' for Claude provider. Valid options: low, medium, high, \
+         xhigh, max",
+        "reply = {reply}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["thinkingOptionId"], Value::Null, "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"].get("thinkingOptionId"),
+        None,
+        "record = {record}"
+    );
+}
+
+#[tokio::test]
+async fn a_thinking_change_during_a_turn_says_it_applies_next_turn() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let sent = ask(
+        &mut ws,
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": "send-1",
+            "agentId": agent_id,
+            "text": "!slow"
+        }),
+    )
+    .await;
+    assert_eq!(sent["payload"]["accepted"], true, "reply = {sent}");
+
+    let reply = set_thinking(&mut ws, &agent_id, json!("high")).await;
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["notice"],
+        json!({ "type": "warning", "message": "Thinking level applies next turn" }),
+        "reply = {reply}"
+    );
+
+    let cancelled = ask(
+        &mut ws,
+        json!({
+            "type": "cancel_agent_request",
+            "requestId": "cancel-1",
+            "agentId": agent_id
+        }),
+    )
+    .await;
+    assert_eq!(
+        cancelled["type"], "cancel_agent_response",
+        "reply = {cancelled}"
+    );
+}
+
+#[tokio::test]
+async fn the_next_turn_runs_with_the_chosen_effort() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    assert_eq!(
+        set_thinking(&mut ws, &agent_id, json!("high")).await["payload"]["accepted"],
+        true
+    );
+
+    let args = next_turn_args(&mut ws, &agent_id, 1).await;
+    assert!(args.contains("--effort=high"), "args = {args}");
+
+    // A cleared option leaves Claude Code's own default alone.
+    assert_eq!(
+        set_thinking(&mut ws, &agent_id, Value::Null).await["payload"]["accepted"],
+        true
+    );
+    let args = next_turn_args(&mut ws, &agent_id, 2).await;
+    assert!(!args.contains("--effort"), "args = {args}");
+}

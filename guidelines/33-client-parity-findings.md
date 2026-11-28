@@ -1569,3 +1569,52 @@ Advisories:
 uncommitted diff with typed hunks, the base comparison against `HEAD`, the refusal of `all`, the missing
 ref, the refusal of a directory outside every workspace, and — through the client's own
 `observeCheckoutDiff` — the stream's first payload and its release.
+
+### M12 File subscriptions and the label list (`odd/tasks/client-parity-m12-file-and-labels.md`)
+
+The two last pieces of the changes-panel family. 338 tests green (318 before, 20 new).
+
+#### `fs.file.subscribe`
+
+- A subscription carries a file's **version**, never its bytes: `ready {size, modifiedAt, revision, kind,
+  mimeType}`, `missing`, or `error`. Reading content is `file_explorer_request`, which is still not
+  served, so what the confinement protects is a file's existence, size and timestamp.
+- The path is client input that reaches the filesystem, so it is confined three times: the `cwd` must
+  anchor to a registered workspace (`git::anchor`), the path may not be absolute, prefixed or contain
+  `..` (refused before the filesystem is touched), and an existing target must canonicalize to somewhere
+  under the anchored directory, which refuses a symlink that leads out. Every refusal is a version
+  `error` with upstream's `Access outside of workspace is not allowed`, never an `rpc_error`.
+- The id is the client's or `file-<uuid>`; the answer's `initial` is the baseline. The stream is polled
+  once a second per socket and pushes `fs.file.update` when the version changes, a file appearing or
+  disappearing included. Unlike the diff stream, `fs.file.unsubscribe.request` carries a `requestId`, so
+  it is answered, an unknown id included.
+- `revision` is `<size>:<mtime nanoseconds>`. Upstream prefixes `dev:ino`, which `std` cannot read
+  portably without `unsafe`.
+
+#### `workspace.label.list`
+
+- The handoff said labels come from the workspace records. Half true: a record holds label **names**
+  only; the colors live in a separate catalog, `PASEO_HOME/projects/workspace-labels.json`, an array of
+  `{name, color}`. That file is what is served. An entry whose color is not one of the ten is dropped,
+  and a missing or corrupt file is an empty catalog. A name a record carries but the catalog lacks is not
+  invented: a color would be a guess.
+- `sync` is `{mode: "snapshot", generation, headSeq: 0, removals: []}`. No label mutation is served, so
+  nothing changes and the sequence cannot advance. A `subscribe` request is answered with its
+  `subscriptionId` echoed (the real client sends `legacy:<uuid>`) and **no stream is registered**, because
+  there is nothing to push.
+
+Advisories:
+
+1. Nothing creates, renames, recolors or deletes a label (`workspace.label.assignment.set`, `.update`,
+   `.delete`, `.delete.inspect`), so the catalog is whatever file an operator wrote.
+2. `fs.file.write`, `file_explorer_request` and the `fs.entry.*` family are not served: a file can be
+   watched but not read or edited through the protocol.
+3. The symlink-out refusal is implemented and reasoned but not exercised by a test, because creating a
+   symlink on Windows needs a privilege the test machine may not grant.
+4. The file stream costs one `stat` (plus an 8 KiB sniff for non-images) per subscription per second.
+
+#### Probe evidence
+
+`parity-probe-files.mjs` passed against a daemon with the fake `claude`: a ready file, a change pushed to
+the subscriber, a deleted file reported `missing`, a climbing path, an absolute path and a foreign
+directory each refused, the label list answering a snapshot, and `observeWorkspaceLabels` becoming ready.

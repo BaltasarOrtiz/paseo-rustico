@@ -11,9 +11,11 @@
 pub mod agent_config;
 pub mod attention;
 pub mod checkout;
+pub mod files;
 pub mod git;
 pub mod history;
 pub mod instant;
+pub mod labels;
 pub mod lifecycle;
 pub mod patch;
 pub mod permissions;

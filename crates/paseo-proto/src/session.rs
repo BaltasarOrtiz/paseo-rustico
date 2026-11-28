@@ -34,6 +34,11 @@ use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
 };
+use crate::files::{
+    FileSubscribeRequest, FileSubscribeResponse, FileUnsubscribeRequest, FileUnsubscribeResponse,
+    FileUpdate,
+};
+use crate::labels::{WorkspaceLabelListRequest, WorkspaceLabelListResponse};
 use crate::lifecycle::{
     AgentArchivedMessage, AgentDeletedMessage, ArchiveAgentRequest, CancelAgentRequest,
     CancelAgentResponse, CreateAgentRequest, DeleteAgentRequest, SendAgentMessageRequest,
@@ -240,6 +245,27 @@ pub enum KnownMessage {
     /// A diff stream's payload changed.
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
+    /// Watch one workspace file's version.
+    #[serde(rename = "fs.file.subscribe.request")]
+    FileSubscribeRequest(FileSubscribeRequest),
+    /// The answer to [`KnownMessage::FileSubscribeRequest`].
+    #[serde(rename = "fs.file.subscribe.response")]
+    FileSubscribeResponse(Box<FileSubscribeResponse>),
+    /// Release a file stream.
+    #[serde(rename = "fs.file.unsubscribe.request")]
+    FileUnsubscribeRequest(FileUnsubscribeRequest),
+    /// The answer to [`KnownMessage::FileUnsubscribeRequest`].
+    #[serde(rename = "fs.file.unsubscribe.response")]
+    FileUnsubscribeResponse(FileUnsubscribeResponse),
+    /// A watched file's version changed.
+    #[serde(rename = "fs.file.update")]
+    FileUpdate(Box<FileUpdate>),
+    /// Read the workspace label catalog.
+    #[serde(rename = "workspace.label.list.request")]
+    WorkspaceLabelListRequest(WorkspaceLabelListRequest),
+    /// The answer to [`KnownMessage::WorkspaceLabelListRequest`].
+    #[serde(rename = "workspace.label.list.response")]
+    WorkspaceLabelListResponse(Box<WorkspaceLabelListResponse>),
 }
 
 impl KnownMessage {
@@ -303,6 +329,13 @@ impl KnownMessage {
         "subscribe_checkout_diff_response",
         "unsubscribe_checkout_diff_request",
         "checkout_diff_update",
+        "fs.file.subscribe.request",
+        "fs.file.subscribe.response",
+        "fs.file.unsubscribe.request",
+        "fs.file.unsubscribe.response",
+        "fs.file.update",
+        "workspace.label.list.request",
+        "workspace.label.list.response",
     ];
 }
 
@@ -428,6 +461,13 @@ impl SessionMessage {
                     "unsubscribe_checkout_diff_request"
                 }
                 KnownMessage::CheckoutDiffUpdate(_) => "checkout_diff_update",
+                KnownMessage::FileSubscribeRequest(_) => "fs.file.subscribe.request",
+                KnownMessage::FileSubscribeResponse(_) => "fs.file.subscribe.response",
+                KnownMessage::FileUnsubscribeRequest(_) => "fs.file.unsubscribe.request",
+                KnownMessage::FileUnsubscribeResponse(_) => "fs.file.unsubscribe.response",
+                KnownMessage::FileUpdate(_) => "fs.file.update",
+                KnownMessage::WorkspaceLabelListRequest(_) => "workspace.label.list.request",
+                KnownMessage::WorkspaceLabelListResponse(_) => "workspace.label.list.response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -527,6 +567,15 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::FileSubscribeRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::FileUnsubscribeRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,

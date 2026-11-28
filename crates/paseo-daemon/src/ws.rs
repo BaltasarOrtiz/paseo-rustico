@@ -44,7 +44,7 @@ use paseo_proto::timeline::{
 
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
-use crate::{agent_config, checkout, lifecycle, permissions, providers, removal};
+use crate::{agent_config, checkout, files, labels, lifecycle, permissions, providers, removal};
 use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
@@ -272,9 +272,18 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut diff_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     diff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut file_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
+    file_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = file_ticker.tick(), if !subscriptions.files.is_empty() => {
+                // Files change under the daemon's feet, and there is no watcher to say so.
+                let updates = file_updates(&state, &mut subscriptions.files).await;
+                if !send_all(socket, updates).await {
+                    break;
+                }
+            }
             _ = diff_ticker.tick(), if !subscriptions.checkout_diffs.is_empty() => {
                 // git's state lives outside this daemon, so a watched comparison is recomputed
                 // rather than watched on disk.
@@ -362,6 +371,18 @@ struct SocketState {
     timelines: HashMap<String, WatchedTimeline>,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
     checkout_diffs: HashMap<String, WatchedDiff>,
+    /// Set by `fs.file.subscribe.request`, keyed by subscription id.
+    files: HashMap<String, WatchedFile>,
+}
+
+/// One file stream a socket watches, and the version it was last told.
+struct WatchedFile {
+    /// The directory the app asked about.
+    cwd: String,
+    /// The file, relative to `cwd`.
+    path: String,
+    /// What the socket already knows, so an unchanged file pushes nothing.
+    last: paseo_proto::files::FileVersion,
 }
 
 /// One diff stream a socket watches, and the payload it was last sent for it.
@@ -666,6 +687,15 @@ async fn dispatch(
                 .checkout_diffs
                 .remove(&request.subscription_id);
             None
+        }
+        SessionMessage::Known(KnownMessage::FileSubscribeRequest(request)) => {
+            Some(subscribe_file(state, request, subscriptions).await)
+        }
+        SessionMessage::Known(KnownMessage::FileUnsubscribeRequest(request)) => {
+            Some(unsubscribe_file(request, subscriptions))
+        }
+        SessionMessage::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
+            Some(labels::list(state, request).await)
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
         other => unanswered(other),
@@ -1438,6 +1468,96 @@ async fn subscribe_checkout_diff(
     SessionMessage::Known(KnownMessage::SubscribeCheckoutDiffResponse(Box::new(
         paseo_proto::checkout::SubscribeCheckoutDiffResponse { payload },
     )))
+}
+
+/// Reads a file's version off the async threads.
+async fn read_file_version(
+    state: &Arc<DaemonState>,
+    cwd: &str,
+    path: &str,
+) -> paseo_proto::files::FileVersion {
+    let workspaces = state.workspaces.read().await.clone();
+    let (cwd_owned, path_owned) = (cwd.to_string(), path.to_string());
+    tokio::task::spawn_blocking(move || files::version(&workspaces, &cwd_owned, &path_owned))
+        .await
+        .unwrap_or_else(|_| paseo_proto::files::FileVersion::Error {
+            cwd: cwd.to_string(),
+            path: path.to_string(),
+            error: "The file could not be read".to_string(),
+        })
+}
+
+/// Registers a file stream for this socket and answers with the file's current version.
+///
+/// The version the answer carries is the baseline, so the first tick cannot repeat it.
+async fn subscribe_file(
+    state: &Arc<DaemonState>,
+    request: &paseo_proto::files::FileSubscribeRequest,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let subscription_id = request
+        .subscription_id
+        .clone()
+        .unwrap_or_else(|| format!("file-{}", uuid::Uuid::new_v4()));
+    let initial = read_file_version(state, &request.cwd, &request.path).await;
+    subscriptions.files.insert(
+        subscription_id.clone(),
+        WatchedFile {
+            cwd: request.cwd.clone(),
+            path: request.path.clone(),
+            last: initial.clone(),
+        },
+    );
+    SessionMessage::Known(KnownMessage::FileSubscribeResponse(Box::new(
+        paseo_proto::files::FileSubscribeResponse {
+            payload: paseo_proto::files::FileSubscribePayload {
+                subscription_id,
+                initial,
+                request_id: request.request_id.clone(),
+            },
+        },
+    )))
+}
+
+/// Releases a file stream. Unlike the diff stream this request carries an id, so even an unknown
+/// subscription is answered.
+fn unsubscribe_file(
+    request: &paseo_proto::files::FileUnsubscribeRequest,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    subscriptions.files.remove(&request.subscription_id);
+    SessionMessage::Known(KnownMessage::FileUnsubscribeResponse(
+        paseo_proto::files::FileUnsubscribeResponse {
+            payload: paseo_proto::files::FileUnsubscribePayload {
+                subscription_id: request.subscription_id.clone(),
+                request_id: request.request_id.clone(),
+            },
+        },
+    ))
+}
+
+/// The updates a tick earns: one per stream whose file changed since that socket last heard.
+async fn file_updates(
+    state: &Arc<DaemonState>,
+    watched: &mut HashMap<String, WatchedFile>,
+) -> Vec<SessionMessage> {
+    let mut messages = Vec::new();
+    for (subscription_id, stream) in watched.iter_mut() {
+        let version = read_file_version(state, &stream.cwd, &stream.path).await;
+        if version == stream.last {
+            continue;
+        }
+        stream.last = version.clone();
+        messages.push(SessionMessage::Known(KnownMessage::FileUpdate(Box::new(
+            paseo_proto::files::FileUpdate {
+                payload: paseo_proto::files::FileUpdatePayload {
+                    subscription_id: subscription_id.clone(),
+                    version,
+                },
+            },
+        ))));
+    }
+    messages
 }
 
 /// What a payload says about the comparison, with the request id left out: two payloads with the same

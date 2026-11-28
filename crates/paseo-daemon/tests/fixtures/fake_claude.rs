@@ -14,8 +14,12 @@
 //! - `!ask`: asks permission to write a file (when started with `--permission-prompt-tool=stdio`),
 //!   waits for the answer and reports it;
 //! - `!askhang`: asks the same and never goes on;
-//! - `!askplan`: asks permission for `ExitPlanMode`, which the daemon refuses on its own;
+//! - `!askplan`: asks permission for `ExitPlanMode`;
+//! - `!askq`: asks an `AskUserQuestion` about which provider to use;
 //! - anything else: answers `echo: <prompt>`.
+//!
+//! A permission report also lists every other `control_request` the fake received before the
+//! answer, as `control_request=<subtype>[:<mode>]`, so a test can see a live mode change.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -47,22 +51,59 @@ fn emit(value: &Value) {
     let _ = out.flush();
 }
 
-/// Asks for permission to write a file and describes the answer in one line.
-fn ask_permission(lines: &mut impl Iterator<Item = String>, hang: bool, plan: bool) -> String {
-    let (tool, input) = if plan {
-        ("ExitPlanMode", json!({ "plan": "ship it" }))
-    } else {
-        (
+/// Which permission the fake asks for.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// A file write.
+    Tool,
+    /// A plan to approve.
+    Plan,
+    /// A question with one option list.
+    Question,
+}
+
+/// One `control_request` the fake received, as the report writes it.
+fn describe_control_request(request: &Value) -> String {
+    let subtype = request["subtype"].as_str().unwrap_or("?");
+    request["mode"].as_str().map_or_else(
+        || format!("control_request={subtype}"),
+        |mode| format!("control_request={subtype}:{mode}"),
+    )
+}
+
+/// Asks for permission and describes the answer in one line.
+fn ask_permission(lines: &mut impl Iterator<Item = String>, hang: bool, ask: Ask) -> String {
+    let (tool, input, description) = match ask {
+        Ask::Tool => (
             "Write",
             json!({ "file_path": "probe.txt", "content": "hello" }),
-        )
+            "probe.txt",
+        ),
+        Ask::Plan => (
+            "ExitPlanMode",
+            json!({ "plan": "add a file" }),
+            "ship the plan",
+        ),
+        Ask::Question => (
+            "AskUserQuestion",
+            json!({ "questions": [{
+                "question": "Which provider should I use?",
+                "header": "Provider",
+                "options": [
+                    { "label": "Claude", "description": "Anthropic" },
+                    { "label": "Codex" }
+                ],
+                "multiSelect": false
+            }] }),
+            "the agent needs an answer",
+        ),
     };
     emit(&json!({
         "type": "control_request", "request_id": "req-1",
         "request": {
             "subtype": "can_use_tool", "tool_name": tool, "display_name": tool,
             "input": input,
-            "description": "probe.txt",
+            "description": description,
             "permission_suggestions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
             "tool_use_id": "tool-1"
         }
@@ -72,10 +113,15 @@ fn ask_permission(lines: &mut impl Iterator<Item = String>, hang: bool, plan: bo
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    let mut control_requests: Vec<String> = Vec::new();
     for line in lines {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message["type"] == "control_request" {
+            control_requests.push(describe_control_request(&message["request"]));
+            continue;
+        }
         if message["type"] != "control_response" {
             continue;
         }
@@ -86,6 +132,9 @@ fn ask_permission(lines: &mut impl Iterator<Item = String>, hang: bool, plan: bo
             decision["behavior"].as_str().unwrap_or("?"),
             response["request_id"].as_str().unwrap_or("?")
         );
+        for control_request in &control_requests {
+            let _ = write!(report, " {control_request}");
+        }
         if decision["behavior"] == "allow" {
             let _ = write!(report, " updatedInput={}", decision["updatedInput"]);
             if !decision["updatedPermissions"].is_null() {
@@ -195,11 +244,14 @@ fn main() {
         format!("args: {}", args.join(" "))
     } else if prompt.starts_with("!ask") {
         if asks {
-            ask_permission(
-                &mut lines,
-                prompt.starts_with("!askhang"),
-                prompt.starts_with("!askplan"),
-            )
+            let ask = if prompt.starts_with("!askq") {
+                Ask::Question
+            } else if prompt.starts_with("!askplan") {
+                Ask::Plan
+            } else {
+                Ask::Tool
+            };
+            ask_permission(&mut lines, prompt.starts_with("!askhang"), ask)
         } else {
             "no permission asked".to_string()
         }

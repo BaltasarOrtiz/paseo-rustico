@@ -434,18 +434,67 @@ async fn a_socket_watching_the_agent_also_gets_the_stream_events() {
 }
 
 #[tokio::test]
-async fn a_tool_that_needs_a_screen_this_daemon_lacks_is_refused_without_asking_the_app() {
+async fn a_plan_reaches_the_app_with_its_actions_and_plan_text() {
     let fixture = start().await;
     let mut ws = connect(&fixture).await;
-    let agent_id = create_agent(&mut ws, &fixture, "default").await;
 
-    send_prompt(&mut ws, &agent_id, "!askplan").await;
-    let agent = wait_for_status(&mut ws, &agent_id, "idle").await;
+    let (agent_id, permission) = ask(&mut ws, &fixture, "!askplan").await;
 
-    assert_eq!(agent["pendingPermissions"], json!([]));
-    let report = last_assistant_text(&mut ws, &agent_id).await;
+    assert_eq!(permission["name"], "ExitPlanMode");
+    assert_eq!(permission["kind"], "plan");
+    assert_eq!(permission["description"], "ship the plan");
+    assert_eq!(permission["input"], json!({ "plan": "add a file" }));
+    assert_eq!(
+        permission["metadata"],
+        json!({ "toolUseId": "tool-1", "planText": "add a file" })
+    );
+    assert_eq!(
+        permission["actions"],
+        json!([
+            {
+                "id": "reject", "label": "Reject", "behavior": "deny",
+                "variant": "danger", "intent": "dismiss"
+            },
+            {
+                "id": "implement", "label": "Implement", "behavior": "allow",
+                "variant": "primary", "intent": "implement"
+            }
+        ]),
+        "the plan offers exactly two actions: {permission}"
+    );
     assert!(
-        report.starts_with("permission: deny request_id=req-1 message=ExitPlanMode needs a screen"),
-        "report = {report}"
+        permission.get("title").is_none(),
+        "the app synthesizes the plan title: {permission}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["pendingPermissions"], json!([permission.clone()]));
+}
+
+#[tokio::test]
+async fn a_question_reaches_the_app_with_a_title_and_the_option_labels() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+
+    let (_, permission) = ask(&mut ws, &fixture, "!askq").await;
+
+    assert_eq!(permission["name"], "AskUserQuestion");
+    assert_eq!(permission["kind"], "question");
+    assert_eq!(permission["title"], "Which provider should I use?");
+    assert_eq!(permission["description"], "Claude / Codex");
+    assert!(
+        permission.get("actions").is_none(),
+        "the app renders the form instead: {permission}"
+    );
+    let questions = permission["input"]["questions"]
+        .as_array()
+        .expect("the questions arrive");
+    assert_eq!(questions.len(), 1, "questions = {questions:?}");
+    assert_eq!(questions[0]["question"], "Which provider should I use?");
+    assert_eq!(questions[0]["header"], "Provider");
+    assert_eq!(questions[0]["options"][0]["label"], "Claude");
+    assert_eq!(
+        questions[0]["allowOther"], true,
+        "the app shows its freeform field only for this: {questions:?}"
     );
 }

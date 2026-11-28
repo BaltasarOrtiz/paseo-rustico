@@ -9,8 +9,9 @@ use std::sync::Arc;
 use paseo_model::agent::AttentionReason;
 use paseo_proto::permissions::{
     AgentPermissionRequestMessage, AgentPermissionRequestPayload, AgentPermissionResolvedMessage,
-    AgentPermissionResolvedPayload, AgentPermissionResponseMessage, PermissionKind,
-    PermissionRequest, PermissionResponse,
+    AgentPermissionResolvedPayload, AgentPermissionResponseMessage, PermissionAction,
+    PermissionActionBehavior, PermissionActionVariant, PermissionKind, PermissionRequest,
+    PermissionResponse,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::timeline::AgentStreamEvent;
@@ -33,44 +34,150 @@ const CANCELED: &str = "Permission request canceled";
 /// What the model is told when the user refuses without saying why.
 const DENIED_BY_USER: &str = "Denied by user";
 
-/// Tools whose permission is a plan or a question, which need screens this daemon does not serve.
-fn needs_unserved_screen(tool: &str) -> bool {
-    matches!(tool, "ExitPlanMode" | "AskUserQuestion")
+/// Whether Claude Code is asking about a tool, a plan to approve or a question to answer.
+fn kind_of(tool: &str, input: &Value) -> PermissionKind {
+    match tool {
+        "ExitPlanMode" => PermissionKind::Plan,
+        "AskUserQuestion" if input.get("questions").is_some_and(Value::is_array) => {
+            PermissionKind::Question
+        }
+        _ => PermissionKind::Tool,
+    }
+}
+
+/// The label of one option of a question, trimmed. Claude Code sends objects; a plain string is
+/// taken as the label itself.
+fn option_label(option: &Value) -> Option<&str> {
+    option
+        .as_str()
+        .or_else(|| option.get("label").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+}
+
+/// The headline and option summary the app shows for a question, from its first question.
+///
+/// Both are what the app puts in a notification preview, so a question without text gets neither
+/// and the app falls back to rendering the form.
+fn question_summary(input: &Value) -> (Option<String>, Option<String>) {
+    let first = input
+        .get("questions")
+        .and_then(Value::as_array)
+        .and_then(|questions| questions.iter().find(|question| question.is_object()));
+    let Some(first) = first else {
+        return (None, None);
+    };
+    let title = first
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let Some(title) = title else {
+        return (None, None);
+    };
+    let labels = first
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(option_label)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+        .unwrap_or_default();
+    (
+        Some(title.to_string()),
+        (!labels.is_empty()).then_some(labels),
+    )
+}
+
+/// Copies a question's input, marking every question as one the user may answer in their own
+/// words. The app shows its freeform field only for a question that carries the flag, and Claude
+/// Code's schema leaves that path to the host.
+fn with_freeform_questions(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(questions) = input.get_mut("questions").and_then(Value::as_array_mut) {
+        for question in questions.iter_mut().filter(|question| question.is_object()) {
+            question["allowOther"] = json!(true);
+        }
+    }
+    input
+}
+
+/// The two buttons a plan offers.
+///
+/// `implement_resume` is never offered: it asks for `bypassPermissions` or `auto`, and this daemon
+/// launches `claude` without `--dangerously-skip-permissions` unless the agent was created that
+/// way, so a live turn could not honour it.
+fn plan_actions() -> Vec<PermissionAction> {
+    vec![
+        PermissionAction {
+            id: "reject".to_string(),
+            label: "Reject".to_string(),
+            behavior: PermissionActionBehavior::Deny,
+            variant: Some(PermissionActionVariant::Danger),
+            intent: Some("dismiss".to_string()),
+        },
+        PermissionAction {
+            id: "implement".to_string(),
+            label: "Implement".to_string(),
+            behavior: PermissionActionBehavior::Allow,
+            variant: Some(PermissionActionVariant::Primary),
+            intent: Some("implement".to_string()),
+        },
+    ]
 }
 
 /// Builds the question the app sees from Claude Code's `can_use_tool` request.
 fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> PermissionRequest {
-    let description = request
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string);
+    let kind = kind_of(tool, input);
+    let input = if kind == PermissionKind::Question {
+        with_freeform_questions(input)
+    } else {
+        input.clone()
+    };
+    let (title, summary) = if kind == PermissionKind::Question {
+        question_summary(&input)
+    } else {
+        (None, None)
+    };
+    let description = summary.or_else(|| {
+        request
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    });
     let suggestions = request
         .get("permission_suggestions")
         .and_then(Value::as_array)
         .filter(|suggestions| !suggestions.is_empty())
         .cloned();
-    let metadata = request
-        .get("tool_use_id")
-        .and_then(Value::as_str)
-        .map(|tool_use_id| {
-            let mut metadata = Map::new();
-            metadata.insert("toolUseId".to_string(), json!(tool_use_id));
-            metadata
-        });
+    let mut metadata = Map::new();
+    if let Some(tool_use_id) = request.get("tool_use_id").and_then(Value::as_str) {
+        metadata.insert("toolUseId".to_string(), json!(tool_use_id));
+    }
+    if kind == PermissionKind::Plan {
+        if let Some(plan) = input.get("plan").and_then(Value::as_str) {
+            metadata.insert("planText".to_string(), json!(plan));
+        }
+    }
     PermissionRequest {
         id: id.to_string(),
         provider: CLAUDE.to_string(),
         name: tool.to_string(),
-        kind: PermissionKind::Tool,
-        title: None,
+        kind,
+        title,
         description,
         input: input.as_object().cloned(),
-        detail: Some(tool_detail(tool, input, None)),
+        // Only a tool call has a detail the timeline can show; upstream sends none for the other
+        // kinds, whose screen is built from the actions and the plan text.
+        detail: (kind == PermissionKind::Tool).then(|| tool_detail(tool, &input, None)),
         suggestions,
-        actions: None,
-        metadata,
+        actions: (kind == PermissionKind::Plan).then(plan_actions),
+        metadata: (!metadata.is_empty()).then_some(metadata),
     }
 }
 
@@ -168,19 +275,11 @@ pub async fn on_can_use_tool(
         .unwrap_or("tool");
     let input = request.get("input").cloned().unwrap_or(Value::Null);
 
-    if needs_unserved_screen(tool) {
-        let message = format!("{tool} needs a screen this daemon does not serve yet");
-        respond(
-            stdin,
-            cli_request_id,
-            json!({ "behavior": "deny", "message": message, "interrupt": false }),
-        )
-        .await;
-        return;
-    }
-
     let id = format!("permission-{}", uuid::Uuid::new_v4());
     let permission = build_request(&id, tool, &input, request);
+    // The pending entry keeps the arguments the app was shown, which is what an answer that carries
+    // no `updatedInput` is answered with.
+    let input = permission.input.clone().map_or(Value::Null, Value::Object);
     let (decide, decided) = oneshot::channel();
     state
         .permissions
@@ -358,10 +457,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plans_and_questions_are_not_shown() {
-        assert!(needs_unserved_screen("ExitPlanMode"));
-        assert!(needs_unserved_screen("AskUserQuestion"));
-        assert!(!needs_unserved_screen("Write"));
+    fn a_tool_a_plan_and_a_question_are_told_apart() {
+        assert_eq!(kind_of("ExitPlanMode", &json!({})), PermissionKind::Plan);
+        assert_eq!(
+            kind_of("AskUserQuestion", &json!({ "questions": [] })),
+            PermissionKind::Question
+        );
+        assert_eq!(
+            kind_of("AskUserQuestion", &json!({})),
+            PermissionKind::Tool,
+            "without a question list there is no form to show"
+        );
+        assert_eq!(kind_of("Write", &json!({})), PermissionKind::Tool);
     }
 
     #[test]

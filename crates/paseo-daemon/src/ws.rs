@@ -44,7 +44,7 @@ use paseo_proto::timeline::{
 
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
-use crate::{agent_config, lifecycle, permissions, providers, removal};
+use crate::{agent_config, checkout, lifecycle, permissions, providers, removal};
 use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
@@ -626,6 +626,9 @@ async fn dispatch(
         }
         SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
             Some(daemon_config_response(state, request))
+        }
+        SessionMessage::Known(KnownMessage::CheckoutStatusRequest(request)) => {
+            Some(checkout::status(state, request).await)
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
         other => unanswered(other),

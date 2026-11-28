@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod git_repo;
+
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};

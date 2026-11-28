@@ -917,7 +917,7 @@ async fn timeline_response(
                     .is_some_and(|cursor| cursor.seq + 1 < projection.min_seq);
             let reset = stale_cursor || gap;
 
-            let page = projection.page(&PageRequest {
+            let mut page = projection.page(&PageRequest {
                 // A reset serves the newest page, whatever was asked for.
                 direction: if reset {
                     TimelineDirection::Tail
@@ -932,6 +932,11 @@ async fn timeline_response(
                 limit: request.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT),
                 whole_turns: request.whole_turns == Some(true),
             });
+            crate::history::projection::with_client_message_ids(
+                projection,
+                &mut page,
+                &sent_messages(state, &agent.id),
+            );
             let cursor_at = |seq: Option<u64>| {
                 seq.map(|seq| TimelineCursor {
                     epoch: epoch.clone(),
@@ -968,6 +973,17 @@ async fn timeline_response(
     SessionMessage::Known(KnownMessage::FetchAgentTimelineResponse(Box::new(
         FetchAgentTimelineResponse { payload },
     )))
+}
+
+/// The ids callers gave this agent's messages, in the order they were given.
+fn sent_messages(state: &DaemonState, agent_id: &str) -> Vec<crate::state::SentMessage> {
+    state
+        .sent_messages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(agent_id)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The upstream failure shape: the client rejects the screen's history sync with it.

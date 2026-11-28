@@ -167,6 +167,8 @@ impl Converter {
             items.push(TimelineItem::UserMessage {
                 text,
                 message_id: string_field(record, "uuid"),
+                // The transcript knows nothing of the id the caller gave; the projection adds it.
+                client_message_id: None,
             });
         }
         if let Some(blocks) = content.and_then(Value::as_array) {

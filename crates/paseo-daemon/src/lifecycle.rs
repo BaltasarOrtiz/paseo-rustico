@@ -158,6 +158,7 @@ pub async fn create_agent(
             discard_agent(state, &agent_id).await;
             return failed(request_id, error.to_string());
         }
+        state.remember_client_message(&agent_id, prompt, request.client_message_id.as_deref());
     }
 
     let Some(created) = state
@@ -225,7 +226,14 @@ pub async fn send_message(
     }
 
     match started {
-        Ok(_) => send_answer(request, None),
+        Ok(_) => {
+            state.remember_client_message(
+                &request.agent_id,
+                request.text.trim(),
+                request.message_id.as_deref(),
+            );
+            send_answer(request, None)
+        }
         Err(error) => {
             // A message that did not start can be sent again.
             if let Some(receipt) = &receipt {

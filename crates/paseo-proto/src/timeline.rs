@@ -171,6 +171,11 @@ pub enum TimelineItem {
         /// The provider's id for the message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// The id the caller sent the message with, so the app can match the row against its own
+        /// copy. Absent for a row no caller of this daemon wrote, and for every row after a
+        /// restart, which forgets the association.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_message_id: Option<String>,
     },
     /// What the assistant answered.
     #[serde(rename_all = "camelCase")]

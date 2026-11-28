@@ -4,12 +4,15 @@
 //! position of the start, contiguous assistant and reasoning chunks merge, and a page is chosen
 //! by walking the projected entries or the source sequences they cover.
 
+use std::collections::HashMap;
+
 use paseo_proto::timeline::{
     Collapsed, SeqRange, TimelineDirection, TimelineEntry, TimelineItem, ToolCall,
 };
 use serde_json::Value;
 
 use super::SourceRow;
+use crate::state::SentMessage;
 
 /// A conversation folded into the entries the app shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -355,6 +358,52 @@ fn continues(_previous: &TimelineEntry, next: &TimelineEntry) -> bool {
     !matches!(&next.item, TimelineItem::UserMessage { .. })
 }
 
+/// Puts the ids the callers gave their messages back on the user rows of `page`.
+///
+/// Claude Code writes the user row itself, without the id the caller gave this daemon, so the only
+/// correlation left is the text and the order it arrived in: the n-th user row saying a text takes
+/// the n-th stored id for it. The mapping is built from the whole projection, not from the page, so a
+/// row carries the same id wherever it is served, and it is rebuilt on every call rather than
+/// consumed, so a page fetched twice answers the same ids.
+pub fn with_client_message_ids(projection: &Projection, page: &mut Page, sent: &[SentMessage]) {
+    let ids = client_message_ids(&projection.entries, sent);
+    for entry in &mut page.entries {
+        let Some(id) = ids.get(&entry.seq_start) else {
+            continue;
+        };
+        if let TimelineItem::UserMessage {
+            client_message_id, ..
+        } = &mut entry.item
+        {
+            client_message_id.get_or_insert_with(|| id.clone());
+        }
+    }
+}
+
+/// The caller's id for each user row of `entries`, by the row's first sequence.
+///
+/// Each stored id is used at most once.
+fn client_message_ids(entries: &[TimelineEntry], sent: &[SentMessage]) -> HashMap<u64, String> {
+    let mut used = vec![false; sent.len()];
+    let mut ids = HashMap::new();
+    for entry in entries {
+        let TimelineItem::UserMessage { text, .. } = &entry.item else {
+            continue;
+        };
+        let Some(index) = sent
+            .iter()
+            .enumerate()
+            .find(|(index, message)| !used[*index] && &message.text == text)
+            .map(|(index, _)| index)
+        else {
+            continue;
+        };
+        used[index] = true;
+        ids.insert(entry.seq_start, sent[index].client_message_id.clone());
+    }
+    ids
+}
+
 fn to_index(limit: u64) -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
@@ -377,6 +426,7 @@ mod tests {
         TimelineItem::UserMessage {
             text: text.into(),
             message_id: None,
+            client_message_id: None,
         }
     }
 

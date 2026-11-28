@@ -78,6 +78,18 @@ pub struct RunningTurn {
     pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// A message a caller sent: the text it started a turn with, and the id the caller gave it.
+///
+/// Claude Code writes the transcript's user row itself and knows nothing of that id, so the pair is
+/// what lets the projection put it back by text and order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentMessage {
+    /// The text the turn was started with, trimmed as it was sent.
+    pub text: String,
+    /// The id the caller gave it.
+    pub client_message_id: String,
+}
+
 /// One agent whose stored record was added, changed or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChanged {
@@ -121,6 +133,9 @@ pub struct DaemonState {
     pub agent_write: tokio::sync::Mutex<()>,
     /// The turns in progress, by agent id.
     pub turns: Mutex<HashMap<String, RunningTurn>>,
+    /// The ids callers sent with their messages, by agent id. In memory only: a restart forgets the
+    /// association and the rows come back without one.
+    pub sent_messages: Mutex<HashMap<String, Vec<SentMessage>>>,
     /// Messages already accepted, as `agent:message`, so one id runs once.
     pub message_receipts: Mutex<HashSet<String>>,
     /// Identifies this process's timelines. A cursor from another epoch is stale; upstream
@@ -168,6 +183,7 @@ impl DaemonState {
             permissions: Mutex::new(HashMap::new()),
             agent_write: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
+            sent_messages: Mutex::new(HashMap::new()),
             message_receipts: Mutex::new(HashSet::new()),
             timeline_epoch: uuid::Uuid::new_v4().to_string(),
             claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
@@ -211,6 +227,29 @@ impl DaemonState {
         );
         info.features = Some(features);
         info
+    }
+
+    /// Remembers the id a caller gave a message, so the projection can put it back on the user row.
+    ///
+    /// An empty id says nothing about the message and is ignored.
+    pub fn remember_client_message(
+        &self,
+        agent_id: &str,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) {
+        let Some(client_message_id) = client_message_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        self.sent_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent_id.to_string())
+            .or_default()
+            .push(SentMessage {
+                text: text.to_string(),
+                client_message_id: client_message_id.to_string(),
+            });
     }
 
     /// Whether an HTTP bearer token grants access. Always true when no password is configured,

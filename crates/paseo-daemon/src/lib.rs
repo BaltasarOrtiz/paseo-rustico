@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod permissions;
 pub mod providers;
 pub mod records;
+pub mod removal;
 pub mod runner;
 pub mod server;
 pub mod state;

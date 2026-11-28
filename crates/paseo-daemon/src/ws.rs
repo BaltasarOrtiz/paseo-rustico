@@ -44,7 +44,7 @@ use paseo_proto::timeline::{
 
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
-use crate::{agent_config, lifecycle, permissions, providers};
+use crate::{agent_config, lifecycle, permissions, providers, removal};
 use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
@@ -573,6 +573,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::CancelAgentRequest(request)) => {
             Some(lifecycle::cancel_agent(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::ArchiveAgentRequest(request)) => {
+            Some(removal::archive(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::SetAgentModeRequest(request)) => {
             Some(agent_config::set_mode(state, request).await)
         }
@@ -618,39 +621,43 @@ async fn dispatch(
             Some(daemon_config_response(state, request))
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
-        // Only a malformed request is answered; a malformed event is still an event.
-        other if other.is_malformed_known() && other.is_request() => {
-            let message_type = other.message_type().to_string();
-            let request_id = other.request_id().unwrap_or_default().to_string();
-            tracing::debug!(%message_type, "malformed request");
-            Some(SessionMessage::rpc_error(
-                RpcError::new(
-                    request_id,
-                    codes::INVALID_REQUEST,
-                    format!("{message_type} does not match its schema"),
-                )
-                .with_request_type(message_type),
-            ))
-        }
-        other if !other.is_request() => {
-            // Events from the client get no answer.
-            tracing::debug!(message_type = %other.message_type(), "ignoring a client event");
-            None
-        }
-        other => {
-            let message_type = other.message_type().to_string();
-            let request_id = other.request_id().unwrap_or_default().to_string();
-            tracing::debug!(%message_type, "unimplemented message type");
-            Some(SessionMessage::rpc_error(
-                RpcError::new(
-                    request_id,
-                    codes::UNSUPPORTED_REQUEST,
-                    format!("{message_type} is not implemented yet"),
-                )
-                .with_request_type(message_type),
-            ))
-        }
+        other => unanswered(other),
     }
+}
+
+/// The answer for a message no arm above serves: a malformed request is corrected, a client event
+/// is ignored, and anything else is refused as unimplemented.
+fn unanswered(message: &SessionMessage) -> Option<SessionMessage> {
+    // Only a malformed request is answered; a malformed event is still an event.
+    if message.is_malformed_known() && message.is_request() {
+        let message_type = message.message_type().to_string();
+        let request_id = message.request_id().unwrap_or_default().to_string();
+        tracing::debug!(%message_type, "malformed request");
+        return Some(SessionMessage::rpc_error(
+            RpcError::new(
+                request_id,
+                codes::INVALID_REQUEST,
+                format!("{message_type} does not match its schema"),
+            )
+            .with_request_type(message_type),
+        ));
+    }
+    if !message.is_request() {
+        // Events from the client get no answer.
+        tracing::debug!(message_type = %message.message_type(), "ignoring a client event");
+        return None;
+    }
+    let message_type = message.message_type().to_string();
+    let request_id = message.request_id().unwrap_or_default().to_string();
+    tracing::debug!(%message_type, "unimplemented message type");
+    Some(SessionMessage::rpc_error(
+        RpcError::new(
+            request_id,
+            codes::UNSUPPORTED_REQUEST,
+            format!("{message_type} is not implemented yet"),
+        )
+        .with_request_type(message_type),
+    ))
 }
 
 /// The answer to the session-level latency probe. This is not the envelope

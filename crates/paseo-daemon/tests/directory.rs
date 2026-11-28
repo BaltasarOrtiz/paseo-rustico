@@ -150,6 +150,32 @@ fn scratch_home_with_directory() -> PaseoHome {
     home
 }
 
+/// The directory's projects and workspaces, plus two listed agents.
+fn scratch_home_with_agents() -> PaseoHome {
+    let home = scratch_home_with_directory();
+    let dir = home.agents_path().join("paseo-rustico-agents");
+    fs::create_dir_all(&dir).expect("create the agent record directory");
+    for (id, updated_at) in [
+        ("agt_one", "2026-11-27T10:00:00Z"),
+        ("agt_two", "2026-11-27T11:00:00Z"),
+    ] {
+        let record = json!({
+            "id": id,
+            "provider": "claude",
+            "cwd": "H:/GitHub Projects/paseo-rustico",
+            "workspaceId": "ws_active",
+            "createdAt": "2026-11-27T09:00:00Z",
+            "updatedAt": updated_at,
+            "title": id,
+            "lastStatus": "idle",
+            "config": {}
+        });
+        fs::write(dir.join(format!("{id}.json")), record.to_string())
+            .expect("write an agent record");
+    }
+    home
+}
+
 fn scratch_home_with_project() -> PaseoHome {
     let home = Harness::scratch_home();
     let path = home.projects_path();
@@ -187,6 +213,31 @@ async fn fetch_agents_request_answers_an_empty_snapshot() {
         payload["pageInfo"],
         json!({ "nextCursor": null, "prevCursor": null, "hasMore": false })
     );
+}
+
+#[tokio::test]
+async fn a_directory_limit_below_one_asks_for_the_default_page() {
+    let harness = Harness::start_in(scratch_home_with_agents(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    // Upstream's schema is `positive()`, so zero is not a request for nothing.
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_agents_request",
+            "requestId": "agents-zero",
+            "page": { "limit": 0 }
+        }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_agents_response");
+    let payload = &frame["message"]["payload"];
+    let entries = payload["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2, "payload = {payload}");
+    assert_eq!(payload["pageInfo"]["hasMore"], false, "payload = {payload}");
 }
 
 #[tokio::test]

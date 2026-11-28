@@ -50,6 +50,10 @@ use tokio::sync::broadcast;
 /// How many entries a timeline page holds when the request does not say.
 const DEFAULT_TIMELINE_LIMIT: u64 = 200;
 
+/// The most agents the directory serves at once, which is also what it serves when the request
+/// asks for no page: upstream's `page.limit` is `positive().max(200)`.
+const DIRECTORY_MAX_LIMIT: u32 = 200;
+
 /// How often a transcript watched by a socket is checked for new rows.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(1);
 use paseo_proto::workspaces::{
@@ -1025,12 +1029,13 @@ async fn agents_response(
     let reply_subscription = AgentSubscription::from_request(request, subscription_id)
         .map(|subscription| subscription.id);
     let include_background = request.include_background == Some(true);
-    let limit = request
-        .page
-        .as_ref()
-        .and_then(|page| page.limit)
-        .unwrap_or(200)
-        .min(200) as usize;
+    // Upstream's page schema is `positive().max(200)`, so a limit below one is not a request for
+    // an empty page: it is not a page request at all, and the default applies. The timeline's
+    // own `limit: 0` keeps meaning "every matching row", which upstream documents separately.
+    let limit = match request.page.as_ref().and_then(|page| page.limit) {
+        Some(limit) if limit > 0 => limit.min(DIRECTORY_MAX_LIMIT),
+        _ => DIRECTORY_MAX_LIMIT,
+    } as usize;
 
     let projects = state.projects.read().await.clone();
     let workspaces = state.workspaces.read().await.clone();

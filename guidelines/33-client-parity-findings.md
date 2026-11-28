@@ -1228,3 +1228,63 @@ returned the previous one until the probe waited for a new entry.
   were delivered by M5 and M6; M4 advisory 6 ("no `agent_attention_required` broadcast") by this
   unit; M5 advisory 5 ("`set_agent_mode` is not served") by M6; and M4 advisory 3 ("the thinking
   option is stored but not passed") is closed here.
+
+### M8 Archive and delete an agent (`odd/tasks/client-parity-m8-archive-and-delete.md`)
+
+`archive_agent_request` and `delete_agent_request` are served, each answered with its notice.
+232 tests green (212 before, 20 new): `e0322ab95`, `83e6d5fd2`, `87e031509`.
+
+- Both requests carry a `requestId` and are answered directly with `agent_archived` /
+  `agent_deleted`, which is a correlated reply and not a broadcast
+  (`packages/server/src/server/session/owned-subscriptions/replies.ts:30-31`).
+- Archive cancels a turn in flight, then writes the record once: `archivedAt` set to now unless the
+  record already had one, `updatedAt` moved forward, `lastStatus` normalised to `idle` when it was
+  `running` or `initializing`, and the three attention fields cleared. Upstream does the same
+  (`agent-manager.ts:2588-2621`, `agent/agent-archive.ts:11-39`).
+- `updatedAt` never moves backwards, because the app drops an update whose `updatedAt` is older than
+  the one it holds (`packages/app/src/utils/agent-directory-update-policy.ts:1-27`). The comparison
+  is the `YYYY-MM-DDTHH:MM:SS` prefix both writers emit, and a tie keeps the new value.
+- The directory needed no new code: an archived agent was already invisible to
+  `ws::directory_entry` (`ws.rs:766`), so writing and announcing the record produces the
+  `agent_update` with `kind: "remove"` the app's active-scope subscription waits for. No tombstone
+  and no sequence number were invented.
+- Delete cancels the turn, then removes the agent through the existing `records::discard_agent`
+  (which now reports whether it found one) and answers `agent_deleted`.
+- Delete removes the record and nothing else. Upstream unlinks only the record paths for the id; the
+  provider transcript lives under the provider's own state directory and neither implementation
+  touches it, and this daemon does not own worktrees.
+- Failures are `rpc_error` with `code: "handler_error"`, the request type and upstream's composition
+  `Request failed: Agent not found: <id>`, because neither notice has a field for an error.
+- One deliberate divergence: an unknown id is rejected, where upstream answers a delete with
+  success (`session.ts:3884-3919` emits `agent_deleted` even when nothing was found). Every other
+  per-agent request here answers `Agent not found: <id>`, and a silent success hides a mistyped id.
+- Re-archiving also diverges from upstream's stored-only path, which returns the already-archived
+  record untouched (`lifecycle-command.ts:229-231`): here `archivedAt` is preserved but `updatedAt`
+  still moves forward, matching upstream's live path.
+
+Advisories:
+
+1. `close_items_request` is still unsupported, so the app's bulk close archives nothing and closes
+   nothing while warning once (`screens/workspace/workspace-bulk-close.ts:150-157` calls it
+   fire-and-forget behind a `.catch`). Serving it needs terminals, which this daemon does not have.
+2. Archiving a parent agent does not cascade to the children the MCP `create_agent` tool registers
+   under the `paseo.parent-agent-id` label (`agent-manager.ts:2526-2586`). This daemon creates no
+   child agents, so there is nothing to cascade to; the rule is recorded rather than written blind.
+3. Internal agents (`internal: true`) are archived upstream without ever being written to disk. This
+   daemon never creates one and would write a record if it did.
+4. There is no restore path: an archived agent can only be brought back by editing its record.
+   Upstream restores through the manager, and the app exposes restore.
+5. Archive emits no workspace directory update, because this daemon serves no workspace stream. The
+   workspace bucket an archived agent leaves behind is only visible on the next fetch.
+6. Nothing deletes an agent's provider transcript, in either implementation: the `~/.claude` files
+   stay after a delete, and a later agent reusing the session id would find them.
+
+#### Probe evidence
+
+The real client library drove `parity-probe-lifecycle.mjs` (in the upstream checkout, alongside the
+other probes) against a daemon started with the fake `claude`: sixteen steps passed, covering the
+archive reply and the instant it writes, the agent leaving the directory, the archived snapshot
+being idle and attention-free, re-archiving keeping the first instant, both refusals surfacing as
+client errors with upstream's message, delete removing the agent from the directory and from
+`fetchAgent`, a turn in flight stopping under an archive, and `close_items_request` failing fast as
+`unsupported_request` instead of hanging.

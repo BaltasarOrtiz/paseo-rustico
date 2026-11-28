@@ -181,7 +181,22 @@ fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> Permis
     }
 }
 
-/// Writes one `control_response` line. A turn that already ended has no stdin and is skipped.
+/// The mode an approved plan leaves the agent in: it may now edit, which is what the plan was for.
+///
+/// Never `bypassPermissions` or `auto`: this daemon launches `claude` without
+/// `--dangerously-skip-permissions`, so it could not honour either of them for a live turn.
+const PLAN_APPROVED_MODE: &str = "acceptEdits";
+
+/// Writes one line to Claude Code's stdin. A turn that already ended has no stdin and is skipped.
+async fn write_line(stdin: &StdinHandle, line: &str) {
+    if let Some(writer) = stdin.lock().await.as_mut() {
+        if writer.write_all(line.as_bytes()).await.is_ok() {
+            let _ = writer.flush().await;
+        }
+    }
+}
+
+/// Writes one `control_response` line.
 async fn respond(stdin: &StdinHandle, cli_request_id: &str, payload: Value) {
     let line = format!(
         "{}\n",
@@ -190,11 +205,7 @@ async fn respond(stdin: &StdinHandle, cli_request_id: &str, payload: Value) {
             "response": { "subtype": "success", "request_id": cli_request_id, "response": payload }
         })
     );
-    if let Some(writer) = stdin.lock().await.as_mut() {
-        if writer.write_all(line.as_bytes()).await.is_ok() {
-            let _ = writer.flush().await;
-        }
-    }
+    write_line(stdin, &line).await;
 }
 
 /// Answers a control request this daemon does not serve, so Claude Code does not wait for it.
@@ -207,11 +218,27 @@ pub async fn refuse_control_request(stdin: &StdinHandle, cli_request_id: &str) {
                           "error": "this daemon does not serve that control request" }
         })
     );
-    if let Some(writer) = stdin.lock().await.as_mut() {
-        if writer.write_all(line.as_bytes()).await.is_ok() {
-            let _ = writer.flush().await;
-        }
+    write_line(stdin, &line).await;
+}
+
+/// Applies an approved plan: the record takes the new mode for the turns that follow, and the live
+/// turn is asked to change mode too, so the process that just got its plan approved can write.
+///
+/// The live change is fire-and-forget: Claude Code leaves plan mode by itself when it asks, so a
+/// refusal only means the turn keeps asking for permission, which is what it was doing anyway.
+async fn approve_plan(state: &Arc<DaemonState>, agent_id: &str, stdin: &StdinHandle) {
+    if let Err(error) = crate::agent_config::store_mode(state, agent_id, PLAN_APPROVED_MODE).await {
+        tracing::warn!(%error, agent = agent_id, "could not record the mode of an approved plan");
     }
+    let line = format!(
+        "{}\n",
+        json!({
+            "type": "control_request",
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "request": { "subtype": "set_permission_mode", "mode": PLAN_APPROVED_MODE }
+        })
+    );
+    write_line(stdin, &line).await;
 }
 
 fn decision_payload(decision: &PermissionDecision) -> Value {
@@ -390,6 +417,7 @@ pub async fn on_can_use_tool(
 
     let id = format!("permission-{}", uuid::Uuid::new_v4());
     let permission = build_request(&id, tool, &input, request);
+    let plan = permission.kind == PermissionKind::Plan;
     // The pending entry keeps the arguments the app was shown, which is what an answer that carries
     // no `updatedInput` is answered with.
     let input = permission.input.clone().map_or(Value::Null, Value::Object);
@@ -446,8 +474,15 @@ pub async fn on_can_use_tool(
 
     let stdin = Arc::clone(stdin);
     let cli_request_id = cli_request_id.to_string();
+    let state = Arc::clone(state);
+    let agent_id = agent_id.to_string();
     tokio::spawn(async move {
         if let Ok(decision) = decided.await {
+            // The live mode change goes first, which the real CLI was observed accepting while a
+            // `can_use_tool` answer was still outstanding; the answer follows so the model is released.
+            if plan && matches!(decision, PermissionDecision::Allow { .. }) {
+                approve_plan(&state, &agent_id, &stdin).await;
+            }
             respond(&stdin, &cli_request_id, decision_payload(&decision)).await;
         }
     });

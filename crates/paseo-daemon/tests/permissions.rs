@@ -568,3 +568,106 @@ async fn an_answer_that_delivers_nothing_leaves_the_question_answerable() {
         "a full-text answer is delivered as it comes: {report}"
     );
 }
+
+/// The agent record as the daemon wrote it to disk.
+fn record_of(fixture: &Fixture, agent_id: &str) -> Value {
+    fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|file| file == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let file = find(
+        &fixture.harness.home.agents_path(),
+        &format!("{agent_id}.json"),
+    )
+    .expect("the agent record exists");
+    let text = fs::read_to_string(file).expect("read the record");
+    serde_json::from_str(&text).expect("parse the record")
+}
+
+#[tokio::test]
+async fn an_approved_plan_moves_the_record_and_the_live_turn_to_accept_edits() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_agent(&mut ws, &fixture, "plan").await;
+    send_prompt(&mut ws, &agent_id, "!askplan").await;
+    let permission =
+        next_message(&mut ws, "agent_permission_request").await["payload"]["request"].clone();
+    let id = permission["id"].as_str().expect("id").to_string();
+
+    answer(
+        &mut ws,
+        &agent_id,
+        &id,
+        json!({ "behavior": "allow", "selectedActionId": "implement" }),
+    )
+    .await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+
+    let report = last_assistant_text(&mut ws, &agent_id).await;
+    assert!(
+        report.starts_with("permission: allow request_id=req-1"),
+        "report = {report}"
+    );
+    assert!(
+        report.contains("control_request=set_permission_mode:acceptEdits"),
+        "the live turn was told to leave plan mode: {report}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["currentModeId"], "acceptEdits", "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["lastModeId"], "acceptEdits", "record = {record}");
+    assert_eq!(
+        record["config"]["modeId"], "acceptEdits",
+        "record = {record}"
+    );
+
+    // The next turn is launched in the mode the record now holds.
+    send_prompt(&mut ws, &agent_id, "!args").await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+    let args = last_assistant_text(&mut ws, &agent_id).await;
+    assert!(
+        args.contains("--permission-mode=acceptEdits"),
+        "args = {args}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_plan_leaves_the_mode_alone() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_agent(&mut ws, &fixture, "plan").await;
+    send_prompt(&mut ws, &agent_id, "!askplan").await;
+    let permission =
+        next_message(&mut ws, "agent_permission_request").await["payload"]["request"].clone();
+    let id = permission["id"].as_str().expect("id").to_string();
+
+    answer(
+        &mut ws,
+        &agent_id,
+        &id,
+        json!({ "behavior": "deny", "selectedActionId": "reject", "message": "not yet" }),
+    )
+    .await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+
+    let report = last_assistant_text(&mut ws, &agent_id).await;
+    assert!(
+        !report.contains("control_request="),
+        "a rejected plan asks for no mode change: {report}"
+    );
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["currentModeId"], "plan", "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["lastModeId"], "plan", "record = {record}");
+    assert_eq!(record["config"]["modeId"], "plan", "record = {record}");
+}

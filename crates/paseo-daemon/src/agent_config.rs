@@ -88,9 +88,13 @@ fn invalid_thinking(option_id: &str) -> Option<String> {
     })
 }
 
-/// Writes the mode to the record. The agent was checked a moment ago, so a miss means it was
-/// removed in between.
-async fn store_mode(state: &Arc<DaemonState>, agent_id: &str, mode_id: &str) -> Result<(), String> {
+/// Writes the mode to the record, and to the last mode the app is shown. The agent was checked a
+/// moment ago, so a miss means it was removed in between.
+pub(crate) async fn store_mode(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    mode_id: &str,
+) -> Result<(), String> {
     let mode = mode_id.to_string();
     let updated = update_agent(state, agent_id, |agent| {
         agent.last_mode_id = Some(mode.clone());

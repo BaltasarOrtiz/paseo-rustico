@@ -51,6 +51,7 @@ use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
+use crate::subscriptions::{SubscriptionReleaseRequest, SubscriptionReleaseResponse};
 use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
 use crate::timeline::{
     AgentStreamMessage, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
@@ -266,6 +267,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::WorkspaceLabelListRequest`].
     #[serde(rename = "workspace.label.list.response")]
     WorkspaceLabelListResponse(Box<WorkspaceLabelListResponse>),
+    /// Release a subscription of any family by the id the host gave it.
+    #[serde(rename = "subscription.release.request")]
+    SubscriptionReleaseRequest(SubscriptionReleaseRequest),
+    /// The answer to [`KnownMessage::SubscriptionReleaseRequest`].
+    #[serde(rename = "subscription.release.response")]
+    SubscriptionReleaseResponse(SubscriptionReleaseResponse),
 }
 
 impl KnownMessage {
@@ -336,6 +343,8 @@ impl KnownMessage {
         "fs.file.update",
         "workspace.label.list.request",
         "workspace.label.list.response",
+        "subscription.release.request",
+        "subscription.release.response",
     ];
 }
 
@@ -468,6 +477,8 @@ impl SessionMessage {
                 KnownMessage::FileUpdate(_) => "fs.file.update",
                 KnownMessage::WorkspaceLabelListRequest(_) => "workspace.label.list.request",
                 KnownMessage::WorkspaceLabelListResponse(_) => "workspace.label.list.response",
+                KnownMessage::SubscriptionReleaseRequest(_) => "subscription.release.request",
+                KnownMessage::SubscriptionReleaseResponse(_) => "subscription.release.response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -576,6 +587,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,

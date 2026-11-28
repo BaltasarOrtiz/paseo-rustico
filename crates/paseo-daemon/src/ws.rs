@@ -136,7 +136,11 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         return;
     }
 
-    serve_messages(&mut socket, state).await;
+    let owned = hello
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.is_enabled("owned_subscriptions"));
+    serve_messages(&mut socket, state, owned).await;
 }
 
 fn authenticate(state: &DaemonState, hello: &Hello) -> Result<(), RejectReason> {
@@ -253,7 +257,7 @@ async fn forward_feed(
     }
 }
 
-async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
+async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: bool) {
     // One subscription id per accepted socket, so a subscribe-less fetch can echo a stable id
     // for the socket's lifetime without claiming `ownedSubscriptions`.
     let subscription_id = format!("legacy:{}", uuid::Uuid::new_v4());
@@ -267,7 +271,10 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
         notices: state.agent_events.subscribe(),
         pushes: state.push_events.subscribe(),
     };
-    let mut subscriptions = SocketState::default();
+    let mut subscriptions = SocketState {
+        owned,
+        ..SocketState::default()
+    };
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut diff_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
@@ -365,6 +372,8 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
 /// What one socket asked to be pushed.
 #[derive(Default)]
 struct SocketState {
+    /// Whether the client's hello asked for owned subscriptions, for the life of the socket.
+    owned: bool,
     /// Set by a subscribing `fetch_agents_request`.
     directory: Option<AgentSubscription>,
     /// Set by `agent.timeline.set_subscription.request`, keyed by agent id.
@@ -677,6 +686,18 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::CheckoutDiffGetRequest(request)) => {
             Some(checkout::diff(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
+        other => dispatch_streams(state, other, subscriptions).await,
+    }
+}
+
+/// The requests that open, close or release a stream, and the fallback for everything unserved.
+async fn dispatch_streams(
+    state: &Arc<DaemonState>,
+    message: &SessionMessage,
+    subscriptions: &mut SocketState,
+) -> Option<SessionMessage> {
+    match message {
         SessionMessage::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
             Some(subscribe_checkout_diff(state, request, subscriptions).await)
         }
@@ -697,8 +718,35 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
             Some(labels::list(state, request).await)
         }
-        SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
+        SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
+            Some(release(request, subscriptions))
+        }
         other => unanswered(other),
+    }
+}
+
+/// Releases whatever this socket holds under `request.subscription_id`, in any family.
+///
+/// An unknown id is answered all the same: a release can race the stream's own teardown, and the
+/// client reads an error here as a broken transport.
+fn release(
+    request: &paseo_proto::subscriptions::SubscriptionReleaseRequest,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let id = &request.subscription_id;
+    subscriptions.checkout_diffs.remove(id);
+    subscriptions.files.remove(id);
+    SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(
+        paseo_proto::subscriptions::SubscriptionReleaseResponse::to(request),
+    ))
+}
+
+/// The id of a new stream: the client's when it sent one, unless this socket is owned, where the host
+/// alone names its subscriptions.
+fn stream_id(owned: bool, requested: Option<&String>, prefix: &str) -> String {
+    match requested {
+        Some(id) if !owned => id.clone(),
+        _ => format!("{prefix}-{}", uuid::Uuid::new_v4()),
     }
 }
 
@@ -1443,10 +1491,11 @@ async fn subscribe_checkout_diff(
     request: &paseo_proto::checkout::SubscribeCheckoutDiffRequest,
     subscriptions: &mut SocketState,
 ) -> SessionMessage {
-    let subscription_id = request
-        .subscription_id
-        .clone()
-        .unwrap_or_else(|| format!("diff-{}", uuid::Uuid::new_v4()));
+    let subscription_id = stream_id(
+        subscriptions.owned,
+        request.subscription_id.as_ref(),
+        "diff",
+    );
     let (files, error, too_large) =
         checkout::comparison(state, &request.cwd, &request.compare).await;
     let payload = paseo_proto::checkout::CheckoutDiffSubscriptionPayload {
@@ -1495,10 +1544,11 @@ async fn subscribe_file(
     request: &paseo_proto::files::FileSubscribeRequest,
     subscriptions: &mut SocketState,
 ) -> SessionMessage {
-    let subscription_id = request
-        .subscription_id
-        .clone()
-        .unwrap_or_else(|| format!("file-{}", uuid::Uuid::new_v4()));
+    let subscription_id = stream_id(
+        subscriptions.owned,
+        request.subscription_id.as_ref(),
+        "file",
+    );
     let initial = read_file_version(state, &request.cwd, &request.path).await;
     subscriptions.files.insert(
         subscription_id.clone(),

@@ -29,6 +29,7 @@ pub mod providers;
 pub mod rpc;
 pub mod session;
 pub mod status;
+pub mod subscriptions;
 pub mod terminal;
 pub mod timeline;
 pub mod workspaces;

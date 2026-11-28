@@ -1288,3 +1288,91 @@ being idle and attention-free, re-archiving keeping the first instant, both refu
 client errors with upstream's message, delete removing the agent from the directory and from
 `fetchAgent`, a turn in flight stopping under an archive, and `close_items_request` failing fast as
 `unsupported_request` instead of hanging.
+
+### M9 Plan and question permissions (`odd/tasks/client-parity-m9-plan-and-question.md`)
+
+`ExitPlanMode` and `AskUserQuestion` stop being refused: the app gets a `plan` or `question` request
+it already knows how to render. 242 tests green (232 before): `6a04321e3`, `39bd7afb7`, `4ae679c24`,
+`80196aade`.
+
+#### Wire
+
+- `kind` is now a closed enum with upstream's five members (`tool`, `plan`, `question`, `mode`,
+  `other`), serialized lowercase. It used to be a free string hard-coded to `"tool"`.
+- `PermissionRequest` gained `title` and `actions`, both omitted when absent, with
+  `PermissionAction {id, label, behavior, variant?, intent?}` — the shape
+  `messages.ts:576-582` declares, ids and all.
+
+#### Plan
+
+- Kind `plan`, no `title` (upstream sets none and the app synthesizes "Plan"), the CLI's
+  `description`, `metadata.planText` from `input.plan`, and exactly two actions: `reject`
+  (`deny`/`danger`/`dismiss`) and `implement` (`allow`/`primary`/`implement`).
+- `implement_resume` is never offered. It targets `bypassPermissions` or `auto`, and a live change to
+  either cannot be honoured by a process launched without `--dangerously-skip-permissions`.
+- Approving moves the agent to `acceptEdits` twice over: the record takes the mode for the next turn,
+  and the live process receives `control_request {subtype: "set_permission_mode", mode:
+  "acceptEdits"}` so the turn that just got its plan approved can write. A denied plan changes
+  nothing, which matches upstream (`agent.ts:3265-3272` and the deny branch below it).
+
+#### Question
+
+- Kind `question`, `title` from the first question's text, `description` from its option labels joined
+  `" / "`, `allowOther: true` on every question (the app shows its freeform field only then), and no
+  actions.
+- The answer is re-keyed. The app's form writes `answers` under each question's **header**
+  (`question-form-card-core.ts:122,126,132`) while Claude's tool reads them under the **full question
+  text**, so the daemon resolves each question by text first and header second and emits only
+  full-text keys. `allowOther` is stripped on the way back: it is our affordance and the tool would
+  reject it.
+- An answer that resolves nothing is not consumed. Upstream throws before deleting the pending entry
+  so the question stays answerable (`agent.ts:3255-3259`); this daemon leaves it pending and logs at
+  debug, so the app can send a real answer afterwards.
+
+#### The protocol fact that decided the design
+
+The CLI's own strings say a live mode change is honoured only from the process that owns stdin — which
+this daemon is — but one transport capability table lists `direct` with `setPermissionMode: false`, and
+that was enough doubt to make a grep-based design irresponsible. `parity-probe-set-mode.mjs` settled it
+against the real binary (Claude Code 2.1.332, one short turn on `claude-haiku-4-5`):
+
+| Sent | Answer |
+| --- | --- |
+| `set_permission_mode: acceptEdits` | `{"subtype":"success","response":{"mode":"acceptEdits"}}`, then `status permissionMode: acceptEdits` |
+| `set_permission_mode: bypassPermissions` | error: "Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions" |
+| `set_permission_mode: not-a-mode` | error: "must be one of acceptEdits, auto, bypassPermissions, default, dontAsk, plan" |
+| approving `ExitPlanMode`, no mode request | `status permissionMode: default` — the CLI leaves plan mode by itself |
+
+The probe also captured the real `ExitPlanMode` input: `{plan, planFilePath}`. It ran the mode request
+both **after** and **before** the approval answer and the CLI accepted it in both orders, which is why
+the daemon sends it first and then releases the model.
+
+Consequences recorded in the specs: the live change is fire-and-forget (a refusal only means the turn
+keeps asking for permissions, which it was doing anyway), it never targets `bypassPermissions` or
+`auto`, and the CLI enforces the bypass rule on its own — defence in depth, not our guard alone.
+
+#### Advisories
+
+1. The `mode` and `other` permission kinds are modelled but never produced. Nothing in the Claude
+   provider asks for them; upstream's `mode` kind comes from other providers.
+2. The mode catalog still offers four ids. The CLI accepts `auto` and `dontAsk` as well, which the app
+   cannot select here.
+3. No synthetic timeline entry is written for the plan tool call, where upstream pushes a completed
+   `ExitPlanMode` call with `{approved, actionId}`. The transcript already carries the call, so the row
+   exists; it renders as an unknown tool (the M3.4 advisory) and carries no approval metadata.
+4. `detail` is sent only for `kind: "tool"` now. A plan or a question used to carry an `unknown`
+   detail block that duplicated the plan text and the `allowOther` affordance.
+5. In `bypassPermissions` the daemon passes no `--permission-prompt-tool`, so neither tool ever reaches
+   it. Upstream keeps surfacing both even in bypass (`bypass-approval.ts:27,30`), so an agent created
+   in bypass cannot be asked to approve a plan here.
+6. A question whose first entry has empty text is sent with neither `title` nor `description`, which is
+   what upstream does; a question with labels but no text therefore loses the summary line.
+
+#### Probe evidence
+
+The real client library drove `parity-probe-plan-question.mjs` against a daemon with the fake
+`claude`: fifteen steps passed, covering the plan request with its actions and plan text, the approval
+producing `control_request=set_permission_mode:acceptEdits` and moving the agent to `acceptEdits`, the
+next turn launching with `--permission-mode=acceptEdits`, the question request with its title, joined
+labels and `allowOther`, the answer arriving as `answers {"Which provider should I use?": "Codex"}`
+with no `allowOther` anywhere, and a rejected plan leaving the mode at `plan`.

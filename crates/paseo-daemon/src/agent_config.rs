@@ -18,8 +18,9 @@ use std::sync::Arc;
 use paseo_model::agent::StoredAgent;
 use paseo_proto::agent_config::{
     AgentActionPayload, AgentConfigApply, AgentConfigApplyRequest, AgentConfigApplyResponse,
-    AgentProviderNotice, SetAgentModeRequest, SetAgentModeResponse, SetAgentModelRequest,
-    SetAgentModelResponse, SetAgentThinkingRequest, SetAgentThinkingResponse,
+    AgentProviderNotice, SetAgentFeatureRequest, SetAgentFeatureResponse, SetAgentModeRequest,
+    SetAgentModeResponse, SetAgentModelRequest, SetAgentModelResponse, SetAgentThinkingRequest,
+    SetAgentThinkingResponse,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use serde_json::Value;
@@ -260,6 +261,30 @@ async fn apply_bundle(
 
     // A running turn keeps the level it started with, so the app is told when it will land.
     Ok(thinking.and_then(|_| deferred_notice(state, &request.agent_id)))
+}
+
+/// Answers one `set_agent_feature_request` with a refusal, after the checks the family shares.
+///
+/// A Claude feature reaches the provider as an SDK flag setting, and this daemon starts a fresh
+/// `claude` process per turn with no flag for either advertised feature. Accepting the value would
+/// claim state the app cannot see, so the answer is negative but present: the client matches it by
+/// request id and would otherwise wait for an answer that never comes.
+pub async fn set_feature(
+    state: &Arc<DaemonState>,
+    request: &SetAgentFeatureRequest,
+) -> SessionMessage {
+    let error = match check(state, &request.agent_id).await {
+        Ok(_) => Some(format!(
+            "Feature '{}' is not supported by this daemon",
+            request.feature_id
+        )),
+        Err(error) => Some(error),
+    };
+    SessionMessage::Known(KnownMessage::SetAgentFeatureResponse(
+        SetAgentFeatureResponse {
+            payload: answer(&request.request_id, &request.agent_id, error),
+        },
+    ))
 }
 
 /// Answers one `agent.config.apply.request`.

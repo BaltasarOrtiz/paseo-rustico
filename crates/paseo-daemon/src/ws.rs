@@ -582,6 +582,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::SetAgentThinkingRequest(request)) => {
             Some(agent_config::set_thinking(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::SetAgentFeatureRequest(request)) => {
+            Some(agent_config::set_feature(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::AgentConfigApplyRequest(request)) => {
             Some(agent_config::apply_config(state, request).await)
         }

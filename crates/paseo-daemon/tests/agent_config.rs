@@ -793,3 +793,55 @@ async fn a_bundle_that_patches_provider_options_is_refused() {
     let record = record_of(&fixture, &agent_id);
     assert_eq!(record["config"].get("model"), None, "record = {record}");
 }
+
+async fn set_feature(ws: &mut Ws, agent_id: &str, feature_id: &str, value: Value) -> Value {
+    ask(
+        ws,
+        json!({
+            "type": "set_agent_feature_request",
+            "requestId": "feat-1",
+            "agentId": agent_id,
+            "featureId": feature_id,
+            "value": value
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn set_agent_feature_is_answered_with_a_refusal() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = set_feature(&mut ws, &agent_id, "fast_mode", json!(true)).await;
+
+    // An answer, not a failure: the client waits for this message by request id.
+    assert_eq!(
+        reply["type"], "set_agent_feature_response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["requestId"], "feat-1");
+    assert_eq!(reply["payload"]["agentId"], agent_id.as_str());
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["error"], "Feature 'fast_mode' is not supported by this daemon",
+        "reply = {reply}"
+    );
+
+    // Nothing was stored: no feature reaches this daemon's records.
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record.get("features"), None, "record = {record}");
+
+    // The agent checks come first, as they do for the rest of the family.
+    let missing = set_feature(&mut ws, "agt_missing", "fast_mode", json!(true)).await;
+    assert_eq!(missing["payload"]["accepted"], false, "reply = {missing}");
+    assert_eq!(
+        missing["payload"]["error"], "Agent not found: agt_missing",
+        "reply = {missing}"
+    );
+
+    // The socket is still served after a refusal.
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["id"], agent_id.as_str(), "agent = {agent}");
+}

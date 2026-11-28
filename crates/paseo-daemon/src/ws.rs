@@ -1342,7 +1342,28 @@ async fn close(socket: &mut WebSocket, code: CloseCode, reason: &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::{constant_time_eq, derive_workspace_status};
+
+    use paseo_model::agent::StoredAgent;
+    use paseo_model::workspace::WorkspaceBucket;
+    use serde_json::{json, Value};
+
+    /// One agent from the fields the bucket rules read.
+    fn agent(id: &str, fields: &Value) -> StoredAgent {
+        let mut base = json!({
+            "id": id,
+            "provider": "claude",
+            "cwd": "H:/work/app",
+            "createdAt": "2026-11-27T09:00:00Z",
+            "updatedAt": "2026-11-27T10:00:00Z"
+        });
+        if let (Some(base), Some(fields)) = (base.as_object_mut(), fields.as_object()) {
+            for (key, value) in fields {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::from_value(base).expect("a stored agent")
+    }
 
     #[test]
     fn constant_time_eq_matches_only_identical_secrets() {
@@ -1351,5 +1372,43 @@ mod tests {
         assert!(!constant_time_eq(b"s3cret", b"s3cret!"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    /// The four busy buckets are only reachable while this process runs: a restart settles the status
+    /// and the permission attention behind the first and the last. The priority itself still holds.
+    #[test]
+    fn the_bucket_is_the_highest_priority_state_of_the_contributing_agents() {
+        let asking = agent(
+            "asking",
+            &json!({ "lastStatus": "idle", "requiresAttention": true,
+                     "attentionReason": "permission" }),
+        );
+        let failed = agent(
+            "failed",
+            &json!({ "lastStatus": "error", "requiresAttention": true,
+                     "attentionReason": "error" }),
+        );
+        let running = agent("running", &json!({ "lastStatus": "running" }));
+        let finished = agent(
+            "finished",
+            &json!({ "requiresAttention": true, "attentionReason": "finished" }),
+        );
+        let idle = agent("idle", &json!({ "lastStatus": "idle" }));
+        let hidden = agent(
+            "background",
+            &json!({ "lastStatus": "running", "background": true }),
+        );
+
+        let bucket = |agents: &[&StoredAgent]| derive_workspace_status(agents).0;
+        assert_eq!(
+            bucket(&[&idle, &asking, &failed, &running, &hidden]),
+            WorkspaceBucket::NeedsInput
+        );
+        assert_eq!(bucket(&[&idle, &failed, &running]), WorkspaceBucket::Failed);
+        assert_eq!(bucket(&[&idle, &running]), WorkspaceBucket::Running);
+        assert_eq!(bucket(&[&idle, &finished]), WorkspaceBucket::Attention);
+        assert_eq!(bucket(&[&idle]), WorkspaceBucket::Done);
+        // Nothing contributes, so nothing is named.
+        assert_eq!(bucket(&[&hidden]), WorkspaceBucket::Done);
     }
 }

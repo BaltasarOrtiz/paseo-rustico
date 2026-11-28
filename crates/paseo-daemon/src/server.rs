@@ -8,12 +8,13 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use paseo_model::agent::StoredAgent;
+use paseo_model::agent::{AgentStatus, AttentionReason, StoredAgent};
 use paseo_model::project::Project;
 use paseo_model::workspace::Workspace;
 use paseo_proto::status::StatusPayload;
 use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
 
+use crate::records::write_record;
 use crate::state::{AgentChanged, DaemonState};
 
 /// How often the agent store is re-read for changes made by other processes.
@@ -148,9 +149,43 @@ async fn load_workspaces(state: &Arc<DaemonState>) {
 }
 
 async fn load_agents(state: &Arc<DaemonState>) {
-    let agents = read_agents(&state.home.agents_path(), true).agents;
+    let mut agents = read_agents(&state.home.agents_path(), true).agents;
+    // Once, here, before the poller starts: a record the last process left mid-turn is corrected
+    // before anything can read it, and the file is rewritten so the next reader agrees.
+    for agent in &mut agents {
+        if !settle(agent) {
+            continue;
+        }
+        if let Err(error) = write_record(&state.home, agent) {
+            tracing::warn!(%error, agent = %agent.id, "could not rewrite a settled agent record");
+        }
+    }
     tracing::info!(count = agents.len(), "agents loaded");
     *state.agents.write().await = agents;
+}
+
+/// Settles what a restart cannot keep. `true` when the record changed.
+///
+/// No turn survives a restart, so a stopped process cannot leave an agent running or initializing: a
+/// record that says otherwise makes the app wait for work that will never happen. Attention raised by
+/// a permission question is settled too, because `pendingPermissions` lives in memory only and the
+/// question died with the previous process, leaving a card nobody can answer. `finished` and `error`
+/// attention is kept, because it still describes what happened.
+fn settle(agent: &mut StoredAgent) -> bool {
+    let mut changed = false;
+    if agent.last_status.is_busy() {
+        agent.last_status = AgentStatus::Idle;
+        changed = true;
+    }
+    if agent.attention_reason == Some(AttentionReason::Permission)
+        && agent.pending_permissions.is_empty()
+    {
+        agent.requires_attention = false;
+        agent.attention_reason = None;
+        agent.attention_timestamp = None;
+        changed = true;
+    }
+    changed
 }
 
 /// What one pass over the agent store found.

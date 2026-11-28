@@ -1,7 +1,10 @@
 //! Workspace status derived from the stored agents.
 //!
 //! A workspace bucket is the highest-priority bucket of its non-background agents:
-//! `needs_input`, `failed`, `running`, `attention`, `done`.
+//! `needs_input`, `failed`, `running`, `attention`, `done`. Two of those cannot come from a record a
+//! restart reads: a busy status settles on load, and permission attention with no question left to
+//! answer settles with it. Their priority is exercised by the unit test in `ws.rs`, and the fixtures
+//! below show what the store is worth after a restart.
 
 mod common;
 
@@ -260,11 +263,13 @@ async fn workspace_status_is_derived_from_agent_buckets() {
     };
 
     assert_eq!(by_id("ws_done")["status"], "done");
-    assert_eq!(by_id("ws_running")["status"], "running");
+    // No turn survives a restart, so a record that says `running` reads as settled.
+    assert_eq!(by_id("ws_running")["status"], "done");
     let failed = by_id("ws_failed");
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["statusEnteredAt"], "2026-11-27T12:00:00Z");
-    assert_eq!(by_id("ws_input")["status"], "needs_input");
+    // The question a `permission` attention was waiting on died with the previous process.
+    assert_eq!(by_id("ws_input")["status"], "done");
     assert_eq!(by_id("ws_background")["status"], "done");
     // An internal agent never contributes to its workspace bucket.
     assert_eq!(by_id("ws_internal")["status"], "done");

@@ -1,4 +1,5 @@
-//! Creating an agent, sending it a message and cancelling its turn.
+//! Creating an agent, sending it a message, cancelling its turn and taking it out of the
+//! directory: archiving it, or deleting it.
 
 use std::collections::BTreeMap;
 
@@ -123,4 +124,66 @@ pub struct CancelAgentPayload {
     /// Why it failed, omitted on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// `archive_agent_request`: keep the agent's record but take it out of the directory.
+///
+/// Its answer is [`AgentArchivedMessage`], not a `*_response` and not an event: the reply reaches
+/// the requesting socket only, and other clients learn from the directory stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveAgentRequest {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// The agent to archive.
+    pub agent_id: String,
+}
+
+/// `agent_archived`: the answer to an [`ArchiveAgentRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentArchivedMessage {
+    /// The response body.
+    pub payload: AgentArchivedPayload,
+}
+
+/// The body of an `agent_archived`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentArchivedPayload {
+    /// Echo of the agent id.
+    pub agent_id: String,
+    /// The instant the record kept as `archivedAt`, which is the one the client should show.
+    pub archived_at: String,
+    /// Echo of the request id.
+    pub request_id: String,
+}
+
+/// `delete_agent_request`: remove the agent's record and its place in the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAgentRequest {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// The agent to delete.
+    pub agent_id: String,
+}
+
+/// `agent_deleted`: the answer to a [`DeleteAgentRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDeletedMessage {
+    /// The response body.
+    pub payload: AgentDeletedPayload,
+}
+
+/// The body of an `agent_deleted`.
+///
+/// The notice carries nothing but these two ids: upstream has no other field and this daemon adds
+/// none, because a failure is an `rpc_error` and not a body of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDeletedPayload {
+    /// Echo of the agent id.
+    pub agent_id: String,
+    /// Echo of the request id.
+    pub request_id: String,
 }

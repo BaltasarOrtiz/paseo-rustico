@@ -30,7 +30,8 @@ use crate::daemon::{
     GetDaemonConfigResponse,
 };
 use crate::lifecycle::{
-    CancelAgentRequest, CancelAgentResponse, CreateAgentRequest, SendAgentMessageRequest,
+    AgentArchivedMessage, AgentDeletedMessage, ArchiveAgentRequest, CancelAgentRequest,
+    CancelAgentResponse, CreateAgentRequest, DeleteAgentRequest, SendAgentMessageRequest,
     SendAgentMessageResponse,
 };
 use crate::permissions::{
@@ -114,6 +115,18 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CancelAgentRequest`].
     #[serde(rename = "cancel_agent_response")]
     CancelAgentResponse(Box<CancelAgentResponse>),
+    /// Archive an agent: keep its record and take it out of the directory.
+    #[serde(rename = "archive_agent_request")]
+    ArchiveAgentRequest(ArchiveAgentRequest),
+    /// The answer to [`KnownMessage::ArchiveAgentRequest`].
+    #[serde(rename = "agent_archived")]
+    AgentArchived(AgentArchivedMessage),
+    /// Delete an agent: remove its record.
+    #[serde(rename = "delete_agent_request")]
+    DeleteAgentRequest(DeleteAgentRequest),
+    /// The answer to [`KnownMessage::DeleteAgentRequest`].
+    #[serde(rename = "agent_deleted")]
+    AgentDeleted(AgentDeletedMessage),
     /// Change an agent's permission mode.
     #[serde(rename = "set_agent_mode_request")]
     SetAgentModeRequest(SetAgentModeRequest),
@@ -224,6 +237,10 @@ impl KnownMessage {
         "send_agent_message_response",
         "cancel_agent_request",
         "cancel_agent_response",
+        "archive_agent_request",
+        "agent_archived",
+        "delete_agent_request",
+        "agent_deleted",
         "set_agent_mode_request",
         "set_agent_mode_response",
         "set_agent_model_request",
@@ -329,6 +346,10 @@ impl SessionMessage {
                 KnownMessage::SendAgentMessageResponse(_) => "send_agent_message_response",
                 KnownMessage::CancelAgentRequest(_) => "cancel_agent_request",
                 KnownMessage::CancelAgentResponse(_) => "cancel_agent_response",
+                KnownMessage::ArchiveAgentRequest(_) => "archive_agent_request",
+                KnownMessage::AgentArchived(_) => "agent_archived",
+                KnownMessage::DeleteAgentRequest(_) => "delete_agent_request",
+                KnownMessage::AgentDeleted(_) => "agent_deleted",
                 KnownMessage::SetAgentModeRequest(_) => "set_agent_mode_request",
                 KnownMessage::SetAgentModeResponse(_) => "set_agent_mode_response",
                 KnownMessage::SetAgentModelRequest(_) => "set_agent_model_request",
@@ -408,6 +429,12 @@ impl SessionMessage {
             Self::Known(KnownMessage::CancelAgentRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
+            Self::Known(KnownMessage::ArchiveAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::DeleteAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
             Self::Known(KnownMessage::SetAgentModeRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
@@ -468,6 +495,7 @@ impl SessionMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lifecycle::{AgentArchivedPayload, AgentDeletedPayload};
 
     #[test]
     fn server_info_round_trips_with_the_status_tag() {
@@ -808,8 +836,97 @@ mod tests {
     }
 
     #[test]
+    fn the_removal_messages_round_trip_with_their_discriminators() {
+        let archive_request = serde_json::json!({
+            "type": "archive_agent_request",
+            "requestId": "arch-1",
+            "agentId": "agt_1"
+        });
+        let message = known(&archive_request);
+        assert_eq!(message.message_type(), "archive_agent_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("arch-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), archive_request);
+
+        let archived = serde_json::json!({
+            "type": "agent_archived",
+            "payload": {
+                "agentId": "agt_1",
+                "archivedAt": "2026-11-28T00:00:00Z",
+                "requestId": "arch-1"
+            }
+        });
+        let message = known(&archived);
+        assert_eq!(message.message_type(), "agent_archived");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), archived);
+
+        let delete_request = serde_json::json!({
+            "type": "delete_agent_request",
+            "requestId": "del-1",
+            "agentId": "agt_1"
+        });
+        let message = known(&delete_request);
+        assert_eq!(message.message_type(), "delete_agent_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("del-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), delete_request);
+
+        let deleted = serde_json::json!({
+            "type": "agent_deleted",
+            "payload": { "agentId": "agt_1", "requestId": "del-1" }
+        });
+        let message = known(&deleted);
+        assert_eq!(message.message_type(), "agent_deleted");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), deleted);
+    }
+
+    #[test]
+    fn the_removal_notices_pin_their_exact_payloads() {
+        let archived = SessionMessage::Known(KnownMessage::AgentArchived(AgentArchivedMessage {
+            payload: AgentArchivedPayload {
+                agent_id: "agt_1".to_string(),
+                archived_at: "2026-11-28T00:00:00Z".to_string(),
+                request_id: "arch-1".to_string(),
+            },
+        }));
+        assert_eq!(
+            serde_json::to_value(&archived).unwrap(),
+            serde_json::json!({
+                "type": "agent_archived",
+                "payload": {
+                    "agentId": "agt_1",
+                    "archivedAt": "2026-11-28T00:00:00Z",
+                    "requestId": "arch-1"
+                }
+            })
+        );
+
+        let deleted = SessionMessage::Known(KnownMessage::AgentDeleted(AgentDeletedMessage {
+            payload: AgentDeletedPayload {
+                agent_id: "agt_1".to_string(),
+                request_id: "del-1".to_string(),
+            },
+        }));
+        assert_eq!(
+            serde_json::to_value(&deleted).unwrap(),
+            serde_json::json!({
+                "type": "agent_deleted",
+                "payload": { "agentId": "agt_1", "requestId": "del-1" }
+            })
+        );
+    }
+
+    #[test]
     fn the_new_message_types_are_in_the_catalog() {
         for message_type in [
+            "archive_agent_request",
+            "agent_archived",
+            "delete_agent_request",
+            "agent_deleted",
             "agent_attention_required",
             "set_agent_thinking_request",
             "set_agent_thinking_response",

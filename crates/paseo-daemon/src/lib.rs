@@ -10,6 +10,7 @@
 
 pub mod agent_config;
 pub mod attention;
+pub mod git;
 pub mod history;
 pub mod instant;
 pub mod lifecycle;

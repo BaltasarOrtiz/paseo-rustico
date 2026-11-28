@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use paseo_model::project::Project;
+use paseo_model::workspace::Workspace;
 use paseo_proto::status::{
     Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
 };
@@ -25,6 +26,8 @@ pub struct DaemonState {
     pub started_at: String,
     /// Registered projects. A registry write goes through this lock, serially.
     pub projects: RwLock<Vec<Project>>,
+    /// Registered workspaces, loaded from the persisted registry.
+    pub workspaces: RwLock<Vec<Workspace>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -51,6 +54,7 @@ impl DaemonState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: now_rfc3339(),
             projects: RwLock::new(Vec::new()),
+            workspaces: RwLock::new(Vec::new()),
             password: password.filter(|value| !value.is_empty()),
         })
     }

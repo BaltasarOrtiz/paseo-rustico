@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use paseo_model::project::Project;
+use paseo_model::workspace::Workspace;
 use paseo_proto::status::StatusPayload;
 use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
 
@@ -61,6 +62,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         password,
     );
     load_projects(&state).await;
+    load_workspaces(&state).await;
 
     let record = PidRecord {
         pid: std::process::id(),
@@ -113,6 +115,24 @@ async fn load_projects(state: &Arc<DaemonState>) {
 
     tracing::info!(count = projects.len(), "projects loaded");
     *state.projects.write().await = projects;
+}
+
+async fn load_workspaces(state: &Arc<DaemonState>) {
+    let path = state.home.workspaces_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        // A missing registry is an empty list, not an error.
+        return;
+    };
+
+    // The upstream registry is a bare array of persisted workspace records. An object wrapper
+    // is a legacy shape this daemon never wrote, so a file that does not parse is ignored.
+    let workspaces: Vec<Workspace> = serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::warn!(%error, path = %path.display(), "ignoring an unreadable workspaces registry");
+        Vec::new()
+    });
+
+    tracing::info!(count = workspaces.len(), "workspaces loaded");
+    *state.workspaces.write().await = workspaces;
 }
 
 async fn health() -> impl IntoResponse {

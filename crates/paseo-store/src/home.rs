@@ -106,6 +106,12 @@ impl PaseoHome {
         self.root.join("projects").join("projects.json")
     }
 
+    /// Path to the workspaces registry.
+    #[must_use]
+    pub fn workspaces_path(&self) -> PathBuf {
+        self.root.join("projects").join("workspaces.json")
+    }
+
     /// Returns the daemon identity, creating one on first use.
     ///
     /// The file holds a bare UUID with no wrapper, matching the TypeScript daemon so a home can
@@ -180,6 +186,12 @@ mod tests {
             first
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspaces_path_lives_under_projects() {
+        let home = PaseoHome::at("C:/tmp/paseo");
+        assert!(home.workspaces_path().ends_with("projects/workspaces.json"));
     }
 
     #[test]

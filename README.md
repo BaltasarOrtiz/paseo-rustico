@@ -56,6 +56,13 @@ cargo run -p paseo-cli -- daemon run
 The daemon listens on `127.0.0.1:6767` and keeps its state in `~/.paseo` unless
 `PASEO_HOME` says otherwise.
 
+### Toolchain and MSRV
+
+`rust-toolchain.toml` pins the toolchain to 1.100.1. The minimum supported Rust version is
+**1.89**, declared as `rust-version` in `Cargo.toml`; it is the floor imposed by the committed
+`Cargo.lock` (`time 0.3.55` needs 1.88, `uuid 1.29.3` needs 1.89). CI checks the MSRV in its own
+job and runs fmt, clippy and the test suite on Linux, macOS and Windows.
+
 ## Try it
 
 ```sh

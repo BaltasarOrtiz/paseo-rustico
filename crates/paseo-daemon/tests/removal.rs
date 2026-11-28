@@ -37,6 +37,7 @@ struct Fixture {
     harness: Harness,
     home: PaseoHome,
     cwd: String,
+    claude: PathBuf,
 }
 
 async fn start() -> Fixture {
@@ -74,11 +75,16 @@ async fn start() -> Fixture {
     let harness = Harness::start_full(
         home.clone(),
         None,
-        Some(claude),
+        Some(claude.clone()),
         Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))),
     )
     .await;
-    Fixture { harness, home, cwd }
+    Fixture {
+        harness,
+        home,
+        cwd,
+        claude,
+    }
 }
 
 async fn connect(fixture: &Fixture) -> Ws {
@@ -116,6 +122,25 @@ impl Inbox {
         ws.send(json!({ "type": "session", "message": request }))
             .await;
         self.until(ws, wanted).await
+    }
+
+    /// Reads the next `agent_stream` carrying `event_type`; events of other kinds are dropped.
+    async fn until_stream(&mut self, ws: &mut Ws, event_type: &str) -> Value {
+        let wanted = |message: &Value| {
+            message["type"] == "agent_stream" && message["payload"]["event"]["type"] == event_type
+        };
+        if let Some(index) = self.held.iter().position(wanted) {
+            return self.held.remove(index);
+        }
+        loop {
+            let message = ws.next_json().await["message"].clone();
+            if wanted(&message) {
+                return message;
+            }
+            if message["type"] != "agent_stream" {
+                self.held.push(message);
+            }
+        }
     }
 }
 
@@ -223,6 +248,50 @@ fn archive_request(agent_id: &str, request_id: &str) -> Value {
         "requestId": request_id,
         "agentId": agent_id
     })
+}
+
+fn delete_request(agent_id: &str, request_id: &str) -> Value {
+    json!({
+        "type": "delete_agent_request",
+        "requestId": request_id,
+        "agentId": agent_id
+    })
+}
+
+/// Subscribes the socket to one agent's live stream, so a cancelled turn is visible.
+async fn watch_timeline(inbox: &mut Inbox, ws: &mut Ws, agent_id: &str) {
+    inbox
+        .ask(
+            ws,
+            json!({
+                "type": "agent.timeline.set_subscription.request",
+                "requestId": "watch-1",
+                "agentIds": [agent_id]
+            }),
+            "agent.timeline.set_subscription.response",
+        )
+        .await;
+}
+
+/// Every transcript the provider wrote under its own state directory.
+fn transcripts(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, found);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(dir, &mut found);
+    found.sort();
+    found
 }
 
 #[tokio::test]
@@ -420,6 +489,205 @@ async fn archiving_an_unknown_agent_is_an_rpc_error() {
     assert_eq!(reply["payload"]["code"], "handler_error", "reply = {reply}");
     assert_eq!(
         reply["payload"]["requestType"], "archive_agent_request",
+        "reply = {reply}"
+    );
+    assert_eq!(
+        reply["payload"]["error"], "Request failed: Agent not found: agt_missing",
+        "reply = {reply}"
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_the_record_and_answers_with_the_ids() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+    let agent_id = create(&mut inbox, &mut ws, &fixture).await;
+    assert!(record_file(&fixture.home, &agent_id).is_some());
+
+    let reply = inbox
+        .ask(&mut ws, delete_request(&agent_id, "del-1"), "agent_deleted")
+        .await;
+
+    assert_eq!(
+        reply["payload"]["agentId"],
+        agent_id.as_str(),
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["requestId"], "del-1", "reply = {reply}");
+    assert_eq!(
+        reply["payload"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "the notice carries nothing but the ids: {reply}"
+    );
+    assert!(
+        record_file(&fixture.home, &agent_id).is_none(),
+        "the record file is gone"
+    );
+}
+
+#[tokio::test]
+async fn delete_announces_the_removal_to_directory_subscribers() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+    let agent_id = create(&mut inbox, &mut ws, &fixture).await;
+    subscribe(&mut inbox, &mut ws).await;
+
+    ws.send(json!({ "type": "session", "message": delete_request(&agent_id, "del-1") }))
+        .await;
+
+    let update = inbox.until(&mut ws, "agent_update").await;
+    assert_eq!(update["payload"]["kind"], "remove", "update = {update}");
+    assert_eq!(
+        update["payload"]["agentId"],
+        agent_id.as_str(),
+        "update = {update}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_agent_leaves_the_directory_listing() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+    let agent_id = create(&mut inbox, &mut ws, &fixture).await;
+
+    let reply = inbox
+        .ask(&mut ws, delete_request(&agent_id, "del-1"), "agent_deleted")
+        .await;
+    assert_eq!(
+        reply["payload"]["agentId"],
+        agent_id.as_str(),
+        "reply = {reply}"
+    );
+
+    assert!(
+        listed_agents(&mut inbox, &mut ws).await.is_empty(),
+        "a deleted agent is not in the directory"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_running_agent_cancels_the_turn_and_removes_the_record() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+    let agent_id = create(&mut inbox, &mut ws, &fixture).await;
+    watch_timeline(&mut inbox, &mut ws, &agent_id).await;
+
+    send_prompt(&mut inbox, &mut ws, &agent_id, "!slow").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let running = record_of(&fixture.home, &agent_id);
+    assert_eq!(running["lastStatus"], "running", "record = {running}");
+
+    ws.send(json!({ "type": "session", "message": delete_request(&agent_id, "del-1") }))
+        .await;
+
+    // The cancel lands before the record is removed: without it the turn would outlive the agent.
+    let cancelled = inbox.until_stream(&mut ws, "turn_canceled").await;
+    assert_eq!(
+        cancelled["payload"]["agentId"],
+        agent_id.as_str(),
+        "event = {cancelled}"
+    );
+    let reply = inbox.until(&mut ws, "agent_deleted").await;
+    assert_eq!(
+        reply["payload"]["agentId"],
+        agent_id.as_str(),
+        "reply = {reply}"
+    );
+    assert!(record_file(&fixture.home, &agent_id).is_none());
+
+    // A whole poll cycle later nothing wrote the record back.
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    assert!(record_file(&fixture.home, &agent_id).is_none());
+
+    let cancelled = inbox
+        .ask(
+            &mut ws,
+            json!({
+                "type": "cancel_agent_request",
+                "requestId": "cancel-1",
+                "agentId": agent_id
+            }),
+            "cancel_agent_response",
+        )
+        .await;
+    assert_eq!(
+        cancelled["payload"]["agent"],
+        Value::Null,
+        "reply = {cancelled}"
+    );
+    assert_eq!(
+        cancelled["payload"]["error"],
+        format!("Agent not found: {agent_id}"),
+        "reply = {cancelled}"
+    );
+}
+
+#[tokio::test]
+async fn delete_leaves_the_provider_transcript_and_every_other_agent_alone() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+    let doomed = create(&mut inbox, &mut ws, &fixture).await;
+    let sibling = create(&mut inbox, &mut ws, &fixture).await;
+
+    // A finished turn writes a transcript under the provider's own state directory.
+    send_prompt(&mut inbox, &mut ws, &doomed, "hello").await;
+    inbox.until(&mut ws, "agent_attention_required").await;
+    let written = transcripts(&fixture.claude);
+    assert!(!written.is_empty(), "the provider wrote a transcript");
+    let sibling_record = record_of(&fixture.home, &sibling);
+
+    let reply = inbox
+        .ask(&mut ws, delete_request(&doomed, "del-1"), "agent_deleted")
+        .await;
+    assert_eq!(
+        reply["payload"]["agentId"],
+        doomed.as_str(),
+        "reply = {reply}"
+    );
+
+    assert!(record_file(&fixture.home, &doomed).is_none());
+    assert_eq!(
+        transcripts(&fixture.claude),
+        written,
+        "the provider's transcripts are not the daemon's to remove"
+    );
+    assert!(
+        Path::new(&fixture.cwd).is_dir(),
+        "delete removes no directory"
+    );
+    assert_eq!(
+        record_of(&fixture.home, &sibling),
+        sibling_record,
+        "another agent's record is untouched"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_unknown_agent_is_an_rpc_error() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let mut inbox = Inbox::default();
+
+    let reply = inbox
+        .ask(
+            &mut ws,
+            delete_request("agt_missing", "del-missing"),
+            "rpc_error",
+        )
+        .await;
+
+    assert_eq!(
+        reply["payload"]["requestId"], "del-missing",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["code"], "handler_error", "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["requestType"], "delete_agent_request",
         "reply = {reply}"
     );
     assert_eq!(

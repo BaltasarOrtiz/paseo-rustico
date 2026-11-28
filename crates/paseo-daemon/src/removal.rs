@@ -9,16 +9,22 @@
 use std::sync::Arc;
 
 use paseo_model::agent::{AgentStatus, StoredAgent};
-use paseo_proto::lifecycle::{AgentArchivedMessage, AgentArchivedPayload, ArchiveAgentRequest};
+use paseo_proto::lifecycle::{
+    AgentArchivedMessage, AgentArchivedPayload, AgentDeletedMessage, AgentDeletedPayload,
+    ArchiveAgentRequest, DeleteAgentRequest,
+};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
-use crate::records::update_agent;
+use crate::records::{discard_agent, update_agent};
 use crate::runner::cancel_turn;
 use crate::state::{now_rfc3339, DaemonState};
 
 /// The `type` of the request an archive failure answers.
 const ARCHIVE_REQUEST: &str = "archive_agent_request";
+
+/// The `type` of the request a delete failure answers.
+const DELETE_REQUEST: &str = "delete_agent_request";
 
 /// How many characters of an RFC-3339 instant spell its calendar second.
 const SECOND_WIDTH: usize = 19;
@@ -109,6 +115,27 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
         payload: AgentArchivedPayload {
             agent_id: agent_id.to_string(),
             archived_at,
+            request_id: request.request_id.clone(),
+        },
+    }))
+}
+
+/// Answers one `delete_agent_request`: cancels the turn, removes the agent's own record and answers
+/// with the two ids the notice carries.
+///
+/// The record is the only thing removed. The provider's transcript under its own state directory,
+/// the working directory and the repository are not this daemon's to delete, whatever the caller
+/// assumes.
+pub async fn delete(state: &Arc<DaemonState>, request: &DeleteAgentRequest) -> SessionMessage {
+    let agent_id = request.agent_id.as_str();
+    cancel_turn(state, agent_id).await;
+    if !discard_agent(state, agent_id).await {
+        // A mistyped id is refused rather than answered with a silent success.
+        return not_found(&request.request_id, agent_id, DELETE_REQUEST);
+    }
+    SessionMessage::Known(KnownMessage::AgentDeleted(AgentDeletedMessage {
+        payload: AgentDeletedPayload {
+            agent_id: agent_id.to_string(),
             request_id: request.request_id.clone(),
         },
     }))

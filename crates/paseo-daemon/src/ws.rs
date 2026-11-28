@@ -576,6 +576,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::ArchiveAgentRequest(request)) => {
             Some(removal::archive(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::DeleteAgentRequest(request)) => {
+            Some(removal::delete(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::SetAgentModeRequest(request)) => {
             Some(agent_config::set_mode(state, request).await)
         }

@@ -142,20 +142,21 @@ pub async fn insert_agent(state: &Arc<DaemonState>, agent: StoredAgent) -> std::
     Ok(())
 }
 
-/// Removes an agent that could not be started: its record and its place in memory.
-pub async fn discard_agent(state: &Arc<DaemonState>, agent_id: &str) {
+/// Removes an agent: its record and its place in memory. `false` when there was no such agent.
+pub async fn discard_agent(state: &Arc<DaemonState>, agent_id: &str) -> bool {
     let _serial = state.agent_write.lock().await;
     let removed = {
         let mut agents = state.agents.write().await;
         let position = agents.iter().position(|agent| agent.id == agent_id);
         position.map(|index| agents.remove(index))
     };
-    let Some(removed) = removed else { return };
+    let Some(removed) = removed else { return false };
     let _ = std::fs::remove_file(record_path(&state.home, &removed));
     let _ = state.agent_changes.send(AgentChanged {
         id: agent_id.to_string(),
         before: Some(Box::new(removed)),
     });
+    true
 }
 
 #[cfg(test)]

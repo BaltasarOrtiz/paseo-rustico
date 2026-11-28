@@ -11,7 +11,17 @@ use paseo_proto::providers::{
 pub const CLAUDE: &str = "claude";
 
 /// The permission modes Claude Code takes, in the order the composer lists them.
-pub const CLAUDE_MODES: [&str; 4] = ["plan", "default", "acceptEdits", "bypassPermissions"];
+///
+/// `auto` is fourth, where upstream's own catalog puts it. It is advertised because it was verified
+/// against the installed CLI, not assumed: `--permission-mode=auto` runs a turn to completion on this
+/// account.
+pub const CLAUDE_MODES: [&str; 5] = [
+    "plan",
+    "default",
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+];
 
 /// The mode a new Claude agent starts in: every tool that needs permission asks.
 pub const CLAUDE_DEFAULT_MODE: &str = "default";
@@ -57,10 +67,17 @@ pub fn find_claude(configured: Option<&Path>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn mode(id: &str, label: &str, icon: &str, color_tier: &str) -> ProviderMode {
+fn mode(
+    id: &str,
+    label: &str,
+    icon: &str,
+    color_tier: &str,
+    description: Option<&str>,
+) -> ProviderMode {
     ProviderMode {
         id: id.to_string(),
         label: label.to_string(),
+        description: description.map(ToString::to_string),
         icon: icon.to_string(),
         color_tier: color_tier.to_string(),
     }
@@ -73,10 +90,29 @@ fn mode(id: &str, label: &str, icon: &str, color_tier: &str) -> ProviderMode {
 #[must_use]
 pub fn claude_modes() -> Vec<ProviderMode> {
     vec![
-        mode("plan", "Plan Mode", "ShieldEllipsis", "planning"),
-        mode("default", "Always Ask", "Shield", "safe"),
-        mode("acceptEdits", "Accept File Edits", "ShieldPlus", "moderate"),
-        mode("bypassPermissions", "Bypass", "ShieldOff", "dangerous"),
+        mode("plan", "Plan Mode", "ShieldEllipsis", "planning", None),
+        mode("default", "Always Ask", "Shield", "safe", None),
+        mode(
+            "acceptEdits",
+            "Accept File Edits",
+            "ShieldPlus",
+            "moderate",
+            None,
+        ),
+        mode(
+            "auto",
+            "Auto mode",
+            "ShieldCheck",
+            "moderate",
+            Some("Uses a model classifier to review permission prompts automatically"),
+        ),
+        mode(
+            "bypassPermissions",
+            "Bypass",
+            "ShieldOff",
+            "dangerous",
+            None,
+        ),
     ]
 }
 

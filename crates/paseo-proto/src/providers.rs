@@ -85,6 +85,9 @@ pub struct ProviderMode {
     pub id: String,
     /// The name shown in the composer.
     pub label: String,
+    /// One line about what the mode does, omitted when the catalog says nothing about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The icon name.
     pub icon: String,
     /// How risky the mode is, which colors it.

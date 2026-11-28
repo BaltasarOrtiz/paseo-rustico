@@ -388,7 +388,13 @@ async fn claude_agents_advertise_the_modes_the_composer_offers() {
         .collect();
     assert_eq!(
         modes,
-        vec!["plan", "default", "acceptEdits", "bypassPermissions"],
+        vec![
+            "plan",
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions"
+        ],
         "agent = {agent}"
     );
 

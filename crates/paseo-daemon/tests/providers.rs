@@ -46,15 +46,30 @@ async fn claude_is_ready_when_the_binary_exists() {
     assert_eq!(claude["enabled"], true);
     assert_eq!(claude["label"], "Claude");
     assert_eq!(claude["defaultModeId"], "default");
-    let modes: Vec<&str> = claude["modes"]
-        .as_array()
-        .expect("modes")
+    let offered = claude["modes"].as_array().expect("modes");
+    let modes: Vec<&str> = offered
         .iter()
         .map(|mode| mode["id"].as_str().expect("mode id"))
         .collect();
     assert_eq!(
         modes,
-        vec!["plan", "default", "acceptEdits", "bypassPermissions"]
+        vec![
+            "plan",
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions"
+        ]
+    );
+    // `auto` sits where upstream puts it and carries upstream's wording.
+    let auto = offered
+        .iter()
+        .find(|mode| mode["id"] == "auto")
+        .unwrap_or_else(|| panic!("the catalog offers no auto mode: {claude}"));
+    assert_eq!(auto["label"], "Auto mode", "auto = {auto}");
+    assert_eq!(
+        auto["description"], "Uses a model classifier to review permission prompts automatically",
+        "auto = {auto}"
     );
 
     let catalog = claude["models"].as_array().expect("models");

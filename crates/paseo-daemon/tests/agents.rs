@@ -234,7 +234,13 @@ async fn fetch_agents_request_serves_the_stored_directory() {
         .collect();
     assert_eq!(
         modes,
-        vec!["plan", "default", "acceptEdits", "bypassPermissions"],
+        vec![
+            "plan",
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions"
+        ],
         "agent = {agent}"
     );
     assert_eq!(agent["pendingPermissions"], json!([]));

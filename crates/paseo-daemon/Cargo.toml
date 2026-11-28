@@ -18,7 +18,7 @@ axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio.workspace = true
 tracing.workspace = true
 # The same version axum already links; used only to recognize a size-limit read error.

@@ -150,15 +150,12 @@ fn scratch_home_with_directory() -> PaseoHome {
     home
 }
 
-/// The directory's projects and workspaces, plus two listed agents.
-fn scratch_home_with_agents() -> PaseoHome {
+/// The directory's projects and workspaces, plus one listed agent per `(id, updatedAt)`.
+fn scratch_home_with_agents(agents: &[(&str, &str)]) -> PaseoHome {
     let home = scratch_home_with_directory();
     let dir = home.agents_path().join("paseo-rustico-agents");
     fs::create_dir_all(&dir).expect("create the agent record directory");
-    for (id, updated_at) in [
-        ("agt_one", "2026-11-27T10:00:00Z"),
-        ("agt_two", "2026-11-27T11:00:00Z"),
-    ] {
+    for (id, updated_at) in agents {
         let record = json!({
             "id": id,
             "provider": "claude",
@@ -174,6 +171,74 @@ fn scratch_home_with_agents() -> PaseoHome {
             .expect("write an agent record");
     }
     home
+}
+
+/// Asks for the directory and returns the ids it served, in order.
+async fn served_ids(ws: &mut Ws, request_id: &str) -> Vec<String> {
+    ws.send(json!({
+        "type": "session",
+        "message": { "type": "fetch_agents_request", "requestId": request_id }
+    }))
+    .await;
+    let frame = ws.next_json().await;
+    assert_eq!(
+        frame["message"]["type"], "fetch_agents_response",
+        "frame = {frame}"
+    );
+    frame["message"]["payload"]["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            entry["agent"]["id"]
+                .as_str()
+                .expect("an entry carries its agent")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_directory_orders_its_agents_by_the_moment_each_instant_names() {
+    let harness = Harness::start_in(
+        scratch_home_with_agents(&[
+            // The same second, once with a fraction and once without.
+            ("agt_plain", "2026-11-27T10:00:00Z"),
+            ("agt_fraction", "2026-11-27T10:00:00.500Z"),
+            // An hour and a half later than either, written in another offset, which sorts
+            // below both of them as text.
+            ("agt_offset", "2026-11-27T09:30:00-02:00"),
+        ]),
+        None,
+    )
+    .await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    assert_eq!(
+        served_ids(&mut ws, "agents-order").await,
+        vec!["agt_offset", "agt_fraction", "agt_plain"]
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_timestamp_still_gets_a_deterministic_order() {
+    let harness = Harness::start_in(
+        scratch_home_with_agents(&[
+            ("agt_broken", "yesterday"),
+            ("agt_later", "later"),
+            ("agt_plain", "2026-11-27T10:00:00Z"),
+        ]),
+        None,
+    )
+    .await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let first = served_ids(&mut ws, "agents-broken-1").await;
+    let second = served_ids(&mut ws, "agents-broken-2").await;
+    assert_eq!(first.len(), 3, "entries = {first:?}");
+    assert_eq!(first, second);
 }
 
 fn scratch_home_with_project() -> PaseoHome {
@@ -217,7 +282,14 @@ async fn fetch_agents_request_answers_an_empty_snapshot() {
 
 #[tokio::test]
 async fn a_directory_limit_below_one_asks_for_the_default_page() {
-    let harness = Harness::start_in(scratch_home_with_agents(), None).await;
+    let harness = Harness::start_in(
+        scratch_home_with_agents(&[
+            ("agt_one", "2026-11-27T10:00:00Z"),
+            ("agt_two", "2026-11-27T11:00:00Z"),
+        ]),
+        None,
+    )
+    .await;
     let mut ws = harness.connect().await;
     handshake(&mut ws).await;
 

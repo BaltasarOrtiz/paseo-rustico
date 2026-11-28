@@ -1046,12 +1046,9 @@ async fn agents_response(
         .filter_map(|agent| directory_entry(agent, &workspaces, &projects, include_background))
         .collect();
 
-    // Newest first; the id breaks ties deterministically.
+    // Newest first, by the moment each update names; the id breaks ties deterministically.
     entries.sort_by(|left, right| {
-        right
-            .agent
-            .updated_at
-            .cmp(&left.agent.updated_at)
+        crate::instant::compare(&right.agent.updated_at, &left.agent.updated_at)
             .then_with(|| left.agent.id.cmp(&right.agent.id))
     });
 
@@ -1209,10 +1206,15 @@ fn derive_workspace_status(agents: &[&StoredAgent]) -> (WorkspaceBucket, Option<
 
 /// The later of the record's update and activity times.
 ///
-/// RFC-3339 `Z` strings compare lexically, so the comparison is direct.
+/// Two writers spell an instant differently, so the later one is the later moment, not the higher
+/// text: see [`crate::instant::compare`].
 fn projected_updated_at(agent: &StoredAgent) -> String {
     match &agent.last_activity_at {
-        Some(last_activity) if last_activity > &agent.updated_at => last_activity.clone(),
+        Some(last_activity)
+            if crate::instant::compare(last_activity, &agent.updated_at).is_gt() =>
+        {
+            last_activity.clone()
+        }
         _ => agent.updated_at.clone(),
     }
 }
@@ -1227,7 +1229,7 @@ fn newest_status_time(agents: &[&StoredAgent]) -> Option<String> {
                 .clone()
                 .unwrap_or_else(|| projected_updated_at(agent))
         })
-        .max()
+        .max_by(|left, right| crate::instant::compare(left, right))
 }
 
 /// Builds the workspace directory for one `fetch_workspaces_request`.

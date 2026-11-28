@@ -16,6 +16,7 @@ use paseo_proto::lifecycle::{
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
+use crate::instant;
 use crate::records::{discard_agent, update_agent};
 use crate::runner::cancel_turn;
 use crate::state::{now_rfc3339, DaemonState};
@@ -26,28 +27,18 @@ const ARCHIVE_REQUEST: &str = "archive_agent_request";
 /// The `type` of the request a delete failure answers.
 const DELETE_REQUEST: &str = "delete_agent_request";
 
-/// How many characters of an RFC-3339 instant spell its calendar second.
-const SECOND_WIDTH: usize = 19;
-
-/// The calendar second of an instant, or `None` when the value is too short to have one.
-///
-/// Every writer here, upstream included, emits `YYYY-MM-DDTHH:MM:SS` followed by the fraction and
-/// the offset, so the shared prefix compares as text and is the precision that matters.
-fn second(value: &str) -> Option<&str> {
-    let prefix = value.get(..SECOND_WIDTH)?;
-    prefix.contains('T').then_some(prefix)
-}
-
 /// The record's new `updatedAt`: the later of the two instants, and the new one on a tie.
 ///
-/// A client drops an update whose `updatedAt` is older than the one it holds, so archiving never
-/// moves the record backwards. A value this function cannot read is replaced rather than kept.
+/// A client drops an update whose `updatedAt` is older than the one it holds, so archiving never moves
+/// the record backwards. The two values are compared as the moments they name, not as text: another
+/// writer may spell the same moment with no fraction or in another offset. A value this function
+/// cannot read is replaced rather than kept.
 fn updated_at_forward(current: &str, next: &str) -> String {
-    match (second(current), second(next)) {
-        (Some(current_second), Some(next_second)) if next_second < current_second => {
-            current.to_string()
-        }
-        _ => next.to_string(),
+    let readable = instant::parse(current).is_some() && instant::parse(next).is_some();
+    if readable && instant::compare(next, current).is_lt() {
+        current.to_string()
+    } else {
+        next.to_string()
     }
 }
 
@@ -146,17 +137,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_calendar_second_is_read_from_the_prefix() {
-        assert_eq!(
-            second("2026-11-28T10:11:12.345Z"),
-            Some("2026-11-28T10:11:12")
-        );
-        assert_eq!(second("2026-11-28T10:11:12Z"), Some("2026-11-28T10:11:12"));
-        assert_eq!(second("2026-11-28"), None);
-        assert_eq!(second("not a timestamp at all"), None);
-    }
-
-    #[test]
     fn a_later_second_moves_the_update_forward() {
         assert_eq!(
             updated_at_forward("2026-11-28T10:11:12Z", "2026-11-28T10:11:13.000Z"),
@@ -177,6 +157,11 @@ mod tests {
         assert_eq!(
             updated_at_forward("2026-11-28T10:11:12.100Z", "2026-11-28T10:11:12.700Z"),
             "2026-11-28T10:11:12.700Z"
+        );
+        // The same moment in another offset is a tie too.
+        assert_eq!(
+            updated_at_forward("2026-11-28T10:11:12Z", "2026-11-28T12:11:12+02:00"),
+            "2026-11-28T12:11:12+02:00"
         );
     }
 

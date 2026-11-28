@@ -11,6 +11,7 @@
 pub mod agent_config;
 pub mod attention;
 pub mod history;
+pub mod instant;
 pub mod lifecycle;
 pub mod permissions;
 pub mod providers;

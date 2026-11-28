@@ -10,6 +10,7 @@
 //! grows towards that catalog; what exists here is what the daemon currently serves. See
 //! `guidelines/03-wire-protocol.md` and `guidelines/32-parity-harness.md`.
 
+pub mod agent_config;
 pub mod agents;
 pub mod binary;
 pub mod daemon;

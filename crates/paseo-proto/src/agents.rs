@@ -155,9 +155,9 @@ pub struct AgentSnapshot {
     /// Last selected mode, or `null`.
     #[serde(default)]
     pub current_mode_id: Option<String>,
-    /// Available modes. Empty until a provider registry exists.
+    /// The modes this agent can be switched to. Empty for a provider this daemon cannot drive.
     #[serde(default)]
-    pub available_modes: Vec<Value>,
+    pub available_modes: Vec<crate::providers::ProviderMode>,
     /// Pending permission requests. Empty until permissions are served.
     #[serde(default)]
     pub pending_permissions: Vec<Value>,

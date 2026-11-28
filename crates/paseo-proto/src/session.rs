@@ -15,6 +15,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent_config::{
+    SetAgentModeRequest, SetAgentModeResponse, SetAgentModelRequest, SetAgentModelResponse,
+};
 use crate::agents::{
     AgentUpdateMessage, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
     FetchAgentsResponse,
@@ -108,6 +111,18 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CancelAgentRequest`].
     #[serde(rename = "cancel_agent_response")]
     CancelAgentResponse(Box<CancelAgentResponse>),
+    /// Change an agent's permission mode.
+    #[serde(rename = "set_agent_mode_request")]
+    SetAgentModeRequest(SetAgentModeRequest),
+    /// The answer to [`KnownMessage::SetAgentModeRequest`].
+    #[serde(rename = "set_agent_mode_response")]
+    SetAgentModeResponse(SetAgentModeResponse),
+    /// Change an agent's model.
+    #[serde(rename = "set_agent_model_request")]
+    SetAgentModelRequest(SetAgentModelRequest),
+    /// The answer to [`KnownMessage::SetAgentModelRequest`].
+    #[serde(rename = "set_agent_model_response")]
+    SetAgentModelResponse(SetAgentModelResponse),
     /// Fetch one agent.
     #[serde(rename = "fetch_agent_request")]
     FetchAgentRequest(FetchAgentRequest),
@@ -185,6 +200,10 @@ impl KnownMessage {
         "send_agent_message_response",
         "cancel_agent_request",
         "cancel_agent_response",
+        "set_agent_mode_request",
+        "set_agent_mode_response",
+        "set_agent_model_request",
+        "set_agent_model_response",
         "fetch_agent_request",
         "fetch_agent_response",
         "agent.timeline.set_subscription.request",
@@ -279,6 +298,10 @@ impl SessionMessage {
                 KnownMessage::SendAgentMessageResponse(_) => "send_agent_message_response",
                 KnownMessage::CancelAgentRequest(_) => "cancel_agent_request",
                 KnownMessage::CancelAgentResponse(_) => "cancel_agent_response",
+                KnownMessage::SetAgentModeRequest(_) => "set_agent_mode_request",
+                KnownMessage::SetAgentModeResponse(_) => "set_agent_mode_response",
+                KnownMessage::SetAgentModelRequest(_) => "set_agent_model_request",
+                KnownMessage::SetAgentModelResponse(_) => "set_agent_model_response",
                 KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
                 KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
                 KnownMessage::SetTimelineSubscriptionRequest(_) => {
@@ -345,6 +368,12 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::CancelAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetAgentModeRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetAgentModelRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchAgentRequest(request)) => {

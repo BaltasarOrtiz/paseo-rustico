@@ -12,6 +12,7 @@
 
 pub mod agents;
 pub mod binary;
+pub mod daemon;
 pub mod envelope;
 pub mod hello;
 pub mod limits;

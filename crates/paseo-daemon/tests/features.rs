@@ -27,8 +27,8 @@ async fn server_info_claims_only_implemented_rpcs() {
 
     let features = &payload["features"];
     assert!(
-        !claimed(features, "daemonStatusRpc"),
-        "daemonStatusRpc has no RPC behind it; features = {features}"
+        claimed(features, "daemonStatusRpc"),
+        "daemon.get_status is implemented, so the flag is a promise kept; features = {features}"
     );
     assert!(
         !claimed(features, "daemonDiagnostics"),

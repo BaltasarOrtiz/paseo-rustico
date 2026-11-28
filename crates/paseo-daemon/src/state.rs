@@ -79,6 +79,7 @@ impl DaemonState {
         // Directory and status surface. Claim a flag only when the RPC behind it exists.
         features.claim("projectList");
         features.claim("workspaceMultiplicity");
+        features.claim("daemonStatusRpc");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

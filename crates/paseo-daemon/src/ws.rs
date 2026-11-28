@@ -16,6 +16,9 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use paseo_proto::agents::FetchAgentsResponse;
+use paseo_proto::daemon::{
+    DaemonGetStatusPayload, DaemonGetStatusRequest, DaemonGetStatusResponse,
+};
 use paseo_proto::envelope::{InboundFrame, OutboundFrame};
 use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
 use paseo_proto::limits::{
@@ -298,6 +301,9 @@ async fn dispatch(
                 ListTerminalsResponse::empty(request.request_id.clone(), request.cwd.clone()),
             )))
         }
+        SessionMessage::Known(KnownMessage::DaemonGetStatusRequest(request)) => {
+            Some(daemon_status_response(state, request))
+        }
         // The session-level latency probe is answered with its timings. This is not the
         // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.
         SessionMessage::Known(KnownMessage::Ping(ping)) => {
@@ -345,6 +351,27 @@ async fn dispatch(
             ))
         }
     }
+}
+
+/// Builds the process description for one `daemon.get_status.request`.
+fn daemon_status_response(state: &DaemonState, request: &DaemonGetStatusRequest) -> SessionMessage {
+    let node_path = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    SessionMessage::Known(KnownMessage::DaemonGetStatusResponse(
+        DaemonGetStatusResponse {
+            payload: DaemonGetStatusPayload {
+                request_id: request.request_id.clone(),
+                server_id: state.server_id.clone(),
+                version: Some(state.version.clone()),
+                pid: std::process::id(),
+                node_path,
+                started_at: Some(state.started_at.clone()),
+                listen: Some(state.listen.clone()),
+                providers: Vec::new(),
+            },
+        },
+    ))
 }
 
 /// Milliseconds since the Unix epoch, for latency timings.

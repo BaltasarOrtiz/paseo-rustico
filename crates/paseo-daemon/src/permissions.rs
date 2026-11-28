@@ -455,6 +455,7 @@ pub async fn on_can_use_tool(
                 payload: AgentPermissionRequestPayload {
                     agent_id: agent_id.to_string(),
                     request: permission.clone(),
+                    subscription_id: None,
                 },
             },
         ))),
@@ -533,6 +534,7 @@ pub async fn resolve(
                     agent_id: pending.agent_id.clone(),
                     request_id: permission_id.to_string(),
                     resolution: response.clone(),
+                    subscription_id: None,
                 },
             },
         )),

@@ -151,6 +151,9 @@ pub struct AgentPermissionRequestMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPermissionRequestPayload {
+    /// The owned subscription this belongs to; absent for a legacy socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
     /// The agent that asks.
     pub agent_id: String,
     /// The question.
@@ -168,6 +171,9 @@ pub struct AgentPermissionResolvedMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPermissionResolvedPayload {
+    /// The owned subscription this belongs to; absent for a legacy socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
     /// The agent that asked.
     pub agent_id: String,
     /// The permission's id.

@@ -11,7 +11,7 @@
 //! daemon never sends one as a protocol message. A message larger than
 //! [`MAX_WEBSOCKET_MESSAGE_BYTES`] closes the socket with `1009`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -233,7 +233,7 @@ async fn forward_feed(
 ) -> bool {
     let message = match feed {
         // Everyone hears these: upstream's legacy feed has no subscription.
-        Feed::Push(Ok(message)) => vec![message],
+        Feed::Push(Ok(message)) => pushed_to(subscriptions, message),
         // Turn and permission events reach the sockets that watch the agent's timeline.
         Feed::Notice(Ok(notice)) => turn_messages(subscriptions, &notice),
         Feed::Change(Ok(change)) => {
@@ -369,6 +369,39 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
     close(socket, CloseCode::Normal, "closing").await;
 }
 
+/// Who hears a broadcast. A legacy socket hears it as sent; an owned one only through a subscription that
+/// named it, tagged with that subscription's id.
+fn pushed_to(subscriptions: &SocketState, message: SessionMessage) -> Vec<SessionMessage> {
+    if !subscriptions.owned {
+        return vec![message];
+    }
+    subscriptions
+        .event_subscriptions
+        .iter()
+        .filter(|(_, wanted)| wanted.contains(message.message_type()))
+        .map(|(id, _)| tagged(&message, id))
+        .collect()
+}
+
+/// A copy of a broadcast addressed to one owned subscription.
+fn tagged(message: &SessionMessage, id: &str) -> SessionMessage {
+    let mut message = message.clone();
+    let id = Some(id.to_string());
+    match &mut message {
+        SessionMessage::Known(KnownMessage::AgentAttentionRequired(found)) => {
+            found.payload.subscription_id = id;
+        }
+        SessionMessage::Known(KnownMessage::AgentPermissionRequest(found)) => {
+            found.payload.subscription_id = id;
+        }
+        SessionMessage::Known(KnownMessage::AgentPermissionResolved(found)) => {
+            found.payload.subscription_id = id;
+        }
+        _ => {}
+    }
+    message
+}
+
 impl SocketState {
     /// Whether any timeline is being watched, which is what the poll serves.
     fn watches_timelines(&self) -> bool {
@@ -401,6 +434,9 @@ struct SocketState {
     /// Set by the same request on an owned socket: one entry per subscription, keyed by its id, each
     /// holding its own agents.
     owned_timelines: HashMap<String, HashMap<String, WatchedTimeline>>,
+    /// Set by `session.events.set_subscription.request` on an owned socket: the broadcast events each
+    /// subscription wants, keyed by its id.
+    event_subscriptions: HashMap<String, HashSet<String>>,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
     checkout_diffs: HashMap<String, WatchedDiff>,
     /// Set by `fs.file.subscribe.request`, keyed by subscription id.
@@ -752,7 +788,7 @@ async fn dispatch(
             Some(checkout::diff(state, request).await)
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
-        other => dispatch_streams(state, other, subscriptions).await,
+        other => dispatch_streams(state, other, subscription_id, subscriptions).await,
     }
 }
 
@@ -760,6 +796,7 @@ async fn dispatch(
 async fn dispatch_streams(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
+    subscription_id: &str,
     subscriptions: &mut SocketState,
 ) -> Option<SessionMessage> {
     match message {
@@ -783,11 +820,37 @@ async fn dispatch_streams(
         SessionMessage::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
             Some(labels::list(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::SessionEventsSetSubscriptionRequest(request)) => {
+            Some(set_events(request, subscription_id, subscriptions))
+        }
         SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
             Some(release(request, subscriptions))
         }
         other => unanswered(other),
     }
+}
+
+/// Records which broadcast events an owned subscription wants. A legacy socket is answered without an
+/// id and keeps hearing everything.
+fn set_events(
+    request: &paseo_proto::events::SessionEventsSetSubscriptionRequest,
+    subscription_id: &str,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let id = subscriptions.owned.then(|| subscription_id.to_string());
+    if let Some(id) = &id {
+        subscriptions
+            .event_subscriptions
+            .insert(id.clone(), request.events.iter().cloned().collect());
+    }
+    SessionMessage::Known(KnownMessage::SessionEventsSetSubscriptionResponse(
+        paseo_proto::events::SessionEventsSetSubscriptionResponse {
+            payload: paseo_proto::events::SessionEventsSetSubscriptionPayload {
+                request_id: request.request_id.clone(),
+                subscription_id: id,
+            },
+        },
+    ))
 }
 
 /// Releases whatever this socket holds under `request.subscription_id`, in any family.
@@ -801,6 +864,7 @@ fn release(
     let id = &request.subscription_id;
     subscriptions.directories.retain(|held| &held.id != id);
     subscriptions.owned_timelines.remove(id);
+    subscriptions.event_subscriptions.remove(id);
     subscriptions.checkout_diffs.remove(id);
     subscriptions.files.remove(id);
     SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(

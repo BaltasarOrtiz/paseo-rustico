@@ -17,6 +17,7 @@ pub mod binary;
 pub mod checkout;
 pub mod daemon;
 pub mod envelope;
+pub mod events;
 pub mod files;
 pub mod hello;
 pub mod labels;

@@ -34,6 +34,7 @@ use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
 };
+use crate::events::{SessionEventsSetSubscriptionRequest, SessionEventsSetSubscriptionResponse};
 use crate::files::{
     FileSubscribeRequest, FileSubscribeResponse, FileUnsubscribeRequest, FileUnsubscribeResponse,
     FileUpdate,
@@ -267,6 +268,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::WorkspaceLabelListRequest`].
     #[serde(rename = "workspace.label.list.response")]
     WorkspaceLabelListResponse(Box<WorkspaceLabelListResponse>),
+    /// Choose which broadcast events this socket wants.
+    #[serde(rename = "session.events.set_subscription.request")]
+    SessionEventsSetSubscriptionRequest(SessionEventsSetSubscriptionRequest),
+    /// The answer to [`KnownMessage::SessionEventsSetSubscriptionRequest`].
+    #[serde(rename = "session.events.set_subscription.response")]
+    SessionEventsSetSubscriptionResponse(SessionEventsSetSubscriptionResponse),
     /// Release a subscription of any family by the id the host gave it.
     #[serde(rename = "subscription.release.request")]
     SubscriptionReleaseRequest(SubscriptionReleaseRequest),
@@ -343,6 +350,8 @@ impl KnownMessage {
         "fs.file.update",
         "workspace.label.list.request",
         "workspace.label.list.response",
+        "session.events.set_subscription.request",
+        "session.events.set_subscription.response",
         "subscription.release.request",
         "subscription.release.response",
     ];
@@ -477,6 +486,12 @@ impl SessionMessage {
                 KnownMessage::FileUpdate(_) => "fs.file.update",
                 KnownMessage::WorkspaceLabelListRequest(_) => "workspace.label.list.request",
                 KnownMessage::WorkspaceLabelListResponse(_) => "workspace.label.list.response",
+                KnownMessage::SessionEventsSetSubscriptionRequest(_) => {
+                    "session.events.set_subscription.request"
+                }
+                KnownMessage::SessionEventsSetSubscriptionResponse(_) => {
+                    "session.events.set_subscription.response"
+                }
                 KnownMessage::SubscriptionReleaseRequest(_) => "subscription.release.request",
                 KnownMessage::SubscriptionReleaseResponse(_) => "subscription.release.response",
             },
@@ -587,6 +602,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SessionEventsSetSubscriptionRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {

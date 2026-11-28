@@ -47,14 +47,22 @@ async fn subscribe(ws: &mut Ws, cwd: &Path, path: &str, id: Option<&str>) -> Val
     frame["message"]["payload"].clone()
 }
 
-async fn next_update(ws: &mut Ws, id: &str) -> Value {
+/// Waits for the update of `id` that satisfies `wanted`.
+///
+/// The stream reports what the file really is at each poll, so a rewrite can be seen half done (the
+/// file truncated, or briefly unreadable while it is replaced). A test waits for the state it cares
+/// about rather than for the next update.
+async fn next_update(ws: &mut Ws, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let frame = ws.next_json().await;
         let message = &frame["message"];
         if message["type"] == "fs.file.update" && message["payload"]["subscriptionId"] == json!(id)
         {
-            return message["payload"]["version"].clone();
+            let version = message["payload"]["version"].clone();
+            if wanted(&version) {
+                return version;
+            }
         }
         assert!(Instant::now() < deadline, "no update; last frame = {frame}");
     }
@@ -179,9 +187,8 @@ async fn a_change_is_pushed_once() {
     assert_eq!(payload["initial"]["size"], 3);
 
     repo.write("a.txt", "three");
-    let version = next_update(&mut ws, "w").await;
+    let version = next_update(&mut ws, "w", |version| version["size"] == 5).await;
     assert_eq!(version["status"], "ready");
-    assert_eq!(version["size"], 5);
     assert_eq!(version["path"], "a.txt");
 }
 
@@ -193,7 +200,7 @@ async fn a_file_that_disappears_is_reported() {
     subscribe(&mut ws, repo.root(), "a.txt", Some("w")).await;
 
     std::fs::remove_file(repo.root().join("a.txt")).unwrap();
-    let version = next_update(&mut ws, "w").await;
+    let version = next_update(&mut ws, "w", |version| version["status"] == "missing").await;
     assert_eq!(version["status"], "missing");
 }
 

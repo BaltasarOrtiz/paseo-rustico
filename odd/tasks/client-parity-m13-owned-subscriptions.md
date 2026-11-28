@@ -56,7 +56,7 @@ S11. Conventional commits, no `Co-Authored-By`; no push or PR.
 | T18.1 | Owned flag per socket, `subscription.release` for the streams that exist | S4, S5 | inline | done |
 | T18.2 | Agents and workspaces: server-assigned id, tagged `agent_update` | S4, S6 | inline | done |
 | T18.3 | Timeline: one subscription per request, tagged `agent_stream` | S4, S6 | inline | done |
-| T18.4 | Session events and owned-only routing of the broadcasts | S6, S7 | inline | pending |
+| T18.4 | Session events and owned-only routing of the broadcasts | S6, S7 | inline | done |
 | T18.5 | Claim `ownedSubscriptions`, re-run every earlier probe with the real client, record | S3 | inline | pending |
 
 Route declaration: the slices share `ws.rs` and `session.rs`, so they cannot run as parallel writers, and each is
@@ -88,6 +88,13 @@ L7 (2026-11-28): slice 3 RED observed: 4 of 5 owned-timeline tests failed (no id
     push); the legacy control passed. GREEN: 356 tests. An owned socket's request replaces nothing: each is its
     own subscription holding its own agents, an agent held by two is streamed to both (one tagged message each),
     and the turn events (`agent_stream` turn) and `agent.timeline.replacement` are tagged the same way.
+L8 (2026-11-28): slice 4 RED observed: all 4 events tests failed on `unsupported_request`. GREEN: 362 tests,
+    stable over three full runs. On an owned socket a broadcast now reaches only a subscription that named it,
+    one tagged copy each; `agent_permission_request` and `agent_permission_resolved` gained the optional
+    `subscriptionId` their schemas declare. A legacy socket is answered without an id and keeps every broadcast.
+L9 (2026-11-28): the full runs exposed two flaky M12 tests, both the test's fault, not the daemon's: a rewrite
+    can be polled half done (size 0 after the truncate, or briefly unreadable while a file is replaced), and the
+    stream correctly reports what the file is at each poll. They now wait for the state they care about.
 
 Risk: item 3 (new request/answer pairs and, in the last slice, a flag that changes which mode the real client
 uses) and item 6 for the routing change: a mistake there is silent, since an untagged push is ignored by the

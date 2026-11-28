@@ -8,6 +8,7 @@
 //!
 //! Design and rationale: `guidelines/05-daemon-core.md`.
 
+pub mod history;
 pub mod server;
 pub mod state;
 pub mod ws;

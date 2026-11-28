@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use serde_json::Value;
+
 use crate::agents::AgentSnapshot;
 
 /// A position in one timeline: the epoch it was read in and a row sequence.
@@ -144,8 +146,149 @@ pub struct FetchAgentTimelinePayload {
     /// Echo of the request's `mergeWindow`, omitted when it was not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_window: Option<bool>,
-    /// The rows. Empty until provider history is read.
-    pub entries: Vec<serde_json::Value>,
+    /// The rows of this page.
+    pub entries: Vec<TimelineEntry>,
     /// A failure message, `null` on success.
     pub error: Option<String>,
+}
+
+/// One row of an agent's conversation, as the app renders it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TimelineItem {
+    /// What the user said.
+    #[serde(rename_all = "camelCase")]
+    UserMessage {
+        /// The message.
+        text: String,
+        /// The provider's id for the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// What the assistant answered.
+    #[serde(rename_all = "camelCase")]
+    AssistantMessage {
+        /// The message.
+        text: String,
+        /// The provider's id for the message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// The assistant's reasoning.
+    Reasoning {
+        /// The reasoning text.
+        text: String,
+    },
+    /// A tool invocation and, once settled, its outcome.
+    ToolCall(ToolCall),
+    /// The assistant's task list.
+    Todo {
+        /// Every task, in order.
+        items: Vec<TodoItem>,
+    },
+    /// The provider compacted its context.
+    #[serde(rename_all = "camelCase")]
+    Compaction {
+        /// `loading` or `completed`.
+        status: String,
+        /// `auto` or `manual`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        /// Tokens held before the compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+    },
+}
+
+/// Where a tool call stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    /// Started, no result yet.
+    Running,
+    /// Finished.
+    Completed,
+    /// Finished with an error.
+    Failed,
+    /// Stopped before it finished.
+    Canceled,
+}
+
+/// A tool invocation. `error` is `null` unless the call failed, and it is always written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    /// Pairs the start of a call with its result.
+    pub call_id: String,
+    /// The tool's name as the provider reports it.
+    pub name: String,
+    /// What the call did, discriminated on `type` (`shell`, `read`, `edit`, ...).
+    pub detail: Value,
+    /// Where the call stands.
+    pub status: ToolCallStatus,
+    /// The failure, `null` unless `status` is `failed`.
+    pub error: Option<Value>,
+}
+
+/// One task of a [`TimelineItem::Todo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    /// What the task is.
+    pub text: String,
+    /// Whether it is done.
+    pub completed: bool,
+    /// A stable id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `pending`, `in_progress` or `completed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The present-tense form shown while the task runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+}
+
+/// A run of source sequences an entry covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeqRange {
+    /// First sequence.
+    pub start_seq: u64,
+    /// Last sequence.
+    pub end_seq: u64,
+}
+
+/// What was folded into an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Collapsed {
+    /// Consecutive assistant chunks.
+    AssistantMerge,
+    /// Consecutive reasoning chunks.
+    ReasoningMerge,
+    /// A tool call's start and its result.
+    ToolLifecycle,
+    /// Identical rows.
+    Identity,
+}
+
+/// One entry of a timeline page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEntry {
+    /// The provider that produced it.
+    pub provider: String,
+    /// The row.
+    pub item: TimelineItem,
+    /// When it happened, ISO-8601.
+    pub timestamp: String,
+    /// First source sequence it covers.
+    pub seq_start: u64,
+    /// Last source sequence it covers.
+    pub seq_end: u64,
+    /// Every run of source sequences it covers.
+    pub source_seq_ranges: Vec<SeqRange>,
+    /// What was folded into it.
+    pub collapsed: Vec<Collapsed>,
 }

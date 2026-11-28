@@ -20,6 +20,7 @@ pub mod project;
 pub mod rpc;
 pub mod session;
 pub mod status;
+pub mod terminal;
 pub mod workspaces;
 
 /// The daemon's WebSocket session protocol version.

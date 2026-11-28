@@ -24,6 +24,7 @@ use paseo_proto::limits::{
 use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
+use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::workspaces::FetchWorkspacesResponse;
 use paseo_proto::WS_PROTOCOL_VERSION;
 
@@ -291,6 +292,11 @@ async fn dispatch(
                     empty_projects,
                 )),
             ))
+        }
+        SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
+            Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
+                ListTerminalsResponse::empty(request.request_id.clone(), request.cwd.clone()),
+            )))
         }
         // The session-level latency probe is answered with its timings. This is not the
         // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.

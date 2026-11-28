@@ -19,6 +19,7 @@ use crate::agents::{FetchAgentsRequest, FetchAgentsResponse};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
+use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
 use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
 /// One protocol message.
@@ -64,6 +65,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchWorkspacesRequest`].
     #[serde(rename = "fetch_workspaces_response")]
     FetchWorkspacesResponse(FetchWorkspacesResponse),
+    /// List the terminals for one directory or workspace.
+    #[serde(rename = "list_terminals_request")]
+    ListTerminalsRequest(ListTerminalsRequest),
+    /// The answer to [`KnownMessage::ListTerminalsRequest`].
+    #[serde(rename = "list_terminals_response")]
+    ListTerminalsResponse(ListTerminalsResponse),
 }
 
 impl KnownMessage {
@@ -79,6 +86,8 @@ impl KnownMessage {
         "fetch_agents_response",
         "fetch_workspaces_request",
         "fetch_workspaces_response",
+        "list_terminals_request",
+        "list_terminals_response",
     ];
 }
 
@@ -148,6 +157,8 @@ impl SessionMessage {
                 KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
                 KnownMessage::FetchWorkspacesRequest(_) => "fetch_workspaces_request",
                 KnownMessage::FetchWorkspacesResponse(_) => "fetch_workspaces_response",
+                KnownMessage::ListTerminalsRequest(_) => "list_terminals_request",
+                KnownMessage::ListTerminalsResponse(_) => "list_terminals_response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -187,6 +198,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::ListTerminalsRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,
@@ -348,6 +362,21 @@ mod tests {
             SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(_))
         ));
         assert_eq!(message.request_id(), Some("ws-1"));
+    }
+
+    #[test]
+    fn list_terminals_request_is_recognized_and_carries_its_request_id() {
+        let message = SessionMessage::from_value(serde_json::json!({
+            "type": "list_terminals_request",
+            "cwd": "H:/project",
+            "requestId": "term-1"
+        }))
+        .unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::ListTerminalsRequest(_))
+        ));
+        assert_eq!(message.request_id(), Some("term-1"));
     }
 
     #[test]

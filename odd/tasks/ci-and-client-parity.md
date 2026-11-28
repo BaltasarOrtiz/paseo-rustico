@@ -29,9 +29,9 @@ S7. From those findings, propose (without implementing) the order of the next me
 
 T1. MSRV probe and toolchain pin. S1-S3. Route: inline. Status: done.
 T2. CI workflow. S1-S3. Route: inline. Status: done.
-T3. Real-client run against the Rust daemon. S4. Route: inline (bounded). Status: pending.
-T4. Findings document. S5-S6. Route: inline. Status: pending.
-T5. Proposed next message types. S7. Route: read-only. Status: pending.
+T3. Real-client run against the Rust daemon. S4. Route: inline (bounded). Status: done.
+T4. Findings document. S5-S6. Route: inline. Status: done.
+T5. Proposed next message types. S7. Route: read-only. Status: done.
 
 ## Log
 
@@ -106,3 +106,23 @@ L4. Real-client run: a temporary `upstream/main` worktree at
 `H:/GitHub Projects/paseo-upstream-client` (detached at `6d8938e26`) drives the Rust daemon on a
 temporary `PASEO_HOME`. Findings and the proposed backlog live in
 `guidelines/33-client-parity-findings.md`.
+
+L5. Real-client results (2026-11-27/28): the CLI at upstream `6d8938e26` connected, completed the
+handshake and kept the socket alive for 30 s with envelope `ping`/`pong`. `project.list.response`
+is rejected by the client when the registry is non-empty: entries must be
+`projectId/projectDisplayName/projectRootPath/projectKind`, not `id/path/name`. `fetch_agents`,
+`get_providers_snapshot`, `get_daemon_config`, `list_terminals` and `daemon.get_status` all
+returned `unsupported_request`. `session.events.set_subscription` was not sent because
+`explicitEventSubscriptions` is absent; `fetch_workspaces` was rewritten to `fetch_agents`
+`scope:"active"` because `workspaceMultiplicity` is absent. The daemon also emits `status` twice
+in the `server_info` payload, and claims `daemonStatusRpc`/`daemonDiagnostics` without the RPCs.
+Details, raw frames and citations: `guidelines/33-client-parity-findings.md`.
+
+L6. Authority note: upstream `packages/protocol/src/messages.ts` and `packages/client/src` are the
+authority over `guidelines/03`. The envelope `ping`/`pong` pair is the real liveness mechanism;
+the session-level `ping`/`pong` with timing exists for latency and has a different payload.
+`requestId` is confirmed at the top level of requests and inside `payload` on responses.
+
+L7. The findings and the ordered proposal are documentation, not behavior; no runnable RED test
+applies (ODD test-first exception for passive changes). Any implementation of the proposal starts
+with a RED test that replays the captured client frame and validates the response shape.

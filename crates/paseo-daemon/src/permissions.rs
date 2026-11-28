@@ -9,8 +9,8 @@ use std::sync::Arc;
 use paseo_model::agent::AttentionReason;
 use paseo_proto::permissions::{
     AgentPermissionRequestMessage, AgentPermissionRequestPayload, AgentPermissionResolvedMessage,
-    AgentPermissionResolvedPayload, AgentPermissionResponseMessage, PermissionRequest,
-    PermissionResponse,
+    AgentPermissionResolvedPayload, AgentPermissionResponseMessage, PermissionKind,
+    PermissionRequest, PermissionResponse,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::timeline::AgentStreamEvent;
@@ -63,11 +63,13 @@ fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> Permis
         id: id.to_string(),
         provider: CLAUDE.to_string(),
         name: tool.to_string(),
-        kind: "tool".to_string(),
+        kind: PermissionKind::Tool,
+        title: None,
         description,
         input: input.as_object().cloned(),
         detail: Some(tool_detail(tool, input, None)),
         suggestions,
+        actions: None,
         metadata,
     }
 }

@@ -57,6 +57,8 @@ Part V — the replacement:
 | [30 — Rust rewrite plan](30-rust-rewrite-plan.md) | Crates, phases, design decisions, risks, definition of done |
 | [31 — Native UI plan (Rune)](31-rune-ui-plan.md) | Framework choice, platform matrix, token mapping, terminal, headless QA |
 | [32 — Parity harness and migration sequence](32-parity-harness.md) | How equivalence is proven mechanically, and in what order the tree is replaced |
+| [33 — Client parity findings](33-client-parity-findings.md) | First real-client run: frames, unsupported types, shape divergences, feature gates |
+| [34 — Client parity implementation plan](34-client-parity-implementation-plan.md) | Ordered tasks, wire shapes, tests and commit plan for the main-screen milestone |
 
 ## Rules for using these documents
 

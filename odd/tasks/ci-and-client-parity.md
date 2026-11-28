@@ -126,3 +126,9 @@ the session-level `ping`/`pong` with timing exists for latency and has a differe
 L7. The findings and the ordered proposal are documentation, not behavior; no runnable RED test
 applies (ODD test-first exception for passive changes). Any implementation of the proposal starts
 with a RED test that replays the captured client frame and validates the response shape.
+
+L8. The follow-on implementation plan is `guidelines/34-client-parity-implementation-plan.md`. It
+turns the findings into M0 (truthful existing contract), M1 (directory responses for the main
+screen), deferred M2 shell surfaces and M3 workspace detail, with exact wire shapes, RED tests,
+commit boundaries and a reproducible real-client harness. The guidelines index now links docs 33
+and 34.

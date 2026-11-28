@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use paseo_model::agent::StoredAgent;
 use paseo_model::project::Project;
 use paseo_model::workspace::Workspace;
+use paseo_proto::permissions::PermissionKind;
 use paseo_proto::session::SessionMessage;
 use paseo_proto::status::{
     Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
@@ -63,7 +64,9 @@ pub struct PendingPermission {
     pub agent_id: String,
     /// Claude Code's own id for the request, which the answer must carry.
     pub cli_request_id: String,
-    /// The arguments Claude Code asked about.
+    /// What is asked, which decides how the answer is translated.
+    pub kind: PermissionKind,
+    /// The arguments Claude Code asked about, as the app was shown them.
     pub input: Value,
     /// Hands the answer to the task that writes it to Claude Code.
     pub decide: tokio::sync::oneshot::Sender<PermissionDecision>,

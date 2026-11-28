@@ -232,27 +232,140 @@ fn decision_payload(decision: &PermissionDecision) -> Value {
     }
 }
 
-fn to_decision(response: &PermissionResponse, original_input: &Value) -> PermissionDecision {
+/// The answer written under this key, when it carries text. A question is answered with strings.
+fn answer_for<'a>(answers: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    answers
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|answer| !answer.trim().is_empty())
+}
+
+/// The answers a question answer delivers, keyed by the full question text.
+///
+/// The app's form writes its answers under the question's header; Claude's `AskUserQuestion` tool
+/// reads them under the full question text. A question is looked up by its text first and by its
+/// header second, so an app that sends either shape is understood.
+fn resolved_answers(questions: &[Value], answers: &Map<String, Value>) -> Map<String, Value> {
+    let mut resolved = Map::new();
+    for question in questions.iter().filter_map(Value::as_object) {
+        let text = question
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let Some(text) = text else { continue };
+        let header = question
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|header| !header.is_empty());
+        let answer = answer_for(answers, text)
+            .or_else(|| header.and_then(|header| answer_for(answers, header)));
+        if let Some(answer) = answer {
+            resolved.insert(text.to_string(), json!(answer));
+        }
+    }
+    resolved
+}
+
+/// The arguments a question answer delivers, or `None` when it delivers no answer at all.
+///
+/// The response's `updatedInput` is merged over the request's own, `allowOther` is dropped from
+/// every question because it is only this daemon's affordance for the app's freeform field, and the
+/// answers are re-keyed. An answer that resolves nothing is not deliverable: the question stays
+/// pending so the app can answer it again.
+fn question_input(original: &Value, updated: Option<&Map<String, Value>>) -> Option<Value> {
+    let updated = updated?;
+    let answers = updated.get("answers")?.as_object()?;
+    let mut merged = original.clone();
+    let object = merged.as_object_mut()?;
+    for (key, value) in updated {
+        object.insert(key.clone(), value.clone());
+    }
+    if let Some(questions) = object.get_mut("questions").and_then(Value::as_array_mut) {
+        for question in questions.iter_mut().filter_map(Value::as_object_mut) {
+            question.remove("allowOther");
+        }
+    }
+    let questions = merged.get("questions").and_then(Value::as_array).cloned();
+    let resolved = resolved_answers(questions.as_deref().unwrap_or_default(), answers);
+    if resolved.is_empty() {
+        return None;
+    }
+    merged["answers"] = Value::Object(resolved);
+    Some(merged)
+}
+
+/// The decision to send to Claude Code, or `None` when the answer delivers nothing and the request
+/// has to stay pending.
+fn to_decision(
+    kind: PermissionKind,
+    original_input: &Value,
+    response: &PermissionResponse,
+) -> Option<PermissionDecision> {
     match response {
         PermissionResponse::Allow {
             updated_input,
             updated_permissions,
             ..
-        } => PermissionDecision::Allow {
-            updated_input: updated_input
-                .clone()
-                .map_or_else(|| original_input.clone(), Value::Object),
-            updated_permissions: updated_permissions.clone(),
-        },
+        } => {
+            let updated_input = if kind == PermissionKind::Question {
+                question_input(original_input, updated_input.as_ref())?
+            } else {
+                updated_input
+                    .clone()
+                    .map_or_else(|| original_input.clone(), Value::Object)
+            };
+            Some(PermissionDecision::Allow {
+                updated_input,
+                updated_permissions: updated_permissions.clone(),
+            })
+        }
         PermissionResponse::Deny {
             message, interrupt, ..
-        } => PermissionDecision::Deny {
+        } => Some(PermissionDecision::Deny {
             message: message
                 .clone()
                 .filter(|message| !message.is_empty())
                 .unwrap_or_else(|| DENIED_BY_USER.to_string()),
             interrupt: interrupt.unwrap_or(false),
-        },
+        }),
+    }
+}
+
+/// What answering a pending request left to do.
+enum Taken {
+    /// Nothing is pending under that id for that agent.
+    Unknown,
+    /// The request is pending but this answer delivers nothing, so it stays pending.
+    Undeliverable,
+    /// The request was taken and this decision goes to Claude Code.
+    Decided(PendingPermission, PermissionDecision),
+}
+
+/// Takes the pending request and the decision to send, or says why nothing is consumed.
+fn take_answer(
+    state: &DaemonState,
+    permission_id: &str,
+    agent_id: Option<&str>,
+    response: &PermissionResponse,
+) -> Taken {
+    let mut pending = state
+        .permissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = pending.get(permission_id) else {
+        return Taken::Unknown;
+    };
+    if agent_id.is_some_and(|agent| agent != entry.agent_id) {
+        return Taken::Unknown;
+    }
+    let Some(decision) = to_decision(entry.kind, &entry.input, response) else {
+        return Taken::Undeliverable;
+    };
+    match pending.remove(permission_id) {
+        Some(entry) => Taken::Decided(entry, decision),
+        None => Taken::Unknown,
     }
 }
 
@@ -290,6 +403,7 @@ pub async fn on_can_use_tool(
             PendingPermission {
                 agent_id: agent_id.to_string(),
                 cli_request_id: cli_request_id.to_string(),
+                kind: permission.kind,
                 input,
                 decide,
             },
@@ -347,23 +461,19 @@ pub async fn resolve(
     agent_id: Option<&str>,
     response: PermissionResponse,
 ) -> bool {
-    let pending = {
-        let mut pending = state
-            .permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let belongs = pending
-            .get(permission_id)
-            .is_some_and(|entry| agent_id.is_none_or(|agent| agent == entry.agent_id));
-        if belongs {
-            pending.remove(permission_id)
-        } else {
-            None
+    let (pending, decision) = match take_answer(state, permission_id, agent_id, &response) {
+        Taken::Decided(pending, decision) => (pending, decision),
+        Taken::Undeliverable => {
+            // The question is still pending, so the app can answer it with something deliverable.
+            tracing::debug!(
+                request = permission_id,
+                "a question answer delivered nothing; the question stays pending"
+            );
+            return true;
         }
+        Taken::Unknown => return false,
     };
-    let Some(pending) = pending else { return false };
 
-    let decision = to_decision(&response, &pending.input);
     let _ = pending.decide.send(decision);
 
     update_agent(state, &pending.agent_id, |agent| {
@@ -480,7 +590,9 @@ mod tests {
             updated_permissions: None,
         };
         assert_eq!(
-            decision_payload(&to_decision(&allow, &original)),
+            decision_payload(
+                &to_decision(PermissionKind::Tool, &original, &allow).expect("a decision")
+            ),
             json!({ "behavior": "allow", "updatedInput": original })
         );
 
@@ -490,7 +602,9 @@ mod tests {
             interrupt: None,
         };
         assert_eq!(
-            decision_payload(&to_decision(&deny, &original)),
+            decision_payload(
+                &to_decision(PermissionKind::Tool, &original, &deny).expect("a decision")
+            ),
             json!({ "behavior": "deny", "message": "Denied by user", "interrupt": false })
         );
     }

@@ -498,3 +498,73 @@ async fn a_question_reaches_the_app_with_a_title_and_the_option_labels() {
         "the app shows its freeform field only for this: {questions:?}"
     );
 }
+
+#[tokio::test]
+async fn a_question_answer_reaches_claude_keyed_by_the_full_question_text() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let (agent_id, permission) = ask(&mut ws, &fixture, "!askq").await;
+    let id = permission["id"].as_str().expect("id").to_string();
+
+    // The form the app shows writes its answers by header, and only for an option it rendered.
+    answer(
+        &mut ws,
+        &agent_id,
+        &id,
+        json!({ "behavior": "allow", "updatedInput": { "answers": { "Provider": "Claude" } } }),
+    )
+    .await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+
+    let report = last_assistant_text(&mut ws, &agent_id).await;
+    assert!(
+        report.contains(r#""answers":{"Which provider should I use?":"Claude"}"#),
+        "the answer is keyed by the full question text: {report}"
+    );
+    assert!(
+        report.contains(r#""header":"Provider""#),
+        "the question itself goes back untouched: {report}"
+    );
+    assert!(
+        !report.contains("allowOther"),
+        "the app's freeform flag never reaches the tool: {report}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_delivers_nothing_leaves_the_question_answerable() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let (agent_id, permission) = ask(&mut ws, &fixture, "!askq").await;
+    let id = permission["id"].as_str().expect("id").to_string();
+
+    answer(
+        &mut ws,
+        &agent_id,
+        &id,
+        json!({ "behavior": "allow", "updatedInput": { "answers": {} } }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(
+        agent["status"], "running",
+        "the question still holds: {agent}"
+    );
+    assert_eq!(agent["pendingPermissions"], json!([permission.clone()]));
+
+    // The same request id answers again, so nothing was consumed for nothing.
+    answer(
+        &mut ws,
+        &agent_id,
+        &id,
+        json!({ "behavior": "allow", "updatedInput": { "answers": { "Which provider should I use?": "Codex" } } }),
+    )
+    .await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+    let report = last_assistant_text(&mut ws, &agent_id).await;
+    assert!(
+        report.contains(r#""answers":{"Which provider should I use?":"Codex"}"#),
+        "a full-text answer is delivered as it comes: {report}"
+    );
+}

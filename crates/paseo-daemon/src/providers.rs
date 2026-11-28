@@ -100,7 +100,7 @@ pub fn claude_entry(binary: Option<&Path>) -> ProviderEntry {
             model("claude-sonnet-5-5", "Sonnet 5.5", true),
             model("claude-opus-5-5", "Opus 5.5", false),
             model("claude-fable-5-2", "Fable 5.2", false),
-            model("claude-haiku-5-5", "Haiku 5.5", false),
+            model("claude-haiku-4-5", "Haiku 4.5", false),
         ],
     }
 }

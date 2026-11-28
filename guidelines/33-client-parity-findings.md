@@ -949,3 +949,37 @@ Advisories:
    checked against the app's screens.
 6. No `agent_status`, no `agent_attention_required` broadcast and no `turn_*` usage or metrics.
 7. A turn that crashes before `system/init` leaves no session; the next turn starts a new one.
+
+#### Acceptance M4 with the real `claude` (2026-11-28)
+
+The daemon ran against Claude Code 2.1.332 (the user's own install and sign-in) through the real
+client library, in a scratch home and a scratch working directory, in the `default` mode:
+
+- `getProvidersSnapshot` reported `claude:ready`; `createAgent` with `Reply with exactly one word:
+  pong` answered `running`, and 8.7 s later the agent was `idle` with a stored session and the
+  timeline held the user row and `pong`.
+- A second message resumed the session: asked which word it had been told to reply with, the
+  model answered `pong`. A third turn (a long count) was cancelled while running: the agent went
+  `idle` with `activeTurn: null`, the daemon logged nothing, and no `claude` process was left
+  behind (14 before, 14 after, compared by process id).
+- The flags in the argument vector were accepted as written (`--output-format=stream-json
+  --verbose --input-format=stream-json --permission-mode=default [--resume=<id>]`, no `--print`).
+- The model catalog was run once per id. `claude-sonnet-5-5` and `claude-opus-5-5` answered. The
+  account had no credits left for `claude-fable-5-2`: the turn failed and the daemon stored
+  Claude Code's own message in `lastError`. The catalog's `claude-haiku-5-5` is rejected by the
+  CLI ("may not exist or you may not have access"), as is the `haiku` alias, which resolves to the
+  same id; `claude-haiku-4-5` answers. The catalog now lists `claude-haiku-4-5`.
+
+Advisories:
+
+1. The model catalog is static. An id the signed-in account cannot use fails at the first turn,
+   with Claude Code's message, rather than being hidden from the composer.
+2. The daemon must not be started from inside a Claude Code session: its `CLAUDE_CODE_*`
+   variables (a messaging socket and token among them) would pass to every turn. The probe
+   started it with every `CLAUDE*` variable removed. The daemon itself clears only
+   `CLAUDE_CODE_ENTRYPOINT`; scrubbing the rest is a decision for the supervisor that starts it.
+3. The sessions of the run are left in the user's Claude directory
+   (`~/.claude/projects/C--Users-Baltasar-AppData-Local-Temp-paseo-real-test-cwd`), because the
+   sign-in lives there and a scratch `CLAUDE_CONFIG_DIR` would not be signed in.
+4. Claude Code prints its own warnings and hook failures on stderr; the daemon keeps only the tail
+   of stderr and shows it only when the process dies without a result.

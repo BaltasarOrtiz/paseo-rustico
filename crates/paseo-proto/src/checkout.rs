@@ -7,7 +7,7 @@
 //! Two deliberate tighteningings versus upstream are visible in the types. The status payload
 //! carries only the two variants this daemon fills, with the optional fields it cannot fill
 //! omitted rather than guessed, and the comparison `all` exists here only so the daemon can refuse
-//! it with [`CheckoutErrorCode::InvalidCompare`]. See `guidelines/33-client-parity-findings.md`.
+//! it with an `unknown` error. See `guidelines/33-client-parity-findings.md`.
 
 use serde::{Deserialize, Serialize};
 
@@ -74,11 +74,15 @@ pub struct CheckoutError {
 pub enum CheckoutErrorCode {
     /// The directory is not inside a git repository.
     NotGitRepo,
-    /// The base ref does not resolve.
-    RefNotFound,
-    /// The requested comparison is not one this daemon answers.
-    InvalidCompare,
-    /// Anything else.
+    /// The daemon will not read this directory, or will not answer this comparison.
+    NotAllowed,
+    /// A merge left the checkout with conflicts.
+    MergeConflict,
+    /// Anything else, including a base ref that does not resolve.
+    ///
+    /// The payload's schema accepts exactly these four codes, so a missing ref travels as `unknown`
+    /// with a message that names it. `REF_NOT_FOUND` and `INVALID_COMPARE` belong to `DiffErrorSchema`,
+    /// which the modern slot protocol uses, not this one.
     Unknown,
 }
 
@@ -454,19 +458,19 @@ mod tests {
     fn the_error_codes_are_the_four_the_daemon_reports() {
         for (code, text) in [
             (CheckoutErrorCode::NotGitRepo, "NOT_GIT_REPO"),
-            (CheckoutErrorCode::RefNotFound, "REF_NOT_FOUND"),
-            (CheckoutErrorCode::InvalidCompare, "INVALID_COMPARE"),
+            (CheckoutErrorCode::NotAllowed, "NOT_ALLOWED"),
+            (CheckoutErrorCode::MergeConflict, "MERGE_CONFLICT"),
             (CheckoutErrorCode::Unknown, "UNKNOWN"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(text));
         }
         let error = CheckoutError {
-            code: CheckoutErrorCode::RefNotFound,
+            code: CheckoutErrorCode::Unknown,
             message: "origin/nope does not resolve".to_string(),
         };
         assert_eq!(
             serde_json::to_value(&error).unwrap(),
-            json!({ "code": "REF_NOT_FOUND", "message": "origin/nope does not resolve" })
+            json!({ "code": "UNKNOWN", "message": "origin/nope does not resolve" })
         );
     }
 
@@ -748,7 +752,7 @@ mod tests {
                 cwd: "H:/ws".to_string(),
                 files: Vec::new(),
                 error: Some(CheckoutError {
-                    code: CheckoutErrorCode::InvalidCompare,
+                    code: CheckoutErrorCode::NotAllowed,
                     message: "the all comparison is not implemented yet".to_string(),
                 }),
                 diff_too_large: Some(true),
@@ -758,7 +762,7 @@ mod tests {
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(
             value["payload"]["error"],
-            json!({ "code": "INVALID_COMPARE", "message": "the all comparison is not implemented yet" })
+            json!({ "code": "NOT_ALLOWED", "message": "the all comparison is not implemented yet" })
         );
         assert_eq!(value["payload"]["diffTooLarge"], json!(true));
     }

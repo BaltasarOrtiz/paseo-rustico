@@ -266,7 +266,7 @@ async fn a_base_ref_that_does_not_resolve_is_an_error() {
     )
     .await;
 
-    assert_eq!(payload["error"]["code"], json!("REF_NOT_FOUND"));
+    assert_eq!(payload["error"]["code"], json!("UNKNOWN"));
     assert_eq!(payload["files"], json!([]));
     assert!(
         payload["error"]["message"]
@@ -288,7 +288,7 @@ async fn the_all_comparison_is_refused_instead_of_guessed() {
     let (_harness, mut ws) = daemon_over(repo.root(), None).await;
     let payload = diff(&mut ws, repo.root(), json!({ "mode": "all" }), "d-all").await;
 
-    assert_eq!(payload["error"]["code"], json!("INVALID_COMPARE"));
+    assert_eq!(payload["error"]["code"], json!("NOT_ALLOWED"));
     assert_eq!(payload["files"], json!([]));
     assert!(
         payload["error"]["message"]

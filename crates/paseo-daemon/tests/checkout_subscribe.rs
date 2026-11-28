@@ -264,7 +264,7 @@ async fn a_refused_comparison_subscribes_and_reports_its_reason() {
     )
     .await;
     assert_eq!(
-        payload["error"]["code"], "INVALID_COMPARE",
+        payload["error"]["code"], "NOT_ALLOWED",
         "payload = {payload}"
     );
     assert_eq!(

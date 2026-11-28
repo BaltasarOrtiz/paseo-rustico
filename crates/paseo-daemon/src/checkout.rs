@@ -152,7 +152,7 @@ async fn comparison_target(
                 .or_else(|| anchor.base_branch.clone());
             let Some(base) = base else {
                 return Err(CheckoutError {
-                    code: CheckoutErrorCode::RefNotFound,
+                    code: CheckoutErrorCode::Unknown,
                     message: "the request named no base ref and the workspace has no base branch"
                         .to_string(),
                 });
@@ -172,7 +172,8 @@ async fn comparison_target(
         }
         // Its meaning upstream is not established by the schemas, and this daemon does not guess.
         CheckoutDiffMode::All => Err(CheckoutError {
-            code: CheckoutErrorCode::InvalidCompare,
+            // The payload's four codes have no better word for "not answered here".
+            code: CheckoutErrorCode::NotAllowed,
             message: "the all comparison is not implemented yet".to_string(),
         }),
     }
@@ -197,7 +198,7 @@ fn diff_payload(
 /// The payload error for a base ref that does not resolve.
 fn ref_not_found(base: &str) -> CheckoutError {
     CheckoutError {
-        code: CheckoutErrorCode::RefNotFound,
+        code: CheckoutErrorCode::Unknown,
         message: format!("{base} does not resolve to a commit"),
     }
 }

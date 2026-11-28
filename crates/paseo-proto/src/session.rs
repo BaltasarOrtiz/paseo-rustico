@@ -1036,7 +1036,7 @@ mod tests {
             "payload": {
                 "cwd": "H:/ws",
                 "files": [],
-                "error": { "code": "INVALID_COMPARE", "message": "not implemented yet" },
+                "error": { "code": "NOT_ALLOWED", "message": "not implemented yet" },
                 "diffTooLarge": true,
                 "requestId": "d-1"
             }

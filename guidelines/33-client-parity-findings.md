@@ -1376,3 +1376,71 @@ producing `control_request=set_permission_mode:acceptEdits` and moving the agent
 next turn launching with `--permission-mode=acceptEdits`, the question request with its title, joined
 labels and `allowOther`, the answer arriving as `answers {"Which provider should I use?": "Codex"}`
 with no `allowOther` anywhere, and a rejected plan leaving the mode at `plan`.
+
+### M10 The remaining advisories (`odd/tasks/client-parity-m10-advisories.md`)
+
+Six advisories closed and one found in review. 258 tests green (242 before): `cc2d80cf4`, `40aee2e7f`,
+`b790d8ad6`, `60b108761`, `255696576`, `e79094a28`, `2fb2d7065`.
+
+#### A restart settles what it cannot keep
+
+- A stored `running` or `initializing` status becomes `idle` on load, and the record is rewritten so
+  the next reader agrees. No turn survives a restart, and a record that says otherwise makes the app
+  wait for work that will never happen.
+- A `permission` attention whose `pendingPermissions` is empty is cleared for the same reason: that list
+  is `#[serde(skip)]`, so the question died with the previous process and left a card nobody could
+  answer. `finished` and `error` attention is kept, because it still describes what happened.
+- The settle runs once, in the load path before the store poller starts, so it cannot fight the poller.
+
+#### The timeline echoes the caller's message id
+
+- `create_agent_request.clientMessageId` and `send_agent_message_request.messageId` are the two field
+  names upstream uses (`messages.ts:1943`, `:1562`); both were dropped. The daemon now keeps the
+  `(text, id)` pairs per agent and the projection puts each id on the user row that says its text, in
+  order, using each id once.
+- The mapping is built from the whole projection on every page and never consumed, so paging cannot
+  shift an id between rows and fetching twice answers the same ids.
+- Claude Code writes the user row itself and knows nothing of these ids, which is why text and order are
+  the only correlation available. It is memory only: a restart forgets the association.
+
+#### Orders that were decided by text
+
+- One helper parses RFC-3339 and compares `OffsetDateTime`s, with a raw-string fallback for a value that
+  does not parse. The directory sort, `projected_updated_at`, `newest_status_time` and
+  `removal::updated_at_forward` all use it, and the doc comment that claimed `Z` strings compare
+  lexically is gone — that claim only held when both writers agreed on the fraction, and they do not.
+- `time` gained the `parsing` feature (0.3.55, MSRV 1.88, under this workspace's 1.89).
+
+#### Smaller truths
+
+- A `done` workspace reports `statusEnteredAt` like the other four buckets instead of `null`.
+- A directory `page.limit` below one counts as absent. It is defence rather than contract: the client's
+  own Zod refuses `0` before the request is built, and upstream's schema for the directory is
+  `positive()`. The timeline's `limit: 0` keeps meaning "every matching row", which is what upstream
+  documents.
+- The mode catalog gained `auto`, fourth, between `acceptEdits` and `bypassPermissions`, with upstream's
+  label and description (`providers/claude/agent.ts:427-431`). It was verified against the installed CLI
+  before being advertised: `--permission-mode=auto` ran a one-word prompt to completion on this account
+  with no permission denials. `ProviderMode` gained an optional `description` for it, and the four
+  existing modes keep their exact payload.
+- Found in review and fixed in `2fb2d7065`: the per-agent `(text, id)` list and the idempotency receipts
+  grew for the life of the process and were never dropped. Both are forgotten with the record, which
+  also covers a record another process deleted.
+
+Advisories:
+
+1. The mode catalog lists five ids (`plan`, `default`, `acceptEdits`, `auto`, `bypassPermissions`);
+   the CLI also accepts `dontAsk`, which the app cannot select here.
+2. A `clientMessageId` association lives in memory only, so a row served after a restart has no id and
+   the app falls back to what it did before this unit.
+3. `clear_agent_attention` is still not served, so attention can only be cleared by a new turn.
+4. Settling on load rewrites every busy record once. A record whose file became read-only is logged and
+   served settled in memory, so the disk and the daemon can disagree until the next write.
+
+#### Probe evidence
+
+The real client library drove `parity-probe-advisories.mjs` against a daemon with the fake `claude`: ten
+steps passed, covering the five-mode catalog with `auto` fourth and its label and description, the
+agent's `availableModes` matching, `auto` reaching the next turn's argv, the user row carrying
+`probe-message-1` across two consecutive fetches, a legal page limit serving one row while the default
+served ten, and a workspace reporting a parseable `statusEnteredAt`.

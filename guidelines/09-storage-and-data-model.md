@@ -75,9 +75,14 @@ Reserved labels: `paseo.parent-agent-id» and `paseo.open-agent-tab.<client-id>�
 
 ### Workspace and project
 
-`projects.json» holds projects (id, path, name, icon, createdAt). `workspaces.json» holds
-workspaces (id, projectId, serverId, cwd, title, pinned, unread, labels, archive state,
-timestamps, base branch, script state). Both are written through the registry mutation queue
+`projects.json» holds `PersistedProjectRecord» entries, a bare JSON array of `projectId»,
+`rootPath», `kind», `displayName», `projectKey», `customName», `customIconRevision», `createdAt»,
+`updatedAt» and `archivedAt». `workspaces.json» holds `PersistedWorkspaceRecord» entries, also a
+bare JSON array of `workspaceId», `projectId», `cwd», `kind», `displayName», `title», `branch»,
+`worktreeRoot», `baseBranch», `isPaseoOwnedWorktree», `mainRepoRoot», `createdAt», `updatedAt»,
+`archivedAt», `pinnedAt», `labels», `metadata» and `background», plus the optional
+`parentWorkspaceId», `head», `worktreeManagerPluginId», `autoArchivedChangeRequestUrl» and
+`untrustedSource» fields the schema allows. Both are written through the registry mutation queue
 and both are replicated to clients as rows.
 
 ## 4. Replica model (client-side mirror)

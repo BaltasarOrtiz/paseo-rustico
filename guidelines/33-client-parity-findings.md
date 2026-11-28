@@ -490,3 +490,145 @@ state, but hostnames, CORS and relay policy are not enforced by this daemon and 
 is not reported; `mcp`, `browserTools` and `metadataGeneration` are reported as disabled because
 the Rust config does not model them; `daemon restart`/`daemon update` now pass the status gate
 and fail later on `restart_server_request`/`daemon.update.request`, which remain unimplemented.
+
+### 8.9 M3.1 real workspace directory
+
+M3.1 of `guidelines/34` is implemented on `rust-rewrite` at `7b92cbbb3`, 84 tests green. It
+replaces the empty entry list recorded in 8.1 with the persisted registry, so `emptyProjects` is
+a real filter instead of "every loaded project". Nothing else in the directory moved: no agent
+snapshots, no timelines, no `agent_update`, no checkout or diff, no create/archive, no events and
+no `directorySync` cursors.
+
+#### What is served now
+
+`fetch_workspaces_response.payload.entries` carries one
+`paseo_proto::workspaces::WorkspaceDescriptor` per visible workspace.
+`WorkspaceDescriptor::from_record` builds it from a `paseo_model::workspace::Workspace` — upstream
+`PersistedWorkspaceRecord` — plus the `paseo_proto::project::ProjectDescriptor` that
+`project.list.response` already emits. The file is `<home>/projects/workspaces.json`, resolved by
+`PaseoHome::workspaces_path` (`crates/paseo-store/src/home.rs:111-113`), read once at boot by
+`paseo-daemon/src/server.rs::load_workspaces` (`:120-136`) and filtered and serialized per request
+by `paseo-daemon/src/ws.rs::workspaces_response` (`:411-468`). `emptyProjects` keeps the T0.2
+project descriptor documented in 8.1.
+
+Upstream authority for the bytes: `PersistedWorkspaceRecordSchema`
+(`packages/server/src/server/workspace-registry.ts:52-117`), the registry as a bare array parsed
+with `z.array(this.schema)` (`:310-325`), the path
+(`packages/server/src/server/bootstrap.ts:948`), and `WorkspaceDescriptorPayloadSchema`
+(`packages/protocol/src/messages.ts:4561-4700`). Both load rules follow upstream's `load()`: a
+missing file is an empty list, not an error, and a file that does not parse logs a warning and
+loads nothing (`:310-325` logs every non-`ENOENT` failure and leaves the cache empty).
+
+#### The visible set
+
+| Rule | Upstream |
+| --- | --- |
+| A record with `archivedAt` set is not an entry | `activeWorkspaceRecords` drops it (`workspace-directory.ts:170-172`) |
+| A workspace whose project is archived is not an entry | archived project ids are collected first and filtered out (`workspace-directory.ts:168-171`) |
+| A `background` record is hidden unless the request asks for it | `filter?.includeBackground !== true` (`workspace-directory.ts:642`), with the same condition in `listEmptyProjects` (`:586`) |
+| An archived project never appears in `emptyProjects` | `!project.archivedAt` (`workspace-directory.ts:584-592`) |
+| `emptyProjects` is the projects with no visible active workspace | it is derived from the same filtered set, so a project whose only workspace is archived or background reads as empty (`:579-592`) |
+
+A workspace whose `projectId` matches no loaded project is skipped as well, because the entry
+needs the project descriptor. Upstream cannot reach that state, since it loads both registries
+together; this daemon loads them together too, so the branch only matters for a half-written home.
+
+#### Mapping decisions
+
+| Wire field | Value |
+| --- | --- |
+| `id`, `projectId` | `workspaceId` and `projectId`, copied as opaque ids |
+| `name` | `title ?? displayName` |
+| `title` | the raw override, `null` when the name is derived |
+| `projectDisplayName`, `projectCustomName`, `projectCustomIconRevision`, `projectRootPath`, `projectKind` | from the resolved project descriptor |
+| `workspaceKind` | the persisted `kind` (`directory`, `local_checkout`, `worktree`); `checkout` is never emitted |
+| `workspaceDirectory` | the record's `cwd`; the client defaults a missing value to the project root (`messages.ts:4640`), so a worktree must carry its own directory |
+| `status` | `done`: with no agent store there is no other bucket to produce |
+| `activityAt` | the record's `updatedAt`; the last change is the only activity time the registry holds |
+| `statusEnteredAt` | `null`: no bucket transition has been observed |
+| `scripts` | `[]` |
+| `createdAt`, `pinnedAt`, `labels` | copied from the record; an empty `labels` is omitted from the frame |
+
+`gitRuntime` and `githubRuntime` are omitted. Both block schemas end in `.optional().nullable()`
+(`messages.ts:4496-4514` and `:4515-4559`), `FetchWorkspacesResponseMessageSchema.safeParse` on a
+descriptor carrying neither returns `success: true` against the built
+`@getpaseo/protocol/messages`, and the real client parsed a served entry with no validation error.
+
+#### Commits
+
+| Unit | Commit | Subject |
+| --- | --- | --- |
+| T3.1 | `1d666ac03` | `fix(store): read the upstream workspace registry shape` |
+| T3.2 | `6d2b5cd2c` | `feat(daemon): serve workspace entries from the registry` |
+| T3.5 | `7c5d2d348` | `fix(daemon): apply the workspace directory's archive and background filters` |
+| T3.6 | `7b92cbbb3` | `fix(daemon): keep archived projects out of project.list` |
+
+Their tests are
+`tests/directory.rs::fetch_workspaces_request_serves_active_workspaces_and_filters_empty_projects`
+and `::include_background_lists_background_workspaces_only_on_request`, plus the
+`paseo-proto` unit tests that pin the descriptor mapping.
+
+#### Flags
+
+`features` is still `projectList`, `workspaceMultiplicity` and `daemonStatusRpc`, plus the
+conditional `relayProtectedSecurity` when `relay.require_protected_security` is set
+(`crates/paseo-daemon/src/state.rs:84-90`). M3.1 claims nothing new: `directorySync`,
+`workspaceLabels`, `workspacePinning` and `backgroundWorkspaces` stay unclaimed. The background
+filter is applied *because* `backgroundWorkspaces` is off and the client sends no
+`includeBackground` without it: asking for one throws "Update the host to use background
+workspaces." unless the flag is true (`packages/client/src/daemon-client.ts:3499-3503`), so a
+normal client frame never carries the field. The request field is still parsed
+(`FetchWorkspacesRequest::include_background`) and honoured for a hand-written frame.
+
+#### Open advisories
+
+1. `emptyProjects` is recomputed on every page. There is no pagination: `pageInfo` is always the
+   empty page (`nextCursor` and `prevCursor` null, `hasMore` false), so every request carries the
+   whole directory and the whole empty set.
+2. One unparseable record empties the whole registry. The loader parses the file into
+   `Vec<Workspace>` in a single call, so one bad element logs a warning and leaves every
+   workspace out; upstream fails the same way, which makes this a shared limitation rather than a
+   new divergence.
+3. The sort can differ from upstream's pager. Entries sort by `name.to_lowercase()` and empty
+   projects by `project_display_name.to_lowercase()`, while upstream orders with its own
+   comparator and pages through it, so a non-ASCII name can land in a different position.
+4. `activityAt` is only `updatedAt`. A real activity time and a real status bucket both need the
+   agent store, so a workspace with a running agent still reads `done` with the last change as its
+   activity.
+
+#### Acceptance (observed)
+
+Full probe against a home with one project and one active workspace: `paseo project ls` exited 0,
+`paseo daemon status` exited 0, and the probe exited 0 with `OK` for `project.list`,
+`fetch_agents`, `fetch_workspaces`, `get_daemon_config` and `list_terminals`, and a single
+`unsupported_request` for `get_providers_snapshot`. The real client returned the entry from
+`fetchWorkspaces()` with `id`, `projectId`, `projectDisplayName`, `projectRootPath`,
+`projectKind`, `workspaceKind`, `name`, `title:null`, `status:"done"`, `statusEnteredAt:null`,
+`activityAt` and `scripts:[]`; `emptyProjects` was `[]`. A second home whose only workspace was
+archived put that project in `emptyProjects` and left `entries` empty. No client-side validation
+error appeared in any log.
+
+Focused recheck for the T3.5 filters, on a home with three projects and five workspaces
+(`prj_a` with an active checkout, a background worktree and a worktree; `prj_b` with only an
+archived workspace; `prj_c` archived with an active workspace):
+
+```text
+DEFAULT_IDS   ["ws_a_worktree","ws_a_checkout"]
+DEFAULT_EMPTY ["prj_b"]
+DEFAULT_ENTRY {"id":"ws_a_worktree","workspaceKind":"worktree","workspaceDirectory":"H:/GitHub Projects/paseo-rustico/.worktrees/feature","name":"feature","status":"done"}
+WITH_BACKGROUND_IDS ["ws_a_background","ws_a_worktree","ws_a_checkout"]   # raw frame with includeBackground:true
+```
+
+`prj_c` and its active workspace never appeared, `prj_b` was the only project parent, and the
+worktree reported its own directory instead of the project root. A normal client cannot send
+`includeBackground` because `backgroundWorkspaces` is unclaimed; the raw frame and the protocol
+package validated both responses.
+
+The same recheck caught that `project.list.response` was still listing archived projects. T3.6
+fixed it with a RED test (two entries where one was expected) and the `archived_at.is_none()`
+filter; `project ls` now returns only `prj_parity0001`.
+
+`cargo test --workspace --locked` passes 84 tests (78 at `9ffc43b64`); `cargo clippy --workspace
+--all-targets --locked -- -D warnings` is clean on a fresh target directory and `cargo fmt --all
+-- --check` is clean.
+

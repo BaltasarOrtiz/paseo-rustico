@@ -17,7 +17,8 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use paseo_proto::agents::{
     AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot,
-    AgentUpdateMessage, CheckoutLite, FetchAgentsRequest, FetchAgentsResponse, ProjectPlacement,
+    AgentUpdateMessage, CheckoutLite, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
+    FetchAgentsResponse, ProjectPlacement,
 };
 use paseo_proto::daemon::{
     BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
@@ -34,6 +35,10 @@ use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::terminal::ListTerminalsResponse;
+use paseo_proto::timeline::{
+    FetchAgentTimelinePayload, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
+    SetTimelineSubscriptionResponse, TimelineDirection, TimelineWindow,
+};
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -328,6 +333,21 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
             Some(workspaces_response(state, request, subscription_id).await)
         }
+        SessionMessage::Known(KnownMessage::FetchAgentRequest(request)) => {
+            Some(agent_response(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::SetTimelineSubscriptionRequest(request)) => {
+            // No stream exists yet, so there is nothing to attach; the answer only has to
+            // unblock the screen that waits on it.
+            Some(SessionMessage::Known(
+                KnownMessage::SetTimelineSubscriptionResponse(
+                    SetTimelineSubscriptionResponse::echo(request),
+                ),
+            ))
+        }
+        SessionMessage::Known(KnownMessage::FetchAgentTimelineRequest(request)) => {
+            Some(timeline_response(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
             Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
                 ListTerminalsResponse::empty(request.request_id.clone(), request.cwd.clone()),
@@ -533,6 +553,137 @@ async fn agent_update(
         None => return None,
     };
     Some(SessionMessage::Known(KnownMessage::AgentUpdate(update)))
+}
+
+/// Finds the agent a `fetch_agent_request` names: a full id, else a unique id prefix, else a
+/// unique exact title. An ambiguous query matches nothing rather than a guess.
+fn resolve_agent<'a>(agents: &'a [StoredAgent], query: &str) -> Option<&'a StoredAgent> {
+    if let Some(agent) = agents.iter().find(|agent| agent.id == query) {
+        return Some(agent);
+    }
+    let unique = |mut matches: Vec<&'a StoredAgent>| match matches.len() {
+        1 => matches.pop(),
+        _ => None,
+    };
+    unique(
+        agents
+            .iter()
+            .filter(|agent| agent.id.starts_with(query))
+            .collect(),
+    )
+    .or_else(|| {
+        unique(
+            agents
+                .iter()
+                .filter(|agent| agent.title.as_deref() == Some(query))
+                .collect(),
+        )
+    })
+}
+
+/// The placement of an agent's workspace, when it has one that resolves.
+fn placement_of(
+    agent: &StoredAgent,
+    workspaces: &[Workspace],
+    projects: &[Project],
+) -> Option<ProjectPlacement> {
+    let workspace_id = agent.workspace_id.as_ref()?;
+    let workspace = workspaces
+        .iter()
+        .find(|workspace| &workspace.workspace_id == workspace_id)?;
+    let project = projects
+        .iter()
+        .find(|project| project.project_id == workspace.project_id)?;
+    Some(project_placement(workspace, project))
+}
+
+/// Answers one `fetch_agent_request`. A miss is an answer (`agent: null`), not an error.
+async fn agent_response(state: &DaemonState, request: &FetchAgentRequest) -> SessionMessage {
+    let projects = state.projects.read().await.clone();
+    let workspaces = state.workspaces.read().await.clone();
+    let agents = state.agents.read().await;
+
+    let found = resolve_agent(&agents, &request.agent_id);
+    let project = found.and_then(|agent| placement_of(agent, &workspaces, &projects).map(Box::new));
+    SessionMessage::Known(KnownMessage::FetchAgentResponse(FetchAgentResponse::new(
+        request.request_id.clone(),
+        found.map(|agent| Box::new(agent_snapshot(agent))),
+        project,
+    )))
+}
+
+/// Answers one `fetch_agent_timeline_request` with an empty page: no provider history is read
+/// yet, so there are no rows. The shape is the full upstream one so the screen resolves.
+async fn timeline_response(
+    state: &DaemonState,
+    request: &FetchAgentTimelineRequest,
+) -> SessionMessage {
+    let direction = request.direction.unwrap_or(if request.cursor.is_some() {
+        TimelineDirection::After
+    } else {
+        TimelineDirection::Tail
+    });
+    let agents = state.agents.read().await;
+    let found = resolve_agent(&agents, &request.agent_id);
+
+    let payload = match found {
+        Some(agent) => {
+            let stale_cursor = request
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.epoch != state.timeline_epoch);
+            FetchAgentTimelinePayload {
+                request_id: request.request_id.clone(),
+                agent_id: agent.id.clone(),
+                agent: Some(Box::new(agent_snapshot(agent))),
+                direction,
+                projection: "projected".to_string(),
+                epoch: state.timeline_epoch.clone(),
+                reset: stale_cursor,
+                stale_cursor,
+                gap: false,
+                window: TimelineWindow {
+                    min_seq: 0,
+                    max_seq: 0,
+                    next_seq: 1,
+                },
+                start_cursor: None,
+                end_cursor: None,
+                has_older: false,
+                has_newer: false,
+                merge_window: request.merge_window.filter(|merge| *merge),
+                entries: Vec::new(),
+                error: None,
+            }
+        }
+        // The upstream failure shape: the client rejects the screen's history sync with it.
+        None => FetchAgentTimelinePayload {
+            request_id: request.request_id.clone(),
+            agent_id: request.agent_id.clone(),
+            agent: None,
+            direction,
+            projection: "projected".to_string(),
+            epoch: String::new(),
+            reset: false,
+            stale_cursor: false,
+            gap: false,
+            window: TimelineWindow {
+                min_seq: 0,
+                max_seq: 0,
+                next_seq: 0,
+            },
+            start_cursor: None,
+            end_cursor: None,
+            has_older: false,
+            has_newer: false,
+            merge_window: None,
+            entries: Vec::new(),
+            error: Some(format!("Agent not found: {}", request.agent_id)),
+        },
+    };
+    SessionMessage::Known(KnownMessage::FetchAgentTimelineResponse(Box::new(
+        FetchAgentTimelineResponse { payload },
+    )))
 }
 
 /// Builds the agent directory for one `fetch_agents_request`.

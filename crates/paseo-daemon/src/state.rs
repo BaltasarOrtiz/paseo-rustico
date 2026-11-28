@@ -47,6 +47,9 @@ pub struct DaemonState {
     /// Announces each agent whose stored record changed. A socket turns it into an
     /// `agent_update` against the state as it stands when the event arrives.
     pub agent_changes: broadcast::Sender<AgentChanged>,
+    /// Identifies this process's timelines. A cursor from another epoch is stale; upstream
+    /// draws a fresh one on every load.
+    pub timeline_epoch: String,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -76,6 +79,7 @@ impl DaemonState {
             workspaces: RwLock::new(Vec::new()),
             agents: RwLock::new(Vec::new()),
             agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
+            timeline_epoch: uuid::Uuid::new_v4().to_string(),
             password: password.filter(|value| !value.is_empty()),
         })
     }

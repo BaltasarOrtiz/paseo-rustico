@@ -15,7 +15,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agents::{AgentUpdateMessage, FetchAgentsRequest, FetchAgentsResponse};
+use crate::agents::{
+    AgentUpdateMessage, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
+    FetchAgentsResponse,
+};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -24,6 +27,10 @@ use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
 use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
+use crate::timeline::{
+    FetchAgentTimelineRequest, FetchAgentTimelineResponse, SetTimelineSubscriptionRequest,
+    SetTimelineSubscriptionResponse,
+};
 use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
 /// One protocol message.
@@ -63,6 +70,24 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchAgentsRequest`].
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse(FetchAgentsResponse),
+    /// Fetch one agent.
+    #[serde(rename = "fetch_agent_request")]
+    FetchAgentRequest(FetchAgentRequest),
+    /// The answer to [`KnownMessage::FetchAgentRequest`].
+    #[serde(rename = "fetch_agent_response")]
+    FetchAgentResponse(FetchAgentResponse),
+    /// Choose the agents whose timeline stream the socket receives.
+    #[serde(rename = "agent.timeline.set_subscription.request")]
+    SetTimelineSubscriptionRequest(SetTimelineSubscriptionRequest),
+    /// The answer to [`KnownMessage::SetTimelineSubscriptionRequest`].
+    #[serde(rename = "agent.timeline.set_subscription.response")]
+    SetTimelineSubscriptionResponse(SetTimelineSubscriptionResponse),
+    /// Fetch one page of an agent's timeline.
+    #[serde(rename = "fetch_agent_timeline_request")]
+    FetchAgentTimelineRequest(FetchAgentTimelineRequest),
+    /// The answer to [`KnownMessage::FetchAgentTimelineRequest`].
+    #[serde(rename = "fetch_agent_timeline_response")]
+    FetchAgentTimelineResponse(Box<FetchAgentTimelineResponse>),
     /// A live change to the agent directory, pushed to subscribed sockets.
     #[serde(rename = "agent_update")]
     AgentUpdate(AgentUpdateMessage),
@@ -104,6 +129,12 @@ impl KnownMessage {
         "fetch_agents_request",
         "fetch_agents_response",
         "agent_update",
+        "fetch_agent_request",
+        "fetch_agent_response",
+        "agent.timeline.set_subscription.request",
+        "agent.timeline.set_subscription.response",
+        "fetch_agent_timeline_request",
+        "fetch_agent_timeline_response",
         "fetch_workspaces_request",
         "fetch_workspaces_response",
         "list_terminals_request",
@@ -180,6 +211,16 @@ impl SessionMessage {
                 KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",
                 KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
                 KnownMessage::AgentUpdate(_) => "agent_update",
+                KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
+                KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
+                KnownMessage::SetTimelineSubscriptionRequest(_) => {
+                    "agent.timeline.set_subscription.request"
+                }
+                KnownMessage::SetTimelineSubscriptionResponse(_) => {
+                    "agent.timeline.set_subscription.response"
+                }
+                KnownMessage::FetchAgentTimelineRequest(_) => "fetch_agent_timeline_request",
+                KnownMessage::FetchAgentTimelineResponse(_) => "fetch_agent_timeline_response",
                 KnownMessage::FetchWorkspacesRequest(_) => "fetch_workspaces_request",
                 KnownMessage::FetchWorkspacesResponse(_) => "fetch_workspaces_response",
                 KnownMessage::ListTerminalsRequest(_) => "list_terminals_request",
@@ -224,6 +265,15 @@ impl SessionMessage {
             }
             Self::Known(KnownMessage::Ping(ping)) => return Some(ping.request_id.as_str()),
             Self::Known(KnownMessage::FetchAgentsRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::FetchAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetTimelineSubscriptionRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::FetchAgentTimelineRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchWorkspacesRequest(request)) => {

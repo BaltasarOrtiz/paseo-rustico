@@ -288,6 +288,57 @@ impl AgentUpdateMessage {
     }
 }
 
+/// `fetch_agent_request`: one agent by id, unique id prefix or exact title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchAgentRequest {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// A full id, a unique id prefix or an exact full title.
+    pub agent_id: String,
+}
+
+/// `fetch_agent_response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchAgentResponse {
+    /// The response body.
+    pub payload: FetchAgentPayload,
+}
+
+/// The body of a `fetch_agent_response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchAgentPayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// The agent, or `null` when nothing matched.
+    pub agent: Option<Box<AgentSnapshot>>,
+    /// Where it lives, omitted when it has no resolvable workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<ProjectPlacement>>,
+    /// A failure message. `null` for a miss: not found is an answer, not an error.
+    pub error: Option<String>,
+}
+
+impl FetchAgentResponse {
+    /// Builds the answer to one request.
+    #[must_use]
+    pub fn new(
+        request_id: impl Into<String>,
+        agent: Option<Box<AgentSnapshot>>,
+        project: Option<Box<ProjectPlacement>>,
+    ) -> Self {
+        Self {
+            payload: FetchAgentPayload {
+                request_id: request_id.into(),
+                agent,
+                project,
+                error: None,
+            },
+        }
+    }
+}
+
 /// `fetch_agents_response`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FetchAgentsResponse {

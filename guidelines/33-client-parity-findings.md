@@ -826,3 +826,17 @@ workspace `done`; and `statusEnteredAt` follows the projected `updatedAt` (12:00
 
 `cargo test --workspace --locked` passes 91 tests; `cargo clippy --workspace --all-targets --locked
 -- -D warnings` is clean on a fresh target and `cargo fmt --all -- --check` is clean.
+
+### M3.3 Agent screen plumbing (observed in code, not yet against the real app)
+
+| Message | Behaviour |
+| --- | --- |
+| `fetch_agent_request` | Full id, else unique id prefix, else unique exact title; ambiguous or missing answers `agent: null, error: null`. Archived and background agents are returned. |
+| `agent.timeline.set_subscription.request` | Echoes `agentIds` and `requestId` only. No `timelines`/`agents`, so `timelineFreshnessCheck` stays unclaimed. |
+| `fetch_agent_timeline_request` | Empty valid page with a per-process `epoch`; a cursor from another epoch gives `staleCursor` and `reset`. An unknown agent gets the upstream failure shape (`epoch: ""`, window `0/0/0`, `error` set). |
+
+Known gap (spec S9 of `odd/tasks/client-parity-m3-timeline.md`): upstream keeps no timeline file. It
+rebuilds the timeline from the provider's own session history, located through the agent's
+`persistence` handle (`agent-manager.ts:5308-5351`; for Claude `providers/claude/agent.ts:2932-2955`).
+Until that reader exists every conversation opens empty. Advisories: `agent_stream` is not pushed;
+`wholeTurnTimeline` is unclaimed; `fetch_agent_request` does not mark agents as loaded.

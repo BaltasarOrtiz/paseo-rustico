@@ -1516,3 +1516,56 @@ Advisories:
    this machine and not guaranteed everywhere.
 5. Nothing here is pushed or subscribed: no `checkout_status_update`, no diff update, no
    `fs.file.subscribe`, no `workspace.label.list`.
+
+### M11 slice 2A — the diff stream (`odd/tasks/client-parity-m11-changes-panel.md`)
+
+The legacy subscription family is served, so the app's changes panel has something to render. 318 tests
+green (306 before): `7c0ffc815`, `135b50b43`.
+
+- `subscribe_checkout_diff_request` answers with the current payload and registers the stream on that
+  socket; `checkout_diff_update` is pushed when the payload changes; `unsubscribe_checkout_diff_request`
+  releases it and is answered with nothing at all.
+- The subscription id is the client's when it sends one, otherwise `diff-<uuid>`. The payload the answer
+  carries is the baseline, so the next tick cannot repeat what the answer already said.
+- The stream is **polled**, one `git diff` per subscription per second, and it stops when the socket
+  releases its last one. Upstream watches the filesystem; this daemon has no watcher and one poll per
+  open panel is cheaper than adding one. The interval is `STREAM_POLL_INTERVAL`, shared with the timeline
+  poller.
+- Two facts about the client's routing, measured rather than assumed (`daemon-client.ts:1495-1505`): its
+  `DiffStreamRouter` prefers `diff.subscribe.request` and falls back to this legacy family, and the legacy
+  family is what `observeCheckoutDiff` sends. Slice 1's `checkout.diff.get.request` is therefore not on
+  the app's diff path at all.
+
+#### The wire bug the probe found
+
+The first probe run against the real client did not pass: it failed with
+`Response validation failed for subscribe_checkout_diff_response`, and the Zod detail named the culprit —
+`Invalid option: expected one of "NOT_GIT_REPO"|"NOT_ALLOWED"|"MERGE_CONFLICT"|"UNKNOWN"`.
+
+Slice 1 had invented a single error-code enum carrying `REF_NOT_FOUND` and `INVALID_COMPARE`. Those are
+`DiffErrorSchema` codes (`messages.ts:2515-2525`), used by the **modern** slot protocol. The payloads of
+this family carry `CheckoutErrorSchema` (`messages.ts:2497-2507`), which has exactly four codes. A client
+validating the response rejected it and threw, which is worse than a wrong message: the whole stream died.
+
+Fixed in `135b50b43`: the enum is now the four the payload accepts, a base ref that does not resolve
+travels as `UNKNOWN` with a message naming it, the refused `all` comparison as `NOT_ALLOWED`, and a
+directory outside every workspace as `NOT_ALLOWED` in the status payload. The lesson is narrow and worth
+keeping: two error enums exist for two families, and reading the one next to the schema is not the same
+as reading the one the payload references.
+
+Advisories:
+
+1. Untracked files still do not appear in the `uncommitted` diff, as recorded for slice 1.
+2. The stream recomputes a full `git diff` per subscription per second. A repository with a very large
+   patch pays that every second while a panel is open; the caps bound the memory, not the CPU.
+3. `NOT_ALLOWED` now carries two meanings on this wire — "the daemon will not read this directory" and
+   "this comparison is not answered" — because the four accepted codes have no better word.
+4. The modern `diff.subscribe.request` slot protocol is still unimplemented. The client prefers it and
+   falls back here, so a future implementation must keep this legacy path working.
+
+#### Probe evidence
+
+`parity-probe-changes.mjs` now passes end to end against a daemon with the fake `claude`: the status, the
+uncommitted diff with typed hunks, the base comparison against `HEAD`, the refusal of `all`, the missing
+ref, the refusal of a directory outside every workspace, and — through the client's own
+`observeCheckoutDiff` — the stream's first payload and its release.

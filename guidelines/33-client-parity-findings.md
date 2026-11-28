@@ -1109,3 +1109,104 @@ Advisories:
    has it. Nothing the app consults gates the mode control on it.
 6. A change touches `updatedAt`, so the agent moves to the top of a directory sorted by last
    update, as upstream's `touchUpdatedAt` does.
+
+### M7 Attention notifications and agent config (`odd/tasks/client-parity-m7-attention-and-config.md`)
+
+`agent_attention_required` is broadcast, and `set_agent_thinking_request`,
+`set_agent_feature_request` and `agent.config.apply.request` answer. 212 tests green (193 before,
+19 new): `d0d267f07`, `f681db0c5`, `e72f545da`, `bd1ddeea7`, `124e19196`.
+
+#### Attention
+
+- Emitted at three transitions only: a turn that completes (`finished`), a turn that fails (`error`)
+  and a tool-permission question (`permission`). A cancelled turn announces nothing, and a turn that
+  a newer one replaced does not settle at all, so it announces nothing either (`runner.rs` compares
+  `active_turn` before writing).
+- It travels on the push feed, the same one `agent_permission_request` uses, so every socket sees it
+  with no subscription of any kind. That is the point: the app has to learn about an agent it is not
+  watching.
+- `timestamp` is exactly the value written to `attentionTimestamp`, so the message and the snapshot
+  agree on when it happened.
+- `shouldNotify` is always `true`. Upstream elects a single client by presence and focus
+  (`websocket-server.ts:3160-3163`, with `PRESENCE_THRESHOLD_MS = 180_000`); this daemon tracks
+  neither, so naming a winner would be a guess. Each client applies its own gate instead
+  (`packages/app/src/contexts/session-notifications.ts:122-140`: focused-and-visible, preferences,
+  dedupe).
+- `notification` is included only when the record has a `workspaceId`, because a client handed a
+  payload without `data.workspaceId` discards it and builds its own
+  (`session-notifications.ts:85-110`). Title and body are upstream's, per reason: `Agent needs
+  permission` / `Agent needs attention` / `Agent finished`, with `Permission requested.` /
+  `Encountered an error.` / `Finished working.` as the bodies.
+- The push is unconditional, so any consumer that assumes "the next frame is the answer" has to skip
+  it. Two test helpers in this repository did exactly that and now skip it; the real client
+  correlates by `requestId` and is unaffected.
+
+#### Thinking
+
+- `set_agent_thinking_request` accepts the five advertised ids or `null`, persists
+  `config.thinkingOptionId` in one write and answers through the shared payload. An unknown id
+  answers `Invalid thinking option '<id>' for Claude provider. Valid options: low, medium, high,
+  xhigh, max`.
+- The level reaches the child process as `--effort=<id>`, and only when the record has one: without
+  it Claude Code keeps its own default, which is what upstream does for a null id. Upstream never
+  passes a flag for this at all — it drives the Claude Agent SDK with `options.thinking` and
+  `options.effort` (`providers/claude/agent.ts:3970-3995`) — but a direct CLI process does have the
+  flag, verified on the installed binary rather than assumed: `claude --version` reports `2.1.332`
+  and `claude --help` documents `--effort <level>` with "(low, medium, high, xhigh, max)", the same
+  five ids this daemon advertises.
+- `AgentActionPayload` gained `notice`, skipped when absent, so the M6 answers keep their exact
+  shape. A thinking change attaches upstream's `{"type":"warning","message":"Thinking level applies
+  next turn"}` only while a turn is running, which is the only time there is something to warn
+  about.
+
+#### `set_agent_feature` answers a refusal
+
+- Upstream reads a feature as a one-key options patch (`agent-config-session.ts:118`), and the only
+  Claude ids are `fast_mode` and `ultracode` (`providers/claude/feature-definitions.ts:7-22`). Both
+  reach the provider as SDK flag settings, `claude --help` on 2.1.332 has no flag for either, and
+  this daemon projects no feature list for the app to toggle. A fresh process per turn cannot enact
+  one, so the answer is `accepted: false` with `Feature '<id>' is not supported by this daemon`.
+- Answering at all is worth it: the client matches the answer by `requestId`
+  (`daemon-client.ts:4489-4514`), and a missing answer is a 60-second wait, which is exactly what an
+  `unsupported_request` becomes.
+
+#### `agent.config.apply`
+
+- Served, and no flag is claimed: `agentConfigApply` stays off because the options patch is refused.
+  The client gates its profile path behind that flag, so this arm stays dormant until the patch
+  exists.
+- Model, then mode, then thinking, in upstream's order, inside one record write, returning the first
+  notice — the thinking one, when the bundle carried a thinking option and a turn is running.
+- The whole bundle is validated before anything is written, which is stricter than upstream on
+  purpose: upstream is not a transaction and leaves its earlier steps applied
+  (`agent-config-session.ts:163-168`). A refused bundle here leaves the record untouched.
+- `options` and a non-empty `featureValues` are refused with `Provider options are not supported by
+  this daemon`.
+
+#### Advisories
+
+1. `clear_agent_attention` is not served: only a new turn clears the attention fields, so the app
+   cannot dismiss the badge on demand. Upstream clears it per request (`messages.ts:3266`).
+2. The attention body is upstream's fallback text, not its 220-character preview of the last
+   assistant message (`agent-attention-notification.ts`, `NOTIFICATION_PREVIEW_LIMIT`).
+3. `agent_status` has no producer here, and upstream has none either: `agent_state` is the live push
+   there, and no client flag in this daemon gates an alternative.
+4. `shouldNotify` is not elected per client, so with two clients open both can raise a notification
+   where upstream raises one.
+5. `set_agent_feature` refuses every feature. If `fast_mode` or `ultracode` ever becomes a CLI flag,
+   the refusal has to become a real patch.
+
+#### Corrections to earlier sections
+
+- 8.3 lists `providersSnapshot` as unimplemented and unclaimed; `get_providers_snapshot_request` has
+  been served since M4 and the flag is claimed (`crates/paseo-daemon/src/state.rs`).
+- The `#### Flags` paragraphs of 8.9 (`:573`) and 8.10 (`:760`) each say the claimed set is
+  `projectList`, `workspaceMultiplicity` and `daemonStatusRpc`. It is five today: those three plus
+  `selectiveAgentTimeline` and `providersSnapshot`, with `relayProtectedSecurity` conditional.
+  `tests/features.rs` pins them.
+- The 8.10 introduction (`:640`) says `agent_update` remains unimplemented; the poller and its tests
+  arrived in M3.3.
+- M4 advisories 1 and 2 ("no permission prompts", "not served: `set_agent_mode`/`set_agent_model`")
+  were delivered by M5 and M6; M4 advisory 6 ("no `agent_attention_required` broadcast") by this
+  unit; M5 advisory 5 ("`set_agent_mode` is not served") by M6; and M4 advisory 3 ("the thinking
+  option is stored but not passed") is closed here.

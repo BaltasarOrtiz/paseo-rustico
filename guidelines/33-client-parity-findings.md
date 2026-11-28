@@ -857,3 +857,22 @@ Advisories:
    next fetch. `wholeTurnTimeline` is unclaimed, so the app does not ask for whole turns.
 5. An empty timeline answers `hasOlder`/`hasNewer` false for every direction.
 6. Verified with tests and a robustness run over local transcripts, not against the real app.
+
+#### Acceptance M3.4 (observed with the real client library)
+
+Probes `parity-probe-timeline.mjs` and `parity-probe-paging.mjs` (kept in the upstream checkout next
+to the earlier probes) drove `@getpaseo/client`, which validates every response with the app's own
+Zod schemas, against the Rust daemon on a scratch home. The Claude config directory held two real
+transcripts copied from this machine (770 KB and 3.4 MB). Every step passed:
+
+- `fetchAgent` by id and by unique prefix; an unknown id resolved to `null`.
+- `observeTimeline` resolved `ready`; `fetchAgentTimeline` answered tail, `before`, `after` and a
+  stale-epoch reset; an unknown agent rejected with `Agent not found`.
+- The small session gave 8 entries (user, reasoning, five tool calls, assistant) in 14 ms. The
+  3.4 MB session gave a 40-entry tail in 35 ms and 2 ms once cached.
+- Walking the large session backwards in pages of 40 took 4 pages and 156 entries with no
+  duplicates, equal to a single `limit: 0` fetch; walking it forwards from sequence 0 gave the same
+  156. Kinds: 32 user, 55 assistant, 62 shell and 6 unknown tool calls, 1 reasoning.
+
+Not exercised: the Expo app's own screens (only the client library the app uses), `agent_stream`,
+and a transcript that grows while an agent runs.

@@ -1,0 +1,411 @@
+//! `set_agent_mode_request` and `set_agent_model_request`: what the app changes from the composer.
+//!
+//! The daemon writes the change to the record and the next turn's `claude` process carries it.
+//! These tests launch the fake `claude` (`tests/fixtures/fake_claude.rs`), whose `!args` prompt
+//! reports the command line it was started with, so no API call is made.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use paseo_store::PaseoHome;
+use serde_json::{json, Value};
+
+use common::{handshake, Harness, Ws};
+
+const PROJECTS: &str = r#"[
+  {
+    "projectId": "prj_cfg",
+    "rootPath": "H:/GitHub Projects/paseo-rustico",
+    "kind": "git",
+    "displayName": "paseo-rustico",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+fn workspaces(cwd: &str) -> String {
+    json!([{
+        "workspaceId": "ws_cfg",
+        "projectId": "prj_cfg",
+        "cwd": cwd,
+        "kind": "local_checkout",
+        "displayName": "main",
+        "title": null,
+        "branch": "main",
+        "isPaseoOwnedWorktree": false,
+        "createdAt": "2026-11-27T00:00:00Z",
+        "updatedAt": "2026-11-27T00:00:00Z",
+        "archivedAt": null
+    }])
+    .to_string()
+}
+
+struct Fixture {
+    harness: Harness,
+    home: PaseoHome,
+    cwd: String,
+}
+
+async fn start() -> Fixture {
+    let home = Harness::scratch_home();
+    let cwd = std::env::temp_dir().join(format!("paseo-config-cwd-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&cwd).expect("create the agent directory");
+    let cwd = cwd.to_string_lossy().into_owned();
+
+    let projects = home.projects_path();
+    fs::create_dir_all(projects.parent().expect("projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(&projects, PROJECTS).expect("write the projects registry");
+    fs::write(home.workspaces_path(), workspaces(&cwd)).expect("write the workspaces registry");
+
+    let claude = std::env::temp_dir().join(format!("paseo-claude-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&claude).expect("create the claude directory");
+
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"));
+    let harness = Harness::start_full(home.clone(), None, Some(claude), Some(binary)).await;
+    Fixture { harness, home, cwd }
+}
+
+async fn connect(fixture: &Fixture) -> Ws {
+    let mut ws = fixture.harness.connect().await;
+    handshake(&mut ws).await;
+    ws
+}
+
+async fn ask(ws: &mut Ws, message: Value) -> Value {
+    ws.send(json!({ "type": "session", "message": message }))
+        .await;
+    ws.next_json().await["message"].clone()
+}
+
+/// Creates an idle agent and returns its id.
+async fn create(ws: &mut Ws, fixture: &Fixture) -> String {
+    let reply = ask(
+        ws,
+        json!({
+            "type": "create_agent_request",
+            "requestId": "create-1",
+            "workspaceId": "ws_cfg",
+            "config": { "provider": "claude", "cwd": fixture.cwd }
+        }),
+    )
+    .await;
+    assert_eq!(reply["type"], "status", "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["status"], "agent_created",
+        "reply = {reply}"
+    );
+    reply["payload"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string()
+}
+
+async fn fetch_agent(ws: &mut Ws, agent_id: &str) -> Value {
+    let reply = ask(
+        ws,
+        json!({ "type": "fetch_agent_request", "requestId": "fa", "agentId": agent_id }),
+    )
+    .await;
+    assert_eq!(reply["type"], "fetch_agent_response", "reply = {reply}");
+    reply["payload"]["agent"].clone()
+}
+
+async fn subscribe(ws: &mut Ws) {
+    ws.send(json!({ "type": "session", "message": {
+        "type": "fetch_agents_request",
+        "requestId": "sub-1",
+        "subscribe": { "subscriptionId": "sub-cfg" }
+    } }))
+    .await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_agents_response");
+}
+
+async fn next_update(ws: &mut Ws) -> Value {
+    let frame = ws.next_json().await;
+    assert_eq!(frame["type"], "session", "frame = {frame}");
+    assert_eq!(frame["message"]["type"], "agent_update", "frame = {frame}");
+    frame["message"]["payload"].clone()
+}
+
+/// The record as the daemon wrote it to disk.
+fn record_of(fixture: &Fixture, agent_id: &str) -> Value {
+    fn find(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|file| file == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let file = find(&fixture.home.agents_path(), &format!("{agent_id}.json"))
+        .expect("the agent record exists");
+    let text = fs::read_to_string(file).expect("read the record");
+    serde_json::from_str(&text).expect("parse the record")
+}
+
+async fn set_mode(ws: &mut Ws, agent_id: &str, mode_id: &str) -> Value {
+    ask(
+        ws,
+        json!({
+            "type": "set_agent_mode_request",
+            "requestId": "mode-1",
+            "agentId": agent_id,
+            "modeId": mode_id
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn set_agent_mode_updates_the_record_and_the_snapshot() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = set_mode(&mut ws, &agent_id, "acceptEdits").await;
+
+    assert_eq!(reply["type"], "set_agent_mode_response", "reply = {reply}");
+    assert_eq!(reply["payload"]["requestId"], "mode-1");
+    assert_eq!(reply["payload"]["agentId"], agent_id.as_str());
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(reply["payload"]["error"], Value::Null, "reply = {reply}");
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["currentModeId"], "acceptEdits", "agent = {agent}");
+
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["lastModeId"], "acceptEdits", "record = {record}");
+    assert_eq!(
+        record["config"]["modeId"], "acceptEdits",
+        "record = {record}"
+    );
+}
+
+#[tokio::test]
+async fn set_agent_mode_announces_the_agent_to_directory_subscribers() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+    subscribe(&mut ws).await;
+
+    let reply = set_mode(&mut ws, &agent_id, "plan").await;
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+
+    let update = next_update(&mut ws).await;
+    assert_eq!(update["kind"], "upsert", "update = {update}");
+    let agent = &update["agent"];
+    assert_eq!(agent["id"], agent_id.as_str(), "agent = {agent}");
+    assert_eq!(agent["currentModeId"], "plan", "agent = {agent}");
+}
+
+#[tokio::test]
+async fn an_unknown_mode_is_rejected_and_changes_nothing() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = set_mode(&mut ws, &agent_id, "definitely-not-a-mode").await;
+
+    assert_eq!(reply["type"], "set_agent_mode_response", "reply = {reply}");
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    let error = reply["payload"]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Invalid mode 'definitely-not-a-mode'"),
+        "reply = {reply}"
+    );
+    assert!(error.contains("Valid modes"), "reply = {reply}");
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["currentModeId"], "default", "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["lastModeId"], "default", "record = {record}");
+}
+
+#[tokio::test]
+async fn set_agent_model_sets_and_clears_the_model() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = ask(
+        &mut ws,
+        json!({
+            "type": "set_agent_model_request",
+            "requestId": "model-1",
+            "agentId": agent_id,
+            "modelId": "claude-opus-5-5"
+        }),
+    )
+    .await;
+    assert_eq!(reply["type"], "set_agent_model_response", "reply = {reply}");
+    assert_eq!(reply["payload"]["requestId"], "model-1");
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(reply["payload"]["error"], Value::Null, "reply = {reply}");
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["model"], "claude-opus-5-5", "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"]["model"], "claude-opus-5-5",
+        "record = {record}"
+    );
+
+    let reply = ask(
+        &mut ws,
+        json!({
+            "type": "set_agent_model_request",
+            "requestId": "model-2",
+            "agentId": agent_id,
+            "modelId": null
+        }),
+    )
+    .await;
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["model"], Value::Null, "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["config"].get("model"), None, "record = {record}");
+}
+
+#[tokio::test]
+async fn an_unknown_agent_is_rejected() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+
+    let reply = set_mode(&mut ws, "agt_missing", "plan").await;
+
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    let error = reply["payload"]["error"].as_str().unwrap_or_default();
+    assert_eq!(error, "Agent not found: agt_missing", "reply = {reply}");
+}
+
+#[tokio::test]
+async fn the_next_turn_runs_with_the_new_mode_and_model() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    assert_eq!(
+        set_mode(&mut ws, &agent_id, "acceptEdits").await["payload"]["accepted"],
+        true
+    );
+    let reply = ask(
+        &mut ws,
+        json!({
+            "type": "set_agent_model_request",
+            "requestId": "model-1",
+            "agentId": agent_id,
+            "modelId": "claude-opus-5-5"
+        }),
+    )
+    .await;
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+
+    let sent = ask(
+        &mut ws,
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": "send-1",
+            "agentId": agent_id,
+            "text": "!args"
+        }),
+    )
+    .await;
+    assert_eq!(sent["payload"]["accepted"], true, "reply = {sent}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = ask(
+            &mut ws,
+            json!({ "type": "fetch_agent_timeline_request", "requestId": "tl",
+                    "agentId": agent_id, "direction": "tail", "limit": 0 }),
+        )
+        .await;
+        let texts: Vec<String> = reply["payload"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry["item"]["type"] == "assistant_message")
+            .map(|entry| {
+                entry["item"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        if let Some(args) = texts.iter().find(|text| text.starts_with("args: ")) {
+            assert!(
+                args.contains("--permission-mode=acceptEdits"),
+                "args = {args}"
+            );
+            assert!(args.contains("--model=claude-opus-5-5"), "args = {args}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn never answered: {texts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_agents_advertise_the_modes_the_composer_offers() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    let modes: Vec<String> = agent["availableModes"]
+        .as_array()
+        .expect("availableModes")
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        modes,
+        vec!["plan", "default", "acceptEdits", "bypassPermissions"],
+        "agent = {agent}"
+    );
+
+    let snapshot = ask(
+        &mut ws,
+        json!({ "type": "get_providers_snapshot_request", "requestId": "ps-1" }),
+    )
+    .await;
+    let offered: Vec<String> = snapshot["payload"]["entries"][0]["modes"]
+        .as_array()
+        .expect("modes")
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(modes, offered, "the two catalogs are one");
+
+    let directory = ask(
+        &mut ws,
+        json!({ "type": "fetch_agents_request", "requestId": "dir-1" }),
+    )
+    .await;
+    let listed: Vec<String> = directory["payload"]["entries"][0]["agent"]["availableModes"]
+        .as_array()
+        .expect("availableModes")
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(modes, listed, "directory = {directory}");
+}

@@ -8,6 +8,7 @@
 //!
 //! Design and rationale: `guidelines/05-daemon-core.md`.
 
+pub mod agent_config;
 pub mod history;
 pub mod lifecycle;
 pub mod permissions;

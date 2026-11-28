@@ -44,6 +44,20 @@ fn mode(id: &str, label: &str, icon: &str, color_tier: &str) -> ProviderMode {
     }
 }
 
+/// The permission modes a Claude agent offers, in the order the composer lists them.
+///
+/// One source of truth for both catalogs: the providers snapshot and every Claude agent's
+/// `availableModes`, which is where the app's mode control reads from.
+#[must_use]
+pub fn claude_modes() -> Vec<ProviderMode> {
+    vec![
+        mode("plan", "Plan Mode", "ShieldEllipsis", "planning"),
+        mode("default", "Always Ask", "Shield", "safe"),
+        mode("acceptEdits", "Accept File Edits", "ShieldPlus", "moderate"),
+        mode("bypassPermissions", "Bypass", "ShieldOff", "dangerous"),
+    ]
+}
+
 fn model(id: &str, label: &str, is_default: bool) -> ProviderModel {
     let option = |id: &str, label: &str, is_default: bool| ThinkingOption {
         id: id.to_string(),
@@ -90,12 +104,7 @@ pub fn claude_entry(binary: Option<&Path>) -> ProviderEntry {
         label: "Claude".to_string(),
         description: "Anthropic's Claude Code, launched from the claude executable".to_string(),
         default_mode_id: Some(CLAUDE_DEFAULT_MODE.to_string()),
-        modes: vec![
-            mode("plan", "Plan Mode", "ShieldEllipsis", "planning"),
-            mode("default", "Always Ask", "Shield", "safe"),
-            mode("acceptEdits", "Accept File Edits", "ShieldPlus", "moderate"),
-            mode("bypassPermissions", "Bypass", "ShieldOff", "dangerous"),
-        ],
+        modes: claude_modes(),
         models: vec![
             model("claude-sonnet-5-5", "Sonnet 5.5", true),
             model("claude-opus-5-5", "Opus 5.5", false),

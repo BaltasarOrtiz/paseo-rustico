@@ -34,7 +34,7 @@ use paseo_proto::limits::{
 };
 use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
-use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
+use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::timeline::{
     AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
@@ -44,7 +44,7 @@ use paseo_proto::timeline::{
 
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
-use crate::{lifecycle, permissions, providers};
+use crate::{agent_config, lifecycle, permissions, providers};
 use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
@@ -573,6 +573,12 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::CancelAgentRequest(request)) => {
             Some(lifecycle::cancel_agent(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::SetAgentModeRequest(request)) => {
+            Some(agent_config::set_mode(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::SetAgentModelRequest(request)) => {
+            Some(agent_config::set_model(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => Some(
             providers::snapshot_message(request, state.claude_binary.as_deref()),
         ),
@@ -602,20 +608,7 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
             Some(daemon_config_response(state, request))
         }
-        // The session-level latency probe is answered with its timings. This is not the
-        // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.
-        SessionMessage::Known(KnownMessage::Ping(ping)) => {
-            let server_received_at = epoch_millis();
-            let server_sent_at = epoch_millis();
-            Some(SessionMessage::Known(KnownMessage::Pong(PongMessage {
-                payload: PongPayload {
-                    request_id: ping.request_id.clone(),
-                    client_sent_at: ping.client_sent_at,
-                    server_received_at,
-                    server_sent_at,
-                },
-            })))
-        }
+        SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
         // Only a malformed request is answered; a malformed event is still an event.
         other if other.is_malformed_known() && other.is_request() => {
             let message_type = other.message_type().to_string();
@@ -649,6 +642,21 @@ async fn dispatch(
             ))
         }
     }
+}
+
+/// The answer to the session-level latency probe. This is not the envelope
+/// `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.
+fn pong_response(ping: &PingMessage) -> SessionMessage {
+    let server_received_at = epoch_millis();
+    let server_sent_at = epoch_millis();
+    SessionMessage::Known(KnownMessage::Pong(PongMessage {
+        payload: PongPayload {
+            request_id: ping.request_id.clone(),
+            client_sent_at: ping.client_sent_at,
+            server_received_at,
+            server_sent_at,
+        },
+    }))
 }
 
 /// Builds the process description for one `daemon.get_status.request`.
@@ -1038,7 +1046,13 @@ pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
         status: agent.last_status,
         capabilities: AgentCapabilities::stored(),
         current_mode_id: agent.last_mode_id.clone(),
-        available_modes: Vec::new(),
+        // The app's mode control reads this list, so a Claude agent carries the four modes the
+        // provider snapshot offers; any other provider is one this daemon cannot drive.
+        available_modes: if agent.provider == providers::CLAUDE {
+            providers::claude_modes()
+        } else {
+            Vec::new()
+        },
         persistence: agent
             .persistence
             .as_ref()

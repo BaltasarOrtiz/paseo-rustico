@@ -225,7 +225,18 @@ async fn fetch_agents_request_serves_the_stored_directory() {
         agent["capabilities"]["supportsSessionPersistence"],
         json!(true)
     );
-    assert_eq!(agent["availableModes"], json!([]));
+    // A Claude agent carries the modes the composer offers, so its mode control exists.
+    let modes: Vec<&str> = agent["availableModes"]
+        .as_array()
+        .expect("availableModes")
+        .iter()
+        .map(|mode| mode["id"].as_str().expect("mode id"))
+        .collect();
+    assert_eq!(
+        modes,
+        vec!["plan", "default", "acceptEdits", "bypassPermissions"],
+        "agent = {agent}"
+    );
     assert_eq!(agent["pendingPermissions"], json!([]));
     assert_eq!(agent["lastUserMessageAt"], json!(null));
 

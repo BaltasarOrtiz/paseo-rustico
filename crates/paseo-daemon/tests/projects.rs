@@ -24,6 +24,18 @@ const REGISTRY: &str = r#"[
     "createdAt": "2026-11-27T00:00:00Z",
     "updatedAt": "2026-11-27T00:00:00Z",
     "archivedAt": null
+  },
+  {
+    "projectId": "prj_archived0001",
+    "rootPath": "H:/GitHub Projects/paseo-archived",
+    "kind": "git",
+    "displayName": "paseo-archived",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": "2026-11-27T12:00:00Z"
   }
 ]"#;
 
@@ -54,7 +66,12 @@ async fn project_list_reads_the_upstream_registry_shape() {
     assert_eq!(
         projects.len(),
         1,
-        "expected the upstream project, got {projects:?}"
+        "an archived project must not be listed, got {projects:?}"
+    );
+
+    assert_eq!(
+        projects[0]["projectId"], "prj_parity0001",
+        "the archived prj_archived0001 must be filtered out"
     );
 
     // The response carries the wire descriptor, not the persisted record.

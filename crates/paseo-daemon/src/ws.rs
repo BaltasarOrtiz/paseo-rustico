@@ -262,7 +262,15 @@ async fn dispatch(
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
-            let mut projects = state.projects.read().await.clone();
+            // Upstream never lists an archived project, though the registry keeps it.
+            let mut projects = state
+                .projects
+                .read()
+                .await
+                .iter()
+                .filter(|project| project.archived_at.is_none())
+                .cloned()
+                .collect::<Vec<_>>();
             projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
             Some(SessionMessage::Known(KnownMessage::ProjectListResponse(
                 ProjectListResponse::new(request.request_id.clone(), &projects),

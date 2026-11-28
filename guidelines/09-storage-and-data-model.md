@@ -20,6 +20,7 @@ PASEO_HOME/
     <version>-<hash>/             copied worker bundle + shell integration + node-pty
     closing-<recordId>.json       cleanup marker when a kill could not be confirmed
   agents/<cwd-with-dashes>/<agent-id>.json
+  agents/<agent-id>.json          legacy flat record, still read
   projects/projects.json
   projects/workspaces.json
   hub-relationship.json
@@ -70,6 +71,11 @@ lastModeId, config, launchEnv, runtimeInfo, controls, features, persistence,
 sessionMetrics, lastError, requiresAttention, attentionReason,
 attentionTimestamp, internal, background, archivedAt, owner
 ```
+
+One record is one file, never an array: `RAW_STORED_AGENT_SCHEMA» at
+`packages/server/src/server/agent/agent-storage.ts:54-94». It lives at
+`agents/<cwd-with-dashes>/<id>.json» and is also read from the legacy flat
+`agents/<id>.json»; a file that does not parse is skipped.
 
 Reserved labels: `paseo.parent-agent-id» and `paseo.open-agent-tab.<client-id>».
 

@@ -632,3 +632,193 @@ filter; `project ls` now returns only `prj_parity0001`.
 --all-targets --locked -- -D warnings` is clean on a fresh target directory and `cargo fmt --all
 -- --check` is clean.
 
+### 8.10 M3.2 real agent directory
+
+M3.2 of `guidelines/34` is implemented on `rust-rewrite` at `4180952bf`, 91 tests green. It
+replaces the empty `fetch_agents_response.entries` recorded in 8.1 with the persisted agents
+store, and derives a workspace's status bucket from the agents it holds, so a workspace can leave
+the `done` that 8.9 reported. Timelines, `agent_stream`, `agent_update`,
+`create_agent_request`, `send_agent_message_request`, provider registration and
+`agent_permissions` remain unimplemented.
+
+#### Storage
+
+One JSON file per agent, at `<home>/agents/<cwd-derived-dir>/<id>.json`, plus the legacy flat
+`<home>/agents/<id>.json` older builds wrote. Upstream authority: `RAW_STORED_AGENT_SCHEMA`
+(`packages/server/src/server/agent/agent-storage.ts:54-94`); `scanDisk()` reads the root
+`*.json` files and one level of project directories (`:480-518`); the record path is the
+cwd-derived directory plus `<id>.json` (`:541-544`, directory name from
+`projectDirNameFromCwd`, `:591-602`); the store root is `path.join(paseoHome, "agents")`
+(`config.ts:636`). A missing directory is an empty store (`:483-489`), and an unreadable or
+invalid file is logged and skipped (`:530-539`).
+
+`paseo_model::agent::StoredAgent` mirrors that schema field for field, including the
+`lastStatus` default of `closed` (`crates/paseo-model/src/agent.rs:96-182`).
+`PaseoHome::agents_path` resolves the root (`crates/paseo-store/src/home.rs:117-119`);
+`paseo-daemon/src/server.rs::load_agents` reads it once at boot (`:140-170`) with the same
+two-level walk over the root files and one level of directories, and `load_agent_file`
+(`:172-186`) is where an unreadable or invalid record becomes a warning. Nothing writes: the
+store is read-only in this phase, and the cwd-derived directory name is upstream's rule that this
+daemon never recomputes.
+
+#### The entry shape
+
+Each `entries` element is `{agent, project}`: `AgentSnapshotPayloadSchema`
+(`messages.ts:946-989`) and `ProjectPlacementPayloadSchema` (`:4456-4461`), assembled the way
+`buildStoredAgentPayload` does it (`agent-projections.ts:273-337`). Every required key of the
+snapshot is written, plus the optional ones the stored record can answer; the live-only blocks
+(`features`, `options`, `controls`, `runtimeInfo`, `backgroundWork`, `activeTurn`,
+`sessionMetrics`, `lastUsage`, `providerUnavailable`) are omitted.
+
+| Wire field | Value |
+| --- | --- |
+| `id`, `provider`, `cwd` | copied from the record |
+| `workspaceId` | copied, omitted when the record has none |
+| `model`, `thinkingOptionId` | `config.model` and `config.thinkingOptionId` |
+| `createdAt` | the record's `createdAt` |
+| `updatedAt` | `max(updatedAt, lastActivityAt)` |
+| `lastUserMessageAt`, `title` | copied; `null` when absent |
+| `status` | the persisted `lastStatus` — last known, not live |
+| `capabilities` | the hardcoded nine-flag block: streaming false, session persistence true, dynamic modes false, MCP servers false, reasoning stream false, tool invocations true, and the three rewind flags false (`agent-projections.ts:279-289`) |
+| `currentModeId` | `lastModeId`, `null` when absent |
+| `availableModes`, `pendingPermissions` | `[]` |
+| `persistence` | `{provider, sessionId}` from the record's handle; `null` when the record has none |
+| `requiresAttention`, `attentionReason`, `attentionTimestamp`, `archivedAt`, `internal`, `background` | copied |
+| `labels`, `metadata` | copied; `labels` serializes as `{}` when the record has none |
+| `projectKey` | `projectId` |
+| `projectName` | `customName ?? displayName` |
+| `workspaceName` | `title ?? displayName` |
+| `checkout` | `cwd` from the workspace; `isGit` from the project kind; `currentBranch` from the workspace branch only for a git project; `isPaseoOwnedWorktree` true only when git and the workspace is Paseo-owned; `mainRepoRoot` `workspace.mainRepoRoot ?? project.rootPath` only for an owned worktree; `remoteUrl` null because it is not persisted |
+
+`paseo_proto::agents::{AgentSnapshot, AgentCapabilities, ProjectPlacement, CheckoutLite,
+AgentDirectoryEntry}` are these shapes, and `AgentCapabilities::stored()` is the constant block
+(`crates/paseo-proto/src/agents.rs:80-228`); `ws.rs::agent_snapshot` (`:486-519`) and
+`ws.rs::project_placement` (`:522-559`) build them. One `CheckoutLite` struct satisfies
+upstream's three-variant checkout union (`messages.ts:4405-4454`) by writing the inapplicable
+fields as `null`; `worktreeRoot` is omitted and the client defaults it to `cwd`
+(`:4430-4447`).
+
+#### Visibility and order
+
+| Rule | Upstream |
+| --- | --- |
+| An `internal` agent is never listed | `if (agent.internal) return false` (`agent/directory.ts:163`) |
+| An archived agent is never listed | `filter?.includeArchived || !agent.archivedAt` (`:135`), and the directory read passes no `includeArchived` |
+| Background is effective: the agent's flag or its workspace's flag | background workspace ids are collected first (`:126-131`), then `admits` decides (`:158-165`) |
+| Background is hidden unless the request asks for it | `const visibility = filter?.includeBackground ?? false` (`:110`), from `includeBackground` or `filter.includeBackground` (`session.ts:7046-7048`) |
+| An agent without a resolvable workspace and project is dropped | an entry is built only when the placement resolves (`session.ts:6180-6189`) |
+| Newest first | the default sort is `updated_at` descending (`session.ts:6316`); the daemon sorts by `updatedAt` descending and breaks ties by `id` ascending (`ws.rs:466-472`) |
+| `page.limit` | the daemon defaults to 200 and caps at 200 (`ws.rs:430-435`); upstream only defaults to 200 (`session.ts:6284`). `hasMore` reports whether more entries existed than the limit, as upstream computes it (`:6294-6299`) |
+| Cursors | always `null`; `pageInfo` is `{nextCursor:null, prevCursor:null, hasMore}` |
+
+#### Workspace bucket
+
+`workspaces_response` hands each workspace's stored agents to `derive_workspace_status`
+(`crates/paseo-daemon/src/ws.rs:565-614`). Agents flagged `background`, agents flagged
+`internal` and archived agents are dropped first (`:566-570`), so they never move a status;
+the remaining agents pick the first non-empty bucket in upstream priority
+`needs_input > failed > running > attention > done` (`agent-state-bucket.ts:23-51`,
+`deriveAgentStateBucket` at `:37-51`):
+
+| Bucket | Condition |
+| --- | --- |
+| `needs_input` | `attentionReason == permission` |
+| `failed` | `requiresAttention` and `attentionReason == error` |
+| `running` | `lastStatus == running` |
+| `attention` | `requiresAttention` |
+| `done` | no other bucket applies |
+
+`statusEnteredAt` is the newest projected time among the winning bucket's agents — the
+`attentionTimestamp` when one is set, otherwise the projected `updatedAt` (`ws.rs:627-637`),
+the same pair upstream reads in `findNewestTimestampInBucket`
+(`workspace-directory.ts:534-567`). A `done` bucket carries `null`.
+
+`activityAt` is `null`, matching the current upstream descriptor (`session.ts:6392`). The 8.9
+row that read `activityAt` as the record's `updatedAt` was wrong and T4.3 corrected it
+(`crates/paseo-proto/src/workspaces.rs:137-141`, pinned by the `activity_at == None` assertion at
+`:333`).
+
+#### Commits
+
+| Unit | Commit | Subject |
+| --- | --- | --- |
+| T4.1 | `24f2c6afd` | `fix(store): read the persisted agents store` |
+| T4.2 | `a73526bcc` | `feat(daemon): serve agent directory entries` |
+| T4.3 | `10511585d` | `feat(daemon): derive the workspace bucket from its agents` |
+| T4.6 | `4180952bf` | `fix(daemon): honour effective background and keep internal agents out of buckets` |
+
+The tests are `tests/agents.rs::fetch_agents_request_serves_the_stored_directory`,
+`::include_background_lists_background_agents`, `::page_limit_reports_more_entries` and
+`tests/workspace_status.rs::workspace_status_is_derived_from_agent_buckets`.
+`cargo test --workspace --locked` passes 91 tests.
+
+#### Flags
+
+`features` is unchanged: `projectList`, `workspaceMultiplicity` and `daemonStatusRpc`, plus
+the conditional `relayProtectedSecurity` (`crates/paseo-daemon/src/state.rs:86-95`).
+`backgroundAgents`, `backgroundWorkspaces`, `directorySync`, `ownedSubscriptions` and
+`explicitEventSubscriptions` stay unclaimed. A normal client therefore never sends
+`includeBackground` for agents; the field is still parsed
+(`FetchAgentsRequest::include_background`) and honoured for a hand-written frame. Serving
+`includeBackground` is not the same as claiming the flag, exactly as in 8.9.
+
+#### Open advisories
+
+1. There is no provider-availability filter. Upstream drops a stored record whose provider is not
+   valid or not visible (`agent/directory.ts:142-154`), and marks an unavailable one with
+   `providerUnavailable` (`agent-projections.ts:297` and `:335`). This daemon has no provider registry,
+   so every persisted record is listed. Recorded decision, not a shape error.
+2. There is no cursor pagination. `page.limit` defaults to and is capped at 200, `hasMore` comes
+   from the filtered length, and `nextCursor`/`prevCursor` stay `null`.
+3. A workspace seen for the first time in `done` sends `statusEnteredAt: null`. Upstream sends the
+   workspace `createdAt` and then tracks bucket history (`workspace-directory.ts:487-499`); a
+   stateless daemon cannot reproduce the transition history.
+4. Timestamps are compared as RFC-3339 strings, which is only correct while every record shares the
+   `Z` offset. Upstream parses them before taking the maximum.
+5. Workspace buckets ignore terminal activity and provider subagents, which upstream contributes
+   (`workspace-directory.ts:420-450`).
+6. `page.limit: 0` is accepted and yields an empty page with `hasMore: true`; upstream's schema
+   requires a positive integer, so a client never sends it.
+7. `agent_update` is still not pushed. Only a `fetch_agents_request` with `subscribe: {}` could
+   receive one, and the daemon emits none, so the directory refreshes on reconnect only and T1.3
+   stays deferred.
+
+#### Acceptance (observed)
+
+Full probe on a home with one project, one active workspace and three agent records: `paseo project
+ls` and `paseo daemon status` exited 0; the probe exited 0 with `OK` for project, agents,
+workspaces, terminals and config, and the single `unsupported_request` stayed on
+`get_providers_snapshot`. The real client returned one parsed agent:
+
+```text
+AGENT {"id":"agt_running","provider":"claude","status":"running","updatedAt":"2026-11-27T12:00:00Z",
+       "model":"claude-sonnet-4-5","title":"Fix login","labels":{"team":"core"},
+       "availableModes":[],"pendingPermissions":[],"persistence":{"provider":"claude","sessionId":"sess-parity"},
+       "lastUserMessageAt":null,"currentModeId":"default"}
+PLACEMENT {"projectKey":"prj_parity0001","projectName":"paseo-rustico","workspaceName":"paseo-rustico",
+           "checkout":{"cwd":"H:/GitHub Projects/paseo-rustico","isGit":true,"currentBranch":"rust-rewrite",
+           "remoteUrl":null,"isPaseoOwnedWorktree":false,"mainRepoRoot":null}}
+WS {"id":"ws_parity0001","status":"running","statusEnteredAt":"2026-11-27T09:00:00Z","activityAt":null}
+```
+
+`worktreeRoot` and `archivingAt` appear only because the client's own transform fills them. The
+internal and archived agents were absent, no `unsupported_request` answered `fetch_agents_request`,
+and no frame produced a client-side validation error.
+
+Focused recheck after `4180952bf`, on a home with a plain workspace, a background workspace and an
+unread-error workspace:
+
+```text
+DEFAULT_AGENT_IDS ["agt_error","agt_visible"]
+WITH_BACKGROUND_IDS ["agt_error","agt_bg_workspace","agt_visible"]
+WS ws_main  {"status":"done","statusEnteredAt":null}
+WS ws_error {"status":"failed","statusEnteredAt":"2026-11-27T12:00:00Z","activityAt":null}
+```
+
+An agent whose own flag is false but whose workspace is background is hidden by default and listed
+with `includeBackground: true` (response schema-valid); a running internal agent leaves its
+workspace `done`; and `statusEnteredAt` follows the projected `updatedAt` (12:00, not the record's
+09:00). M0-M3.1 results were unchanged and `features` still carries only the three claimed flags.
+
+`cargo test --workspace --locked` passes 91 tests; `cargo clippy --workspace --all-targets --locked
+-- -D warnings` is clean on a fresh target and `cargo fmt --all -- --check` is clean.

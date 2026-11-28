@@ -86,6 +86,12 @@ pub struct FetchAgentTimelineRequest {
     /// Where the page starts, when paging.
     #[serde(default)]
     pub cursor: Option<TimelineCursor>,
+    /// How many entries to serve; 0 means all. Defaults to 200.
+    #[serde(default)]
+    pub limit: Option<u64>,
+    /// Keep a turn whole at the page edges. Only sent when `wholeTurnTimeline` is claimed.
+    #[serde(default)]
+    pub whole_turns: Option<bool>,
     /// Echoed back when the request set it.
     #[serde(default)]
     pub merge_window: Option<bool>,

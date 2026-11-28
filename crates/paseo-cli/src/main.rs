@@ -84,6 +84,7 @@ async fn run() -> anyhow::Result<()> {
                     password: std::env::var("PASEO_PASSWORD")
                         .ok()
                         .filter(|value| !value.is_empty()),
+                    claude_config_dir: None,
                 })
                 .await
             }

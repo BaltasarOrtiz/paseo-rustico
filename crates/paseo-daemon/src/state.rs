@@ -1,6 +1,9 @@
 //! Shared daemon state.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use paseo_model::agent::StoredAgent;
 use paseo_model::project::Project;
@@ -13,6 +16,16 @@ use tokio::sync::{broadcast, RwLock};
 
 /// How many unread agent changes a socket may fall behind before it starts missing some.
 const AGENT_CHANGE_BACKLOG: usize = 256;
+
+/// A projection kept until its transcript changes.
+pub struct CachedTimeline {
+    /// Size of the transcript when it was read.
+    pub len: u64,
+    /// Modification time of the transcript when it was read.
+    pub modified: Option<SystemTime>,
+    /// What was built from it.
+    pub projection: Arc<crate::history::projection::Projection>,
+}
 
 /// One agent whose stored record was added, changed or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +63,10 @@ pub struct DaemonState {
     /// Identifies this process's timelines. A cursor from another epoch is stale; upstream
     /// draws a fresh one on every load.
     pub timeline_epoch: String,
+    /// Where Claude Code keeps its sessions, `None` when no home directory is known.
+    pub claude_config_dir: Option<PathBuf>,
+    /// Projections already built from a transcript, so paging one does not re-read the file.
+    pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -63,6 +80,7 @@ impl DaemonState {
         config: DaemonConfig,
         listen: String,
         password: Option<String>,
+        claude_config_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         let server_id = home.server_id().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read the server id; falling back to a random one");
@@ -80,6 +98,8 @@ impl DaemonState {
             agents: RwLock::new(Vec::new()),
             agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
             timeline_epoch: uuid::Uuid::new_v4().to_string(),
+            claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
+            timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
         })
     }

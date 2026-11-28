@@ -295,6 +295,7 @@ async fn non_loopback_listen_without_a_password_is_refused() {
             config: DaemonConfig::default(),
             listen: Some("0.0.0.0:0".to_string()),
             password: None,
+            claude_config_dir: None,
         }),
     )
     .await

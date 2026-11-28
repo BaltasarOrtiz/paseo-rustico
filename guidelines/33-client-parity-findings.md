@@ -835,8 +835,25 @@ workspace `done`; and `statusEnteredAt` follows the projected `updatedAt` (12:00
 | `agent.timeline.set_subscription.request` | Echoes `agentIds` and `requestId` only. No `timelines`/`agents`, so `timelineFreshnessCheck` stays unclaimed. |
 | `fetch_agent_timeline_request` | Empty valid page with a per-process `epoch`; a cursor from another epoch gives `staleCursor` and `reset`. An unknown agent gets the upstream failure shape (`epoch: ""`, window `0/0/0`, `error` set). |
 
-Known gap (spec S9 of `odd/tasks/client-parity-m3-timeline.md`): upstream keeps no timeline file. It
-rebuilds the timeline from the provider's own session history, located through the agent's
-`persistence` handle (`agent-manager.ts:5308-5351`; for Claude `providers/claude/agent.ts:2932-2955`).
-Until that reader exists every conversation opens empty. Advisories: `agent_stream` is not pushed;
-`wholeTurnTimeline` is unclaimed; `fetch_agent_request` does not mark agents as loaded.
+Upstream keeps no timeline file: it rebuilds the timeline from the provider's own session history,
+located through the agent's `persistence` handle (`agent-manager.ts:5308-5351`; for Claude
+`providers/claude/agent.ts:2932-2955`).
+
+### M3.4 Claude history in the timeline (`odd/tasks/client-parity-m3-claude-history.md`)
+
+For an agent whose provider is `claude`, `fetch_agent_timeline_request` now serves the real
+conversation from `<configDir>/projects/<cwd with every non-alphanumeric as "-">/<sessionId>.jsonl`
+(`CLAUDE_CONFIG_DIR`, else `~/.claude`). Only `user`, `assistant` and `compact_boundary` records
+convert; tool calls pair with their results and collapse into one entry; paging follows upstream's
+`selectPage`. The daemon never runs `claude` and uses no SDK or credentials.
+
+Advisories:
+
+1. Other providers, an agent without a session id and a missing transcript open empty.
+2. Not converted: images, sub-agent and workflow replay, `TaskCreate`/`TaskUpdate` todos, `error`
+   and `plugin` items, `permission` prompts. `ExitPlanMode` stays an `unknown` tool call.
+3. There is no `turnId`, so a turn runs from one user message to the next.
+4. `agent_stream` is still not pushed, so a running agent's conversation does not move until the
+   next fetch. `wholeTurnTimeline` is unclaimed, so the app does not ask for whole turns.
+5. An empty timeline answers `hasOlder`/`hasNewer` false for every direction.
+6. Verified with tests and a robustness run over local transcripts, not against the real app.

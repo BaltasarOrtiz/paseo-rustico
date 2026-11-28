@@ -53,8 +53,8 @@ S10. Projection (no `turnId`): rows with the same `callId` collapse into the fir
      (`collapsed: ["tool_lifecycle"]`, later detail wins unless `unknown`, later timestamp, the
      union of source ranges); adjacent `assistant_message` rows with contiguous seq and a
      non-conflicting `messageId` merge (`assistant_merge`); adjacent `reasoning` rows merge
-     (`reasoning_merge`, which the client only gets when it declared the capability: this daemon
-     never emits it, so such rows stay unmerged). Entry `seqStart`/`seqEnd`/`sourceSeqRanges`
+     (the text merges; `reasoning_merge` is left out of `collapsed` because the client only gets
+     it when it declared the capability, which this daemon never learns). Entry `seqStart`/`seqEnd`/`sourceSeqRanges`
      follow upstream.
 S11. Paging: `tail`, `before` and `after` exactly as `selectPage`, default limit 200, `limit: 0`
      means all, `wholeTurns` is honoured when sent (a turn starts at a `user_message`). Epoch is
@@ -65,9 +65,9 @@ S12. Every unit starts with a RED test; conventional commits, no `Co-Authored-By
 
 | ID | Task | Specs | Route | Status |
 | --- | --- | --- | --- | --- |
-| T6.1 | Wire types and transcript conversion | S2-S9 | inline | pending |
-| T6.2 | Projection and paging | S10, S11 | inline | pending |
-| T6.3 | Serve the timeline and claim nothing new | S1, S3, S11 | inline | pending |
+| T6.1 | Wire types and transcript conversion | S2-S9 | inline | done |
+| T6.2 | Projection and paging | S10, S11 | inline | done |
+| T6.3 | Serve the timeline and claim nothing new | S1, S3, S11 | inline | done |
 
 Route declaration: the units build on each other's types, so they are not independent in the
 Writer-trigger sense; all run inline, one commit each.
@@ -79,3 +79,11 @@ daemon uses the subscription or the SDK; answered that reading history only read
 running `claude` is a later, separate step (D2 of guide 30).
 L2 (2026-11-28): upstream map by an explorer; real transcript checked locally (record types and
 the `H--GitHub-Projects-aryux` project dir name confirm S3-S4).
+L3 (2026-11-28): T6.1 (61faf2ed5), T6.2 (8853edd97) and T6.3 landed. Observed: `cargo test
+--workspace` 143 passed, 0 failed; clippy and `cargo fmt --check` clean. A throwaway run over 60
+real transcripts from this machine converted 5675 rows into 3444 entries with no panic and no entry
+that failed to serialize (the scratch test was deleted). Not checked against the real app.
+Deviations: an empty timeline answers `hasOlder`/`hasNewer` false for every direction (upstream's
+formula can say `hasOlder: true` for an `after` page at cursor 0); a tool result without a known
+start becomes its own entry; the daemon rereads a transcript only when its size or mtime changes.
+Risk: none; adds handlers and a read-only file reader, no stored data or contract changes.

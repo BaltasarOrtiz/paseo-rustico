@@ -37,8 +37,13 @@ use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessag
 use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::timeline::{
     FetchAgentTimelinePayload, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
-    SetTimelineSubscriptionResponse, TimelineDirection, TimelineWindow,
+    SetTimelineSubscriptionResponse, TimelineCursor, TimelineDirection, TimelineWindow,
 };
+
+use crate::history::{self, projection::PageRequest};
+
+/// How many entries a timeline page holds when the request does not say.
+const DEFAULT_TIMELINE_LIMIT: u64 = 200;
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -615,7 +620,7 @@ async fn agent_response(state: &DaemonState, request: &FetchAgentRequest) -> Ses
 /// Answers one `fetch_agent_timeline_request` with an empty page: no provider history is read
 /// yet, so there are no rows. The shape is the full upstream one so the screen resolves.
 async fn timeline_response(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     request: &FetchAgentTimelineRequest,
 ) -> SessionMessage {
     let direction = request.direction.unwrap_or(if request.cursor.is_some() {
@@ -623,67 +628,117 @@ async fn timeline_response(
     } else {
         TimelineDirection::Tail
     });
-    let agents = state.agents.read().await;
-    let found = resolve_agent(&agents, &request.agent_id);
+    let found = {
+        let agents = state.agents.read().await;
+        resolve_agent(&agents, &request.agent_id).cloned()
+    };
 
     let payload = match found {
         Some(agent) => {
+            // Reading and converting a transcript is blocking work.
+            let projection = tokio::task::spawn_blocking({
+                let state = Arc::clone(state);
+                let agent = agent.clone();
+                move || history::projection_for(&state, &agent)
+            })
+            .await
+            .unwrap_or_else(|_| Arc::new(history::projection::project(&agent.provider, &[])));
+            let epoch = state.timeline_epoch.clone();
+
             let stale_cursor = request
                 .cursor
                 .as_ref()
-                .is_some_and(|cursor| cursor.epoch != state.timeline_epoch);
+                .is_some_and(|cursor| cursor.epoch != epoch);
+            // A cursor older than the oldest row still held cannot be continued from.
+            let gap = !stale_cursor
+                && direction == TimelineDirection::After
+                && request
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.seq + 1 < projection.min_seq);
+            let reset = stale_cursor || gap;
+
+            let page = projection.page(&PageRequest {
+                // A reset serves the newest page, whatever was asked for.
+                direction: if reset {
+                    TimelineDirection::Tail
+                } else {
+                    direction
+                },
+                cursor_seq: request
+                    .cursor
+                    .as_ref()
+                    .filter(|_| !reset)
+                    .map(|cursor| cursor.seq),
+                limit: request.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT),
+                whole_turns: request.whole_turns == Some(true),
+            });
+            let cursor_at = |seq: Option<u64>| {
+                seq.map(|seq| TimelineCursor {
+                    epoch: epoch.clone(),
+                    seq,
+                })
+            };
+
             FetchAgentTimelinePayload {
                 request_id: request.request_id.clone(),
                 agent_id: agent.id.clone(),
-                agent: Some(Box::new(agent_snapshot(agent))),
+                agent: Some(Box::new(agent_snapshot(&agent))),
                 direction,
                 projection: "projected".to_string(),
-                epoch: state.timeline_epoch.clone(),
-                reset: stale_cursor,
+                epoch: epoch.clone(),
+                reset,
                 stale_cursor,
-                gap: false,
+                gap,
                 window: TimelineWindow {
-                    min_seq: 0,
-                    max_seq: 0,
-                    next_seq: 1,
+                    min_seq: projection.min_seq,
+                    max_seq: projection.max_seq,
+                    next_seq: projection.next_seq,
                 },
-                start_cursor: None,
-                end_cursor: None,
-                has_older: false,
-                has_newer: false,
+                start_cursor: cursor_at(page.start_seq),
+                end_cursor: cursor_at(page.end_seq),
+                has_older: page.has_older,
+                has_newer: page.has_newer,
                 merge_window: request.merge_window.filter(|merge| *merge),
-                entries: Vec::new(),
+                entries: page.entries,
                 error: None,
             }
         }
-        // The upstream failure shape: the client rejects the screen's history sync with it.
-        None => FetchAgentTimelinePayload {
-            request_id: request.request_id.clone(),
-            agent_id: request.agent_id.clone(),
-            agent: None,
-            direction,
-            projection: "projected".to_string(),
-            epoch: String::new(),
-            reset: false,
-            stale_cursor: false,
-            gap: false,
-            window: TimelineWindow {
-                min_seq: 0,
-                max_seq: 0,
-                next_seq: 0,
-            },
-            start_cursor: None,
-            end_cursor: None,
-            has_older: false,
-            has_newer: false,
-            merge_window: None,
-            entries: Vec::new(),
-            error: Some(format!("Agent not found: {}", request.agent_id)),
-        },
+        None => missing_agent_timeline(request, direction),
     };
     SessionMessage::Known(KnownMessage::FetchAgentTimelineResponse(Box::new(
         FetchAgentTimelineResponse { payload },
     )))
+}
+
+/// The upstream failure shape: the client rejects the screen's history sync with it.
+fn missing_agent_timeline(
+    request: &FetchAgentTimelineRequest,
+    direction: TimelineDirection,
+) -> FetchAgentTimelinePayload {
+    FetchAgentTimelinePayload {
+        request_id: request.request_id.clone(),
+        agent_id: request.agent_id.clone(),
+        agent: None,
+        direction,
+        projection: "projected".to_string(),
+        epoch: String::new(),
+        reset: false,
+        stale_cursor: false,
+        gap: false,
+        window: TimelineWindow {
+            min_seq: 0,
+            max_seq: 0,
+            next_seq: 0,
+        },
+        start_cursor: None,
+        end_cursor: None,
+        has_older: false,
+        has_newer: false,
+        merge_window: None,
+        entries: Vec::new(),
+        error: Some(format!("Agent not found: {}", request.agent_id)),
+    }
 }
 
 /// Builds the agent directory for one `fetch_agents_request`.

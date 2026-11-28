@@ -39,6 +39,16 @@ impl Harness {
 
     /// Starts a daemon on a caller-provided home, so a test can write a registry first.
     pub async fn start_in(home: PaseoHome, password: Option<&str>) -> Self {
+        Self::start_with_claude(home, password, None).await
+    }
+
+    /// Starts a daemon whose Claude Code state lives in `claude_dir`, so a test can write
+    /// transcripts without touching the real `~/.claude`.
+    pub async fn start_with_claude(
+        home: PaseoHome,
+        password: Option<&str>,
+        claude_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let password = password.map(ToOwned::to_owned);
         let config = DaemonConfig::default();
 
@@ -51,6 +61,7 @@ impl Harness {
                     config,
                     listen: Some("127.0.0.1:0".to_string()),
                     password,
+                    claude_config_dir: claude_dir,
                 };
                 if let Err(error) = paseo_daemon::run(options).await {
                     eprintln!("daemon exited: {error:#}");

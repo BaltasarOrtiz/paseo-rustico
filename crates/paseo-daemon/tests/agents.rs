@@ -1,0 +1,256 @@
+//! The agent directory snapshot.
+//!
+//! Agents are persisted one file per record under `<home>/agents/<dir>/<id>.json`. The directory
+//! lists the stored records with their project placement, never live provider state.
+
+mod common;
+
+use std::fs;
+
+use paseo_store::PaseoHome;
+use serde_json::{json, Value};
+
+use common::{handshake, Harness, Ws};
+
+const PROJECTS: &str = r#"[
+  {
+    "projectId": "prj_parity0001",
+    "rootPath": "H:/GitHub Projects/paseo-rustico",
+    "kind": "git",
+    "displayName": "paseo-rustico",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+const WORKSPACES: &str = r#"[
+  {
+    "workspaceId": "ws_active",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "main",
+    "title": null,
+    "branch": "main",
+    "isPaseoOwnedWorktree": false,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+fn agent_record(id: &str, updated_at: &str, extra: &Value) -> String {
+    let mut base = json!({
+        "id": id,
+        "provider": "claude",
+        "cwd": "H:/GitHub Projects/paseo-rustico",
+        "workspaceId": "ws_active",
+        "createdAt": "2026-11-27T09:00:00Z",
+        "updatedAt": updated_at,
+        "lastStatus": "closed",
+        "config": {}
+    });
+    if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base.to_string()
+}
+
+fn scratch_home_with_agents() -> PaseoHome {
+    let home = Harness::scratch_home();
+    let projects = home.projects_path();
+    fs::create_dir_all(projects.parent().expect("projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(&projects, PROJECTS).expect("write the projects registry");
+    fs::write(home.workspaces_path(), WORKSPACES).expect("write the workspaces registry");
+
+    let record_dir = home.agents_path().join("paseo-rustico-abc123");
+    fs::create_dir_all(&record_dir).expect("create the agent record directory");
+
+    let agents = [
+        (
+            "agt_1.json",
+            agent_record(
+                "agt_1",
+                "2026-11-27T10:00:00Z",
+                &json!({
+                    "lastActivityAt": "2026-11-27T12:00:00Z",
+                    "lastUserMessageAt": null,
+                    "title": "Fix login",
+                    "labels": { "team": "core" },
+                    "lastStatus": "idle",
+                    "lastModeId": "default",
+                    "config": { "model": "claude-sonnet-4-5" },
+                    "persistence": { "provider": "claude", "sessionId": "sess-1" },
+                    "archivedAt": null
+                }),
+            ),
+        ),
+        (
+            "agt_old.json",
+            agent_record("agt_old", "2026-11-27T08:00:00Z", &json!({})),
+        ),
+        (
+            "agt_internal.json",
+            agent_record(
+                "agt_internal",
+                "2026-11-27T11:00:00Z",
+                &json!({ "internal": true }),
+            ),
+        ),
+        (
+            "agt_archived.json",
+            agent_record(
+                "agt_archived",
+                "2026-11-27T11:30:00Z",
+                &json!({ "archivedAt": "2026-11-27T11:30:00Z" }),
+            ),
+        ),
+        (
+            "agt_background.json",
+            agent_record(
+                "agt_background",
+                "2026-11-27T13:00:00Z",
+                &json!({ "background": true }),
+            ),
+        ),
+        (
+            "agt_orphan.json",
+            agent_record(
+                "agt_orphan",
+                "2026-11-27T14:00:00Z",
+                &json!({ "workspaceId": "ws_missing" }),
+            ),
+        ),
+    ];
+    for (name, contents) in agents {
+        fs::write(record_dir.join(name), contents).expect("write an agent record");
+    }
+    home
+}
+
+async fn fetch_agents(ws: &mut Ws, request_id: &str, extra: &Value) -> Value {
+    let mut message = json!({
+        "type": "fetch_agents_request",
+        "requestId": request_id,
+        "subscribe": {}
+    });
+    if let (Some(message), Some(extra)) = (message.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            message.insert(key.clone(), value.clone());
+        }
+    }
+    ws.send(json!({ "type": "session", "message": message }))
+        .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_agents_response");
+    frame["message"]["payload"].clone()
+}
+
+#[tokio::test]
+async fn fetch_agents_request_serves_the_stored_directory() {
+    let harness = Harness::start_in(scratch_home_with_agents(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = fetch_agents(&mut ws, "agents-1", &json!({})).await;
+    assert_eq!(payload["requestId"], "agents-1");
+    assert!(
+        payload["subscriptionId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("legacy:")),
+        "payload = {payload}"
+    );
+
+    let entries = payload["entries"]
+        .as_array()
+        .expect("entries must be an array");
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["agent"]["id"].as_str().expect("agent id"))
+        .collect();
+    assert_eq!(ids, vec!["agt_1", "agt_old"], "entries = {entries:?}");
+
+    let entry = &entries[0];
+    let agent = &entry["agent"];
+    assert_eq!(agent["id"], "agt_1");
+    assert_eq!(agent["provider"], "claude");
+    assert_eq!(agent["cwd"], "H:/GitHub Projects/paseo-rustico");
+    assert_eq!(agent["status"], "idle");
+    assert_eq!(agent["updatedAt"], "2026-11-27T12:00:00Z");
+    assert_eq!(agent["model"], "claude-sonnet-4-5");
+    assert_eq!(agent["currentModeId"], "default");
+    assert_eq!(agent["title"], "Fix login");
+    assert_eq!(agent["labels"], json!({ "team": "core" }));
+    assert_eq!(agent["persistence"]["sessionId"], "sess-1");
+    assert_eq!(
+        agent["capabilities"]["supportsToolInvocations"],
+        json!(true)
+    );
+    assert_eq!(
+        agent["capabilities"]["supportsSessionPersistence"],
+        json!(true)
+    );
+    assert_eq!(agent["availableModes"], json!([]));
+    assert_eq!(agent["pendingPermissions"], json!([]));
+    assert_eq!(agent["lastUserMessageAt"], json!(null));
+
+    let project = &entry["project"];
+    assert_eq!(project["projectKey"], "prj_parity0001");
+    assert_eq!(project["projectName"], "paseo-rustico");
+    assert_eq!(project["workspaceName"], "main");
+    assert_eq!(
+        project["checkout"]["cwd"],
+        "H:/GitHub Projects/paseo-rustico"
+    );
+    assert_eq!(project["checkout"]["isGit"], json!(true));
+    assert_eq!(project["checkout"]["currentBranch"], "main");
+    assert_eq!(project["checkout"]["remoteUrl"], json!(null));
+    assert_eq!(project["checkout"]["isPaseoOwnedWorktree"], json!(false));
+    assert_eq!(project["checkout"]["mainRepoRoot"], json!(null));
+}
+
+#[tokio::test]
+async fn include_background_lists_background_agents() {
+    let harness = Harness::start_in(scratch_home_with_agents(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = fetch_agents(&mut ws, "agents-2", &json!({ "includeBackground": true })).await;
+    let entries = payload["entries"]
+        .as_array()
+        .expect("entries must be an array");
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["agent"]["id"].as_str().expect("agent id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["agt_background", "agt_1", "agt_old"],
+        "entries = {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn page_limit_reports_more_entries() {
+    let harness = Harness::start_in(scratch_home_with_agents(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = fetch_agents(&mut ws, "agents-3", &json!({ "page": { "limit": 1 } })).await;
+    let entries = payload["entries"]
+        .as_array()
+        .expect("entries must be an array");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["agent"]["id"], "agt_1");
+    assert_eq!(payload["pageInfo"]["hasMore"], json!(true));
+    assert_eq!(payload["pageInfo"]["nextCursor"], json!(null));
+    assert_eq!(payload["pageInfo"]["prevCursor"], json!(null));
+}

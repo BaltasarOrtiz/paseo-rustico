@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use paseo_proto::agents::FetchAgentsResponse;
+use paseo_proto::agents::{
+    AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot, CheckoutLite,
+    FetchAgentsRequest, FetchAgentsResponse, ProjectPlacement,
+};
 use paseo_proto::daemon::{
     BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigPayload,
@@ -35,6 +38,10 @@ use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
 use paseo_proto::WS_PROTOCOL_VERSION;
+
+use paseo_model::agent::StoredAgent;
+use paseo_model::project::{PersistedProjectKind, Project};
+use paseo_model::workspace::Workspace;
 
 use crate::state::DaemonState;
 
@@ -277,16 +284,7 @@ async fn dispatch(
             )))
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
-            // A subscription id is only promised when the request asks to subscribe.
-            let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
-                subscribe
-                    .subscription_id
-                    .clone()
-                    .unwrap_or_else(|| subscription_id.to_string())
-            });
-            Some(SessionMessage::Known(KnownMessage::FetchAgentsResponse(
-                FetchAgentsResponse::empty(request.request_id.clone(), reply_subscription),
-            )))
+            Some(agents_response(state, request, subscription_id).await)
         }
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
             Some(workspaces_response(state, request, subscription_id).await)
@@ -413,6 +411,153 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
             },
         },
     ))
+}
+
+/// Builds the agent directory for one `fetch_agents_request`.
+async fn agents_response(
+    state: &DaemonState,
+    request: &FetchAgentsRequest,
+    subscription_id: &str,
+) -> SessionMessage {
+    // Same subscription rule as the workspace directory: only when the request subscribes.
+    let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
+        subscribe
+            .subscription_id
+            .clone()
+            .unwrap_or_else(|| subscription_id.to_string())
+    });
+    let include_background = request.include_background == Some(true);
+    let limit = request
+        .page
+        .as_ref()
+        .and_then(|page| page.limit)
+        .unwrap_or(200)
+        .min(200) as usize;
+
+    let projects = state.projects.read().await.clone();
+    let workspaces = state.workspaces.read().await.clone();
+    let agents = state.agents.read().await.clone();
+
+    // Hidden and unresolvable agents never reach the directory.
+    let mut entries: Vec<AgentDirectoryEntry> = agents
+        .iter()
+        .filter(|agent| !agent.internal)
+        .filter(|agent| agent.archived_at.is_none())
+        .filter(|agent| include_background || !agent.background)
+        .filter_map(|agent| {
+            let workspace_id = agent.workspace_id.as_ref()?;
+            let workspace = workspaces
+                .iter()
+                .find(|workspace| &workspace.workspace_id == workspace_id)?;
+            let project = projects
+                .iter()
+                .find(|project| project.project_id == workspace.project_id)?;
+            Some(AgentDirectoryEntry {
+                agent: agent_snapshot(agent),
+                project: project_placement(workspace, project),
+            })
+        })
+        .collect();
+
+    // Newest first; the id breaks ties deterministically.
+    entries.sort_by(|left, right| {
+        right
+            .agent
+            .updated_at
+            .cmp(&left.agent.updated_at)
+            .then_with(|| left.agent.id.cmp(&right.agent.id))
+    });
+
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+
+    SessionMessage::Known(KnownMessage::FetchAgentsResponse(FetchAgentsResponse::new(
+        request.request_id.clone(),
+        reply_subscription,
+        entries,
+        has_more,
+    )))
+}
+
+/// Projects one stored agent onto the wire snapshot.
+fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
+    // RFC-3339 `Z` strings compare lexically, so the later activity time wins directly.
+    let updated_at = match &agent.last_activity_at {
+        Some(last_activity) if last_activity > &agent.updated_at => last_activity.clone(),
+        _ => agent.updated_at.clone(),
+    };
+    AgentSnapshot {
+        id: agent.id.clone(),
+        provider: agent.provider.clone(),
+        cwd: agent.cwd.clone(),
+        workspace_id: agent.workspace_id.clone(),
+        model: agent.config.model.clone(),
+        thinking_option_id: agent.config.thinking_option_id.clone(),
+        created_at: agent.created_at.clone(),
+        updated_at,
+        last_user_message_at: agent.last_user_message_at.clone(),
+        status: agent.last_status,
+        capabilities: AgentCapabilities::stored(),
+        current_mode_id: agent.last_mode_id.clone(),
+        available_modes: Vec::new(),
+        pending_permissions: Vec::new(),
+        persistence: agent
+            .persistence
+            .as_ref()
+            .map(|persistence| AgentPersistenceHandle {
+                provider: persistence.provider.clone(),
+                session_id: persistence.session_id.clone(),
+            }),
+        title: agent.title.clone(),
+        requires_attention: agent.requires_attention,
+        attention_reason: agent.attention_reason,
+        attention_timestamp: agent.attention_timestamp.clone(),
+        archived_at: agent.archived_at.clone(),
+        internal: agent.internal,
+        background: agent.background,
+        labels: agent.labels.clone(),
+        metadata: agent.metadata.clone(),
+    }
+}
+
+/// Builds the placement for one agent's workspace and project.
+fn project_placement(workspace: &Workspace, project: &Project) -> ProjectPlacement {
+    let is_git = project.kind == PersistedProjectKind::Git;
+    let is_paseo_owned = is_git && workspace.is_paseo_owned_worktree;
+    ProjectPlacement {
+        project_key: project.project_id.clone(),
+        project_name: project
+            .custom_name
+            .clone()
+            .unwrap_or_else(|| project.display_name.clone()),
+        workspace_name: Some(
+            workspace
+                .title
+                .clone()
+                .unwrap_or_else(|| workspace.display_name.clone()),
+        ),
+        checkout: CheckoutLite {
+            cwd: workspace.cwd.clone(),
+            is_git,
+            current_branch: if is_git {
+                workspace.branch.clone()
+            } else {
+                None
+            },
+            remote_url: None,
+            is_paseo_owned_worktree: is_paseo_owned,
+            main_repo_root: if is_paseo_owned {
+                Some(
+                    workspace
+                        .main_repo_root
+                        .clone()
+                        .unwrap_or_else(|| project.root_path.clone()),
+                )
+            } else {
+                None
+            },
+        },
+    }
 }
 
 /// Builds the workspace directory for one `fetch_workspaces_request`.

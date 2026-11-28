@@ -1,9 +1,13 @@
 //! Agent directory RPCs.
 //!
-//! `fetch_agents_request` is the directory snapshot the app waits on after connecting. The
-//! daemon serves an empty snapshot today; the entry shape arrives with a real agent store.
+//! `fetch_agents_request` is the directory snapshot the app waits on after connecting. Entries
+//! come from the persisted per-agent records; the provider is never contacted.
 
+use std::collections::BTreeMap;
+
+use paseo_model::agent::{AgentStatus, AttentionReason};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::page::PageInfo;
 
@@ -16,18 +20,211 @@ pub struct Subscribe {
     pub subscription_id: Option<String>,
 }
 
+/// The `page` object of a `fetch_agents_request`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageRequest {
+    /// Requested page size. Defaults to and is capped at 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
 /// `fetch_agents_request`.
 ///
-/// Only `requestId` and `subscribe` are used. `scope`, `includeBackground`, `filter`, `sort`,
-/// `page` and `sync` are tolerated and ignored.
+/// `requestId`, `subscribe`, `includeBackground` and `page.limit` are used. `scope`,
+/// `includeBackground` inside `filter`, `sort` and `sync` are tolerated and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchAgentsRequest {
     /// Correlates the response.
     pub request_id: String,
+    /// Whether background agents should be listed. Accepted and defaulted to off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_background: Option<bool>,
+    /// Page request, when the client sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageRequest>,
     /// Subscription request, when the client asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<Subscribe>,
+}
+
+/// The capability flags a stored agent reports.
+///
+/// The flags mirror the upstream capability block one-to-one; grouping them would break the wire
+/// shape rather than simplify it.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    /// Whether the provider streams turns.
+    pub supports_streaming: bool,
+    /// Whether provider sessions persist and resume.
+    pub supports_session_persistence: bool,
+    /// Whether the provider supports dynamic modes.
+    pub supports_dynamic_modes: bool,
+    /// Whether the provider consumes MCP servers.
+    pub supports_mcp_servers: bool,
+    /// Whether reasoning is streamed separately.
+    pub supports_reasoning_stream: bool,
+    /// Whether the provider invokes tools.
+    pub supports_tool_invocations: bool,
+    /// Whether conversations can be rewound.
+    pub supports_rewind_conversation: bool,
+    /// Whether files can be rewound.
+    pub supports_rewind_files: bool,
+    /// Whether both can be rewound together.
+    pub supports_rewind_both: bool,
+}
+
+impl AgentCapabilities {
+    /// The hardcoded block a stored, unobserved agent reports.
+    #[must_use]
+    pub const fn stored() -> Self {
+        Self {
+            supports_streaming: false,
+            supports_session_persistence: true,
+            supports_dynamic_modes: false,
+            supports_mcp_servers: false,
+            supports_reasoning_stream: false,
+            supports_tool_invocations: true,
+            supports_rewind_conversation: false,
+            supports_rewind_files: false,
+            supports_rewind_both: false,
+        }
+    }
+}
+
+/// The provider session behind an agent, projected for the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPersistenceHandle {
+    /// Which provider owns the session.
+    pub provider: String,
+    /// The provider session id.
+    pub session_id: String,
+}
+
+/// One agent in a directory entry.
+///
+/// Mirrors upstream `AgentSnapshotPayloadSchema` with the required keys plus the ones the stored
+/// record provides. Live-only blocks are omitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSnapshot {
+    /// Daemon-assigned identifier.
+    pub id: String,
+    /// Which provider drives it.
+    pub provider: String,
+    /// Working directory.
+    pub cwd: String,
+    /// Owning workspace, omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Configured model, or `null`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Configured thinking option, or `null`.
+    #[serde(default)]
+    pub thinking_option_id: Option<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Last update timestamp; the later of the record's update and activity times.
+    pub updated_at: String,
+    /// Last time the user sent a message, or `null`.
+    #[serde(default)]
+    pub last_user_message_at: Option<String>,
+    /// Last known lifecycle state.
+    pub status: AgentStatus,
+    /// Provider capabilities.
+    pub capabilities: AgentCapabilities,
+    /// Last selected mode, or `null`.
+    #[serde(default)]
+    pub current_mode_id: Option<String>,
+    /// Available modes. Empty until a provider registry exists.
+    #[serde(default)]
+    pub available_modes: Vec<Value>,
+    /// Pending permission requests. Empty until permissions are served.
+    #[serde(default)]
+    pub pending_permissions: Vec<Value>,
+    /// The provider session, or `null`.
+    #[serde(default)]
+    pub persistence: Option<AgentPersistenceHandle>,
+    /// User-set title, or `null`.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Whether the user should look at it.
+    #[serde(default)]
+    pub requires_attention: bool,
+    /// Why, when they should, or `null`.
+    #[serde(default)]
+    pub attention_reason: Option<AttentionReason>,
+    /// When the attention state was entered, or `null`.
+    #[serde(default)]
+    pub attention_timestamp: Option<String>,
+    /// When the agent was archived, or `null`.
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    /// Internal agents are never listed.
+    #[serde(default)]
+    pub internal: bool,
+    /// Background agents stay opt-in.
+    #[serde(default)]
+    pub background: bool,
+    /// Labels attached to this agent.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Plugin-owned data.
+    #[serde(default)]
+    pub metadata: serde_json::Map<String, Value>,
+}
+
+/// A checkout projected into a placement.
+///
+/// A single struct satisfies upstream's union of not-git, git-non-paseo and git-paseo variants:
+/// the non-applicable nullable fields are written as `null`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutLite {
+    /// Working directory of the workspace.
+    pub cwd: String,
+    /// Whether the project root is a git checkout.
+    pub is_git: bool,
+    /// Current branch, or `null` for non-git checkouts.
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    /// Origin remote, or `null` when it is not persisted.
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    /// Whether Paseo owns the worktree.
+    pub is_paseo_owned_worktree: bool,
+    /// The main repository root, or `null` when Paseo does not own the worktree.
+    #[serde(default)]
+    pub main_repo_root: Option<String>,
+}
+
+/// Where an agent's workspace lives inside a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPlacement {
+    /// The project id, used as the placement key.
+    pub project_key: String,
+    /// Resolved project name.
+    pub project_name: String,
+    /// Resolved workspace name, or `null` when it has none.
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    /// The checkout backing the workspace.
+    pub checkout: CheckoutLite,
+}
+
+/// One entry of `fetch_agents_response.payload.entries`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentDirectoryEntry {
+    /// The agent itself.
+    pub agent: AgentSnapshot,
+    /// Where it lives.
+    pub project: ProjectPlacement,
 }
 
 /// `fetch_agents_response`.
@@ -46,25 +243,40 @@ pub struct FetchAgentsPayload {
     /// Subscription id, omitted when the request did not ask to subscribe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
-    /// Directory entries. Empty until a real agent store exists.
+    /// Directory entries.
     #[serde(default)]
-    pub entries: Vec<serde_json::Value>,
+    pub entries: Vec<AgentDirectoryEntry>,
     /// Cursor state for the page.
     pub page_info: PageInfo,
 }
 
 impl FetchAgentsResponse {
-    /// Builds an empty directory snapshot for one request.
+    /// Builds the directory snapshot for one request.
     #[must_use]
-    pub fn empty(request_id: impl Into<String>, subscription_id: Option<String>) -> Self {
+    pub fn new(
+        request_id: impl Into<String>,
+        subscription_id: Option<String>,
+        entries: Vec<AgentDirectoryEntry>,
+        has_more: bool,
+    ) -> Self {
         Self {
             payload: FetchAgentsPayload {
                 request_id: request_id.into(),
                 subscription_id,
-                entries: Vec::new(),
-                page_info: PageInfo::empty(),
+                entries,
+                page_info: PageInfo {
+                    next_cursor: None,
+                    prev_cursor: None,
+                    has_more,
+                },
             },
         }
+    }
+
+    /// Builds a snapshot with no entries.
+    #[must_use]
+    pub fn empty(request_id: impl Into<String>, subscription_id: Option<String>) -> Self {
+        Self::new(request_id, subscription_id, Vec::new(), false)
     }
 }
 
@@ -88,6 +300,8 @@ mod tests {
         });
         let request: FetchAgentsRequest = serde_json::from_value(raw).unwrap();
         assert_eq!(request.request_id, "agents-1");
+        assert_eq!(request.include_background, Some(true));
+        assert_eq!(request.page.and_then(|page| page.limit), Some(200));
         assert_eq!(
             request
                 .subscribe

@@ -32,6 +32,8 @@ pub struct RunOptions {
     pub password: Option<String>,
     /// Where Claude Code keeps its sessions. `None` means `CLAUDE_CONFIG_DIR`, else `~/.claude`.
     pub claude_config_dir: Option<std::path::PathBuf>,
+    /// The `claude` executable. `None` means the first `claude` on `PATH`.
+    pub claude_binary: Option<std::path::PathBuf>,
 }
 
 /// Starts the daemon and serves until shutdown.
@@ -67,6 +69,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         bound.clone(),
         password,
         options.claude_config_dir,
+        options.claude_binary,
     );
     load_projects(&state).await;
     load_workspaces(&state).await;

@@ -43,6 +43,7 @@ use paseo_proto::timeline::{
 };
 
 use crate::history::{self, projection::PageRequest};
+use crate::providers;
 
 /// How many entries a timeline page holds when the request does not say.
 const DEFAULT_TIMELINE_LIMIT: u64 = 200;
@@ -483,6 +484,15 @@ async fn dispatch(
         }
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
             Some(workspaces_response(state, request, subscription_id).await)
+        }
+        SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
+            Some(SessionMessage::Known(
+                KnownMessage::GetProvidersSnapshotResponse(Box::new(providers::snapshot(
+                    request,
+                    state.claude_binary.as_deref(),
+                    crate::state::now_rfc3339(),
+                ))),
+            ))
         }
         SessionMessage::Known(KnownMessage::FetchAgentRequest(request)) => {
             Some(agent_response(state, request).await)

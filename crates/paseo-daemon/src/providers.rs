@@ -1,0 +1,123 @@
+//! The providers this daemon can drive. Only Claude Code, launched as a subprocess.
+
+use std::path::{Path, PathBuf};
+
+use paseo_proto::providers::{
+    GetProvidersSnapshotRequest, GetProvidersSnapshotResponse, ProviderEntry, ProviderMode,
+    ProviderModel, ProviderStatus, ProvidersSnapshotPayload, ThinkingOption,
+};
+
+/// The provider id of Claude Code.
+pub const CLAUDE: &str = "claude";
+
+/// The permission modes Claude Code takes, in the order the composer lists them.
+pub const CLAUDE_MODES: [&str; 4] = ["plan", "default", "acceptEdits", "bypassPermissions"];
+
+/// The mode a new Claude agent starts in: every tool that needs permission asks.
+pub const CLAUDE_DEFAULT_MODE: &str = "default";
+
+/// Finds the `claude` executable: the configured path if there is one, else the first match on
+/// `PATH`. `None` when it is not there.
+#[must_use]
+pub fn find_claude(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    // Windows installs `claude.exe`; a script install can be `.cmd`.
+    let names: &[&str] = if cfg!(windows) {
+        &["claude.exe", "claude.cmd", "claude"]
+    } else {
+        &["claude"]
+    };
+    std::env::split_paths(&path_var)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
+fn mode(id: &str, label: &str, icon: &str, color_tier: &str) -> ProviderMode {
+    ProviderMode {
+        id: id.to_string(),
+        label: label.to_string(),
+        icon: icon.to_string(),
+        color_tier: color_tier.to_string(),
+    }
+}
+
+fn model(id: &str, label: &str, is_default: bool) -> ProviderModel {
+    let option = |id: &str, label: &str, is_default: bool| ThinkingOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        is_default,
+    };
+    ProviderModel {
+        provider: CLAUDE.to_string(),
+        id: id.to_string(),
+        label: label.to_string(),
+        description: label.to_string(),
+        is_default,
+        context_window_max_tokens: 1_000_000,
+        thinking_options: vec![
+            option("low", "Low", false),
+            option("medium", "Medium", true),
+            option("high", "High", false),
+            option("xhigh", "Extra High", false),
+            option("max", "Max", false),
+        ],
+        default_thinking_option_id: "medium".to_string(),
+    }
+}
+
+/// The Claude entry. `ready` only when the executable can be found.
+#[must_use]
+pub fn claude_entry(binary: Option<&Path>) -> ProviderEntry {
+    let found = find_claude(binary);
+    let (status, error) = match &found {
+        Some(_) => (ProviderStatus::Ready, None),
+        None => (
+            ProviderStatus::Unavailable,
+            Some(match binary {
+                Some(path) => format!("the claude executable {} does not exist", path.display()),
+                None => "the claude executable was not found on PATH".to_string(),
+            }),
+        ),
+    };
+    ProviderEntry {
+        provider: CLAUDE.to_string(),
+        status,
+        enabled: true,
+        error,
+        label: "Claude".to_string(),
+        description: "Anthropic's Claude Code, launched from the claude executable".to_string(),
+        default_mode_id: Some(CLAUDE_DEFAULT_MODE.to_string()),
+        modes: vec![
+            mode("plan", "Plan Mode", "ShieldEllipsis", "planning"),
+            mode("default", "Always Ask", "Shield", "safe"),
+            mode("acceptEdits", "Accept File Edits", "ShieldPlus", "moderate"),
+            mode("bypassPermissions", "Bypass", "ShieldOff", "dangerous"),
+        ],
+        models: vec![
+            model("claude-sonnet-5-5", "Sonnet 5.5", true),
+            model("claude-opus-5-5", "Opus 5.5", false),
+            model("claude-fable-5-2", "Fable 5.2", false),
+            model("claude-haiku-5-5", "Haiku 5.5", false),
+        ],
+    }
+}
+
+/// Answers one `get_providers_snapshot_request`.
+#[must_use]
+pub fn snapshot(
+    request: &GetProvidersSnapshotRequest,
+    binary: Option<&Path>,
+    generated_at: String,
+) -> GetProvidersSnapshotResponse {
+    GetProvidersSnapshotResponse {
+        payload: ProvidersSnapshotPayload {
+            request_id: request.request_id.clone(),
+            cwd: request.cwd.clone(),
+            entries: vec![claude_entry(binary)],
+            generated_at,
+        },
+    }
+}

@@ -18,6 +18,7 @@ pub mod hello;
 pub mod limits;
 pub mod page;
 pub mod project;
+pub mod providers;
 pub mod rpc;
 pub mod session;
 pub mod status;

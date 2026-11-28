@@ -24,6 +24,7 @@ use crate::daemon::{
     GetDaemonConfigResponse,
 };
 use crate::project::{ProjectListRequest, ProjectListResponse};
+use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
 use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
@@ -70,6 +71,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchAgentsRequest`].
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse(FetchAgentsResponse),
+    /// List the providers the composer can offer.
+    #[serde(rename = "get_providers_snapshot_request")]
+    GetProvidersSnapshotRequest(GetProvidersSnapshotRequest),
+    /// The answer to [`KnownMessage::GetProvidersSnapshotRequest`].
+    #[serde(rename = "get_providers_snapshot_response")]
+    GetProvidersSnapshotResponse(Box<GetProvidersSnapshotResponse>),
     /// Fetch one agent.
     #[serde(rename = "fetch_agent_request")]
     FetchAgentRequest(FetchAgentRequest),
@@ -137,6 +144,8 @@ impl KnownMessage {
         "agent_update",
         "agent_stream",
         "agent.timeline.replacement",
+        "get_providers_snapshot_request",
+        "get_providers_snapshot_response",
         "fetch_agent_request",
         "fetch_agent_response",
         "agent.timeline.set_subscription.request",
@@ -221,6 +230,8 @@ impl SessionMessage {
                 KnownMessage::AgentUpdate(_) => "agent_update",
                 KnownMessage::AgentStream(_) => "agent_stream",
                 KnownMessage::TimelineReplacement(_) => "agent.timeline.replacement",
+                KnownMessage::GetProvidersSnapshotRequest(_) => "get_providers_snapshot_request",
+                KnownMessage::GetProvidersSnapshotResponse(_) => "get_providers_snapshot_response",
                 KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
                 KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
                 KnownMessage::SetTimelineSubscriptionRequest(_) => {
@@ -275,6 +286,9 @@ impl SessionMessage {
             }
             Self::Known(KnownMessage::Ping(ping)) => return Some(ping.request_id.as_str()),
             Self::Known(KnownMessage::FetchAgentsRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchAgentRequest(request)) => {

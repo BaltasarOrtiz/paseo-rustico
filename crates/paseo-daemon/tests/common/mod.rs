@@ -49,6 +49,16 @@ impl Harness {
         password: Option<&str>,
         claude_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::start_full(home, password, claude_dir, None).await
+    }
+
+    /// Starts a daemon with its Claude state directory and `claude` executable chosen by the test.
+    pub async fn start_full(
+        home: PaseoHome,
+        password: Option<&str>,
+        claude_dir: Option<std::path::PathBuf>,
+        claude_binary: Option<std::path::PathBuf>,
+    ) -> Self {
         let password = password.map(ToOwned::to_owned);
         let config = DaemonConfig::default();
 
@@ -62,6 +72,7 @@ impl Harness {
                     listen: Some("127.0.0.1:0".to_string()),
                     password,
                     claude_config_dir: claude_dir,
+                    claude_binary,
                 };
                 if let Err(error) = paseo_daemon::run(options).await {
                     eprintln!("daemon exited: {error:#}");

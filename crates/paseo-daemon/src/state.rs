@@ -65,6 +65,8 @@ pub struct DaemonState {
     pub timeline_epoch: String,
     /// Where Claude Code keeps its sessions, `None` when no home directory is known.
     pub claude_config_dir: Option<PathBuf>,
+    /// The `claude` executable to launch, or `None` to look for one on `PATH` when needed.
+    pub claude_binary: Option<PathBuf>,
     /// Projections already built from a transcript, so paging one does not re-read the file.
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
@@ -81,6 +83,7 @@ impl DaemonState {
         listen: String,
         password: Option<String>,
         claude_config_dir: Option<PathBuf>,
+        claude_binary: Option<PathBuf>,
     ) -> Arc<Self> {
         let server_id = home.server_id().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read the server id; falling back to a random one");
@@ -99,6 +102,7 @@ impl DaemonState {
             agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
             timeline_epoch: uuid::Uuid::new_v4().to_string(),
             claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
+            claude_binary,
             timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
         })
@@ -131,6 +135,7 @@ impl DaemonState {
         features.claim("daemonStatusRpc");
         // The client sends the timeline subscription only to a daemon that claims this.
         features.claim("selectiveAgentTimeline");
+        features.claim("providersSnapshot");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,
@@ -153,7 +158,7 @@ impl DaemonState {
     }
 }
 
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "unknown".to_string())

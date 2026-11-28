@@ -85,6 +85,9 @@ async fn run() -> anyhow::Result<()> {
                         .ok()
                         .filter(|value| !value.is_empty()),
                     claude_config_dir: None,
+                    claude_binary: std::env::var_os("PASEO_CLAUDE_BINARY")
+                        .filter(|value| !value.is_empty())
+                        .map(std::path::PathBuf::from),
                 })
                 .await
             }

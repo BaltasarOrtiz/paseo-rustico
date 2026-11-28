@@ -233,28 +233,28 @@ async fn forward_feed(
 ) -> bool {
     let message = match feed {
         // Everyone hears these: upstream's legacy feed has no subscription.
-        Feed::Push(Ok(message)) => Some(message),
+        Feed::Push(Ok(message)) => vec![message],
         // Turn and permission events reach the sockets that watch the agent's timeline.
-        Feed::Notice(Ok(notice)) => turn_message(subscriptions, notice),
-        Feed::Change(Ok(change)) => match &subscriptions.directory {
-            Some(subscription) => agent_update(state, &change, subscription).await,
-            None => None,
-        },
+        Feed::Notice(Ok(notice)) => turn_message(subscriptions, notice).into_iter().collect(),
+        Feed::Change(Ok(change)) => {
+            let mut updates = Vec::new();
+            for subscription in &subscriptions.directories {
+                updates.extend(agent_update(state, &change, subscription).await);
+            }
+            updates
+        }
         Feed::Push(Err(RecvError::Lagged(skipped)))
         | Feed::Notice(Err(RecvError::Lagged(skipped)))
         | Feed::Change(Err(RecvError::Lagged(skipped))) => {
             // The directory refreshes on the next reconnect; a resync needs a change log.
             tracing::warn!(skipped, "a socket fell behind a feed");
-            None
+            Vec::new()
         }
         Feed::Push(Err(RecvError::Closed))
         | Feed::Notice(Err(RecvError::Closed))
         | Feed::Change(Err(RecvError::Closed)) => return false,
     };
-    match message {
-        Some(message) => send(socket, &message.into()).await,
-        None => true,
-    }
+    send_all(socket, message).await
 }
 
 async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: bool) {
@@ -374,8 +374,9 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
 struct SocketState {
     /// Whether the client's hello asked for owned subscriptions, for the life of the socket.
     owned: bool,
-    /// Set by a subscribing `fetch_agents_request`.
-    directory: Option<AgentSubscription>,
+    /// Set by subscribing `fetch_agents_request`s: the latest one on a legacy socket, all of them on an
+    /// owned one, where each holds its own scope.
+    directories: Vec<AgentSubscription>,
     /// Set by `agent.timeline.set_subscription.request`, keyed by agent id.
     timelines: HashMap<String, WatchedTimeline>,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
@@ -561,13 +562,25 @@ async fn handle_text(
             true
         }
         InboundFrame::Session(frame) => {
+            // An owned socket's subscription is named per request, by the host.
+            let request_subscription = if subscriptions.owned {
+                format!("sub-{}", uuid::Uuid::new_v4())
+            } else {
+                subscription_id.to_string()
+            };
             match &frame.message {
                 SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
-                    // The latest subscribing fetch decides what this socket is pushed.
-                    if let Some(subscription) =
-                        AgentSubscription::from_request(request, subscription_id)
-                    {
-                        subscriptions.directory = Some(subscription);
+                    if let Some(subscription) = AgentSubscription::from_request(
+                        request,
+                        &request_subscription,
+                        subscriptions.owned,
+                    ) {
+                        // On a legacy socket the latest subscribing fetch decides what is pushed; an
+                        // owned socket keeps each one until it is released.
+                        if !subscriptions.owned {
+                            subscriptions.directories.clear();
+                        }
+                        subscriptions.directories.push(subscription);
                     }
                 }
                 SessionMessage::Known(KnownMessage::SetTimelineSubscriptionRequest(request)) => {
@@ -575,7 +588,7 @@ async fn handle_text(
                 }
                 _ => {}
             }
-            match dispatch(state, &frame.message, subscription_id, subscriptions).await {
+            match dispatch(state, &frame.message, &request_subscription, subscriptions).await {
                 Some(response) => send(socket, &response.into()).await,
                 None => true,
             }
@@ -611,10 +624,10 @@ async fn dispatch(
             Some(project_list_response(state, &request.request_id).await)
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
-            Some(agents_response(state, request, subscription_id).await)
+            Some(agents_response(state, request, subscription_id, subscriptions.owned).await)
         }
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
-            Some(workspaces_response(state, request, subscription_id).await)
+            Some(workspaces_response(state, request, subscription_id, subscriptions.owned).await)
         }
         SessionMessage::Known(KnownMessage::AgentPermissionResponse(message)) => {
             // Its `requestId` names the question, so the answer is `agent_permission_resolved`.
@@ -734,11 +747,21 @@ fn release(
     subscriptions: &mut SocketState,
 ) -> SessionMessage {
     let id = &request.subscription_id;
+    subscriptions.directories.retain(|held| &held.id != id);
     subscriptions.checkout_diffs.remove(id);
     subscriptions.files.remove(id);
     SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(
         paseo_proto::subscriptions::SubscriptionReleaseResponse::to(request),
     ))
+}
+
+/// The id a subscription answers with: the client's when it sent one, unless this socket is owned, where
+/// the host alone names its subscriptions.
+fn named(requested: Option<&String>, fallback: &str, owned: bool) -> String {
+    match requested {
+        Some(id) if !owned => id.clone(),
+        _ => fallback.to_string(),
+    }
 }
 
 /// The id of a new stream: the client's when it sent one, unless this socket is owned, where the host
@@ -874,13 +897,18 @@ struct AgentSubscription {
 
 impl AgentSubscription {
     /// `None` unless the request subscribes. An absent client id falls back to the socket's.
-    fn from_request(request: &FetchAgentsRequest, socket_subscription_id: &str) -> Option<Self> {
+    fn from_request(
+        request: &FetchAgentsRequest,
+        socket_subscription_id: &str,
+        owned: bool,
+    ) -> Option<Self> {
         let subscribe = request.subscribe.as_ref()?;
         Some(Self {
-            id: subscribe
-                .subscription_id
-                .clone()
-                .unwrap_or_else(|| socket_subscription_id.to_string()),
+            id: named(
+                subscribe.subscription_id.as_ref(),
+                socket_subscription_id,
+                owned,
+            ),
             include_background: request.include_background == Some(true),
         })
     }
@@ -1143,8 +1171,9 @@ async fn agents_response(
     state: &DaemonState,
     request: &FetchAgentsRequest,
     subscription_id: &str,
+    owned: bool,
 ) -> SessionMessage {
-    let reply_subscription = AgentSubscription::from_request(request, subscription_id)
+    let reply_subscription = AgentSubscription::from_request(request, subscription_id, owned)
         .map(|subscription| subscription.id);
     let include_background = request.include_background == Some(true);
     // Upstream's page schema is `positive().max(200)`, so a limit below one is not a request for
@@ -1355,14 +1384,13 @@ async fn workspaces_response(
     state: &DaemonState,
     request: &FetchWorkspacesRequest,
     subscription_id: &str,
+    owned: bool,
 ) -> SessionMessage {
     // Same subscription rule as the agent directory: only when the request subscribes.
-    let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
-        subscribe
-            .subscription_id
-            .clone()
-            .unwrap_or_else(|| subscription_id.to_string())
-    });
+    let reply_subscription = request
+        .subscribe
+        .as_ref()
+        .map(|subscribe| named(subscribe.subscription_id.as_ref(), subscription_id, owned));
 
     let include_background = request.include_background == Some(true);
     let projects = state.projects.read().await.clone();

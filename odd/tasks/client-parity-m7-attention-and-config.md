@@ -192,3 +192,13 @@ Risk: item 3 (three new request/answer pairs and a new push are contract other c
 item 5 (a stored value now reaches the child process command line). No persisted format changes and
 no privilege boundary moves: the attention push reaches the same authenticated sockets that already
 receive permission questions.
+
+L11 (2026-11-28): the real client library was the last check. `parity-probe-attention.mjs` was added
+to the upstream probe set and drove a daemon started with the fake `claude` and a
+`make-parity-home.ps1` home: seventeen steps passed, and `parity-probe-config.mjs` still passes its
+ten steps against the new unconditional push. Two probe bugs were found and fixed while running it,
+neither a daemon defect: a reading taken while the denied question was still settling the turn saw
+the next-turn notice, which was correct; and the timeline keeps earlier turns, so "the last args
+line" was the previous turn's until the probe waited for a new entry. The daemon was stopped by the
+pid that listened on the port; `fake-claude` count is 0 and `claude.exe` is at its usual 14, so
+nothing of this run survives.

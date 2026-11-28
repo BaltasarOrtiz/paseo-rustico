@@ -1173,8 +1173,10 @@ Advisories:
 #### `agent.config.apply`
 
 - Served, and no flag is claimed: `agentConfigApply` stays off because the options patch is refused.
-  The client gates its profile path behind that flag, so this arm stays dormant until the patch
-  exists.
+  The client library does not check that flag before sending — `applyAgentConfig` builds and sends the
+  request, and it is the app's profile path that consults the flag — so the arm is reachable today
+  and the probe exercised it. Not claiming it is still the honest choice: a claimed flag is a
+  promise, and the options patch is not served.
 - Model, then mode, then thinking, in upstream's order, inside one record write, returning the first
   notice — the thinking one, when the bundle carried a thinking option and a turn is running.
 - The whole bundle is validated before anything is written, which is stricter than upstream on
@@ -1182,6 +1184,22 @@ Advisories:
   (`agent-config-session.ts:163-168`). A refused bundle here leaves the record untouched.
 - `options` and a non-empty `featureValues` are refused with `Provider options are not supported by
   this daemon`.
+
+#### Probe evidence
+
+The real client library drove `parity-probe-attention.mjs` (in the upstream checkout, alongside the
+other probes) against a daemon started with the fake `claude`: seventeen steps passed. They cover the
+three attention reasons end to end with their titles, bodies and `data` keys; the message arriving on
+a socket that never subscribed to anything; the thinking level persisted, applied on the next turn's
+argv as `--effort=high`, rejected when unknown, cleared to `null` and gone from the argv afterwards;
+the feature refusal surfacing as a client error; and a whole bundle applying mode and thinking in one
+request. The client parses every frame with its own Zod schemas, so a passed step is schema evidence,
+not just a shape that happened to deserialize here.
+
+Two probe assumptions had to be corrected while running it, and neither was a daemon defect: a
+reading taken while the denied question was still settling the turn observed the next-turn notice
+(it was right to send it), and the timeline keeps earlier turns, so waiting for "the last args line"
+returned the previous one until the probe waited for a new entry.
 
 #### Advisories
 

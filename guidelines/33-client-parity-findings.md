@@ -1444,3 +1444,75 @@ steps passed, covering the five-mode catalog with `auto` fourth and its label an
 agent's `availableModes` matching, `auto` reaching the next turn's argv, the user row carrying
 `probe-message-1` across two consecutive fetches, a legal page limit serving one row while the default
 served ten, and a workspace reporting a parseable `statusEnteredAt`.
+
+### M11 The changes panel, slice 1 (`odd/tasks/client-parity-m11-changes-panel.md`)
+
+The first family that runs `git`. Slice 1 is the read-only adapter plus `checkout_status_request` and
+`checkout.diff.get.request`. 306 tests green (258 before, 48 new): `8a7e224fd`, `f36a731cb`,
+`d5b882b05`, `7f8a33b8d`.
+
+#### The git adapter
+
+- Runs `git` directly, never through a shell, with `-C <root>` and a fixed argument list, and only five
+  subcommands: `rev-parse`, `status`, `diff`, `rev-list`, `remote`. Anything else is refused by the
+  adapter itself.
+- `GIT_OPTIONAL_LOCKS=0`, so a status read never takes the index lock a running agent needs;
+  `GIT_TERMINAL_PROMPT`, `GIT_ASKPASS` and `SSH_ASKPASS` are cleared, so nothing can stop to ask for a
+  password; every invocation has a timeout and a capped stdout read, and a cap is reported, not hidden.
+- The diff forces `--no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/
+  -M`. The prefixes are forced because a repository configured with `diff.noprefix` or
+  `diff.mnemonicPrefix` would otherwise change the shape of the patch the parser reads, and
+  `--no-ext-diff`/`--no-textconv` stop a repository-configured program from running as part of a read.
+- The workspace anchor refuses any `cwd` that is not a registered workspace directory, before git runs.
+  Upstream takes the path as given; an unanchored `git -C <anything>` would make this daemon a reader of
+  every repository on the machine, so this is a deliberate tightening.
+
+#### What the two requests answer
+
+- `checkout_status_request` fills the `isGit: true, isPaseoOwnedWorktree: false` variant: `repoRoot`,
+  `currentBranch` (a detached head as `null`), `isDirty`, `baseRef` from the workspace record,
+  `hasRemote`/`remoteUrl` from `origin`, and the three ahead/behind values from
+  `rev-list --count --left-right @{upstream}...HEAD`, all `null` when the branch tracks nothing. The
+  nine optional fields this daemon cannot fill are omitted rather than invented, and a workspace that is
+  not a repository answers the not-git variant with an object of nulls.
+- `checkout.diff.get.request` parses the unified patch into `ParsedDiffFile`s with hunks and typed lines
+  (`add`/`remove`/`context`/`header`), `oldPath` for a rename, `binary` for a file git calls binary, and
+  `too_large` past a per-file cap, with a total cap reported as `diffTooLarge`. `tokens` are never sent:
+  they are the app's highlighter, not this daemon's.
+- `uncommitted` is `git diff HEAD` and `base` is `git diff <baseRef>` with the workspace's `base_branch`
+  as fallback. A ref starting with `-` is refused before git sees it, and a ref is resolved first, so a
+  missing one answers `REF_NOT_FOUND` instead of a confusing git failure.
+- `all` answers `INVALID_COMPARE` and says so. Its meaning is not established by the schemas, and this
+  daemon does not guess a comparison.
+
+#### The measurement that changes the next slice
+
+`parity-probe-changes.mjs` verified the status end to end against the real client (`isGit`, `repoRoot`
+equal to the workspace, the branch, `isPaseoOwnedWorktree: false`, a null `error`) and then crashed the
+probe on the diff — which is the useful part:
+
+- **The app's diff view does not use `checkout.diff.get.request`.** `daemon-client.ts:1495-1505` builds a
+  `DiffStreamRouter` whose `modern` stream is `diff.subscribe.request` and whose `legacy` stream is
+  `subscribe_checkout_diff_request`. Neither is served here, and when both fail the client throws an
+  unhandled rejection rather than degrading, so the panel's diff takes the whole process with it.
+- The two families are not the same shape. The legacy one takes a `compare {mode, baseRef,
+  ignoreWhitespace}` and answers files inline. The modern one (`messages.ts:2531-2552`) takes two
+  endpoints (`{kind:"rev", rev}`, `{kind:"index"}`, `{kind:"worktree"}`, `{kind:"empty"}`), a
+  `mergeBase` flag and `highlight`, and its response carries only `{requestId, subscriptionId, slot,
+  error}` — no files at all, so the patch must arrive on a separate pushed update keyed by slot.
+
+So `checkout.diff.get.request` is served and correct, but it is not what makes the panel visible. The
+next slice has to be a subscription family, and which one is a decision rather than a detail.
+
+Advisories:
+
+1. Untracked files do not appear in the `uncommitted` diff, because `git diff HEAD` cannot see them.
+   Upstream adds them as placeholder files, so a brand-new file the panel shows upstream is missing here.
+2. The `all` comparison is not implemented and says so.
+3. The error codes are one enum (`NOT_GIT_REPO`, `REF_NOT_FOUND`, `INVALID_COMPARE`, `UNKNOWN`), where
+   upstream splits them between `CheckoutErrorSchema` and `DiffErrorSchema`. A client validating strictly
+   against the status schema would not accept the two diff-only codes.
+4. The not-git tests assume the system temp directory is not itself inside a repository, which is true on
+   this machine and not guaranteed everywhere.
+5. Nothing here is pushed or subscribed: no `checkout_status_update`, no diff update, no
+   `fs.file.subscribe`, no `workspace.label.list`.

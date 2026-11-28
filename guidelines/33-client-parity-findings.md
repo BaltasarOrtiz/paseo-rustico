@@ -279,10 +279,13 @@ of the first client run; where they conflict with this section, this section is 
 | Message | Rust | Upstream shape it mirrors |
 | --- | --- | --- |
 | `project.list.request` / `project.list.response` | `paseo_proto::project::{ProjectListRequest, ProjectListResponse, ProjectDescriptor, WireProjectKind}` over `paseo_model::project::Project`; read by `paseo-daemon/src/server.rs::load_projects`, answered in `paseo-daemon/src/ws.rs::dispatch` | `PersistedProjectRecord` in a bare array at `<home>/projects/projects.json`, emitted as `WorkspaceProjectDescriptorPayload` (`messages.ts:4768-4784`) |
-| `status.server_info` | `paseo_proto::status::{StatusPayload, ServerInfo, Features}`; built by `DaemonState::server_info` | Exactly one `status` key, owned by the `StatusPayload` tag (`messages.ts:4006-4008`). Claims only `projectList`, `workspaceMultiplicity`, and `relayProtectedSecurity` when `relay.require_protected_security` is set |
+| `status.server_info` | `paseo_proto::status::{StatusPayload, ServerInfo, Features}`; built by `DaemonState::server_info` | Exactly one `status` key, owned by the `StatusPayload` tag (`messages.ts:4006-4008`). Claims `projectList`, `workspaceMultiplicity` and `daemonStatusRpc`, plus `relayProtectedSecurity` when `relay.require_protected_security` is set |
 | session-level `ping` / `pong` | `paseo_proto::session::{PingMessage, PongMessage, PongPayload}`; answered in `ws::dispatch` | `requestId`, optional `clientSentAt`, `serverReceivedAt`, `serverSentAt` in epoch milliseconds (`messages.ts:3283-3287`, `:4293-4302`). The envelope pair `{"type":"ping"}` / `{"type":"pong"}` is unchanged and still carries no payload |
 | `fetch_agents_request` / `fetch_agents_response` | `paseo_proto::agents::{FetchAgentsRequest, FetchAgentsResponse, Subscribe}`, `paseo_proto::page::PageInfo` | Empty snapshot: `entries: []`, `pageInfo {nextCursor:null, prevCursor:null, hasMore:false}` (`messages.ts:1421-1436`, `:4725-4735`) |
 | `fetch_workspaces_request` / `fetch_workspaces_response` | `paseo_proto::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse}`, `paseo_proto::page::PageInfo` | `entries: []`; every loaded project in `emptyProjects` as the same wire descriptor, sorted by display name (`messages.ts:1458-1491`, `:4786-4804`) |
+| `list_terminals_request` / `list_terminals_response` | `paseo_proto::terminal::{ListTerminalsRequest, ListTerminalsResponse}` | `terminals: []`, `cwd` echoed when the request carried one and omitted otherwise (`messages.ts:3342-3348`, `:7311-7318`). `terminalCollection` stays unclaimed |
+| `daemon.get_status.request` / `daemon.get_status.response` | `paseo_proto::daemon::{DaemonGetStatusRequest, DaemonGetStatusResponse}` | `serverId`, `pid`, `nodePath` (the executable running the daemon), `listen` (nullable key always written), `startedAt`, `version` and `providers: []` (`messages.ts:1584-1589`, `:5654-5690`) |
+| `get_daemon_config_request` / `get_daemon_config_response` | `paseo_proto::daemon::{GetDaemonConfigRequest, GetDaemonConfigResponse, DaemonConfigPayload}` | The effective config: the real `relay` block, `providers: {}`, and disabled values for the blocks this daemon does not implement (`messages.ts:5618-5625`, `:234-311`) |
 
 The envelope pair is `WSPingMessageSchema` / `WSPongMessageSchema` (`messages.ts:8575-8581`); the
 latency pair above travels inside a `session` frame.
@@ -310,15 +313,15 @@ This paragraph is derived from the client code. The app was not launched for thi
 | `ownedSubscriptions` | subscription ids are echoed or socket-scoped; the daemon does not own or track subscriptions |
 | `directorySync` | no `sync` cursors on any fetch |
 | `providersSnapshot` | `get_providers_snapshot_request` still answers `unsupported_request` |
-| `daemonStatusRpc` | `daemon.get_status.request` still answers `unsupported_request`; the claim was removed in `422fd0873` |
 | `daemonDiagnostics` | no diagnostics payload exists |
+| `terminalCollection` | it gates the cross-workspace `observeTerminals` path (`client/src/daemon-client.ts:7127-7133`); `subscribe_terminals_request` has no handler, so listing terminals answers without claiming it |
 | `backgroundWorkspaces` | `includeBackground` is accepted and ignored |
 | `backgroundAgents` | `includeBackground` is accepted and ignored |
 
 Directory events (`project.update`, `agent_update`) and T1.3 are deferred because the daemon has no
 store to watch, so it cannot push the events a subscription would promise. Section 6 stays as written:
-its Phase 0 and Phase 1 items 1-5 are what this milestone delivered; item 6 and Phases 2-3 are
-untouched.
+Phases 0 and 1, and Phase 2 items 8-10 (daemon status, daemon config, an empty terminal list) are
+delivered. Phase 2 item 7 (`get_providers_snapshot`) waits for real providers, and Phase 3 is untouched.
 
 ### 8.4 Divergences the implementation confirmed
 
@@ -348,6 +351,10 @@ untouched.
 | T0.5 | `91b45b095` | `fix(daemon): answer session-level pings with latency timings` |
 | T1.1 | `1fa831695` | `feat(daemon): answer fetch_agents_request with an empty snapshot` |
 | T1.2 | `b62a1e799` | `feat(daemon): serve the workspace directory and claim workspaceMultiplicity` |
+| M1 findings | `37a90231f` | `docs(parity): update the findings with the implemented types` |
+| T2.1 | `94d3c1e4b` | `feat(daemon): answer list_terminals_request with an empty list` |
+| T2.2 | `1ce3d5f93` | `feat(daemon): implement daemon.get_status and claim daemonStatusRpc` |
+| T2.3 | `9ffc43b64` | `feat(daemon): answer get_daemon_config with the effective configuration` |
 
 `8b466586c` carries `Harness::scratch_home` and `Harness::start_in`, which the registry
 fixtures need; the plan was written against an earlier revision of the same change.
@@ -364,9 +371,10 @@ fixtures need; the plan was written against an earlier revision of the same chan
 | T1.1 | `tests/directory.rs::fetch_agents_request_answers_an_empty_snapshot`, `::subscribe_requests_without_an_id_reuse_one_socket_scoped_id`, `::a_request_without_subscribe_gets_no_subscription_id` |
 | T1.2 | `tests/directory.rs::fetch_workspaces_request_answers_every_loaded_project_as_empty`, `::a_workspaces_request_without_subscribe_gets_no_subscription_id`, `::server_info_claims_workspace_multiplicity_only` |
 
-`cargo test --workspace --locked` passes 61 tests: 1 daemon lib, 6 `directory`, 1 `features`,
-13 `handshake`, 3 `ping`, 1 `projects`, 1 `status`, 6 `paseo-model`, 21 `paseo-proto` and
-8 `paseo-store`; `paseo-cli` and `xtask` carry none.
+`cargo test --workspace --locked` passes 78 tests: 1 daemon lib, 1 `daemon_config`, 2
+`daemon_status`, 6 `directory`, 1 `features`, 13 `handshake`, 3 `ping`, 1 `projects`, 1 `status`,
+3 `terminals`, 6 `paseo-model`, 32 `paseo-proto` and 8 `paseo-store`; `paseo-cli` and `xtask`
+carry none. M1 closed at 61; M2 added the three shell suites and their proto tests.
 
 No real-client acceptance is reported here. The observed CLI and probe output follows.
 
@@ -434,3 +442,51 @@ directory) and `cargo test --workspace --locked` (61 tests, 0 failed) are green;
 the probe report no validation error for any implemented type.
 
 
+
+
+### 8.8 M2 shell surfaces (observed)
+
+Run against `9ffc43b64` with the same harness. `paseo daemon status --host ... --json` now
+exits 0 and prints the live process:
+
+```json
+{"host":"127.0.0.1:16871","serverId":"7ebc3f23-...","daemonVersion":"0.1.0","workerPid":40612,"daemonNode":"H:\\GitHub Projects\\paseo-rustico\\target\\debug\\paseo.exe","providers":[],"connectedDaemon":"reachable"}
+```
+
+`workerPid` is the started daemon's pid and `daemonNode` is its executable; the CLI renames
+`pid`/`nodePath` and does not surface `listen` for endpoint targets, though the frame carries it.
+`paseo project ls` still exits 0 with the same project.
+
+The probe exits 0 with five `OK` lines. The only remaining failure is the M2-excluded
+`get_providers_snapshot_request`:
+
+```text
+OK project.list.request
+OK fetch_agents_request
+OK fetch_workspaces_request
+FAIL get_providers_snapshot_request unsupported_request
+OK get_daemon_config_request
+OK list_terminals_request {"requestId":"70e9098a-...","cwd":"H:/GitHub Projects/paseo-rustico","terminals":[]}
+```
+
+The proxy log has 22 frames and exactly one `unsupported_request`; `daemon.get_status.request`
+appears once and is answered 1:1; there is no `subscribe_terminals_request`, no
+`terminals_changed`, no `set_daemon_config_request` and no config reload; no client-side
+validation error appeared. `features` is `{"daemonStatusRpc":true,"workspaceMultiplicity":true,"projectList":true}`
+and `terminalCollection` stays absent, so `observeTerminals()` still rejects client-side while
+`listTerminals()` works.
+
+```json
+{"type":"session","message":{"type":"daemon.get_status.response","payload":{"requestId":"dc65a2a8-...","serverId":"7ebc3f23-...","version":"0.1.0","pid":40612,"nodePath":"H:\\GitHub Projects\\paseo-rustico\\target\\debug\\paseo.exe","startedAt":"2026-11-28T03:12:28.4566746Z","listen":"127.0.0.1:16870","providers":[]}}}
+{"type":"session","message":{"type":"get_daemon_config_response","payload":{"requestId":"057614a9-...","config":{"relay":{"enabled":false,"requireProtectedSecurity":false,"endpoint":null,"publicEndpoint":null,"useTls":false,"publicUseTls":false},"mcp":{"enabled":false,"injectIntoAgents":false},"providers":{},"browserTools":{"enabled":false},"metadataGeneration":{"providers":[]},"autoArchiveAfterMerge":false,"enableTerminalAgentHooks":false,"appendSystemPrompt":""}}}}
+```
+
+M2 verdict: the three responses validate client-side (`getDaemonStatus()`, `getDaemonConfig()`
+and `listTerminals()` all parsed), `daemonStatusRpc` is backed by a working RPC, and the M0/M1
+acceptance results are unchanged.
+
+Advisories this milestone leaves behind: `get_daemon_config` reports the config file's desired
+state, but hostnames, CORS and relay policy are not enforced by this daemon and `trustedProxies`
+is not reported; `mcp`, `browserTools` and `metadataGeneration` are reported as disabled because
+the Rust config does not model them; `daemon restart`/`daemon update` now pass the status gate
+and fail later on `restart_server_request`/`daemon.update.request`, which remain unimplemented.

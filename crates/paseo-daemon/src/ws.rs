@@ -17,7 +17,10 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use paseo_proto::agents::FetchAgentsResponse;
 use paseo_proto::daemon::{
-    DaemonGetStatusPayload, DaemonGetStatusRequest, DaemonGetStatusResponse,
+    BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
+    DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigPayload,
+    GetDaemonConfigRequest, GetDaemonConfigResponse, McpPayload, MetadataGenerationPayload,
+    RelayPayload,
 };
 use paseo_proto::envelope::{InboundFrame, OutboundFrame};
 use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
@@ -304,6 +307,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::DaemonGetStatusRequest(request)) => {
             Some(daemon_status_response(state, request))
         }
+        SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
+            Some(daemon_config_response(state, request))
+        }
         // The session-level latency probe is answered with its timings. This is not the
         // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.
         SessionMessage::Known(KnownMessage::Ping(ping)) => {
@@ -369,6 +375,49 @@ fn daemon_status_response(state: &DaemonState, request: &DaemonGetStatusRequest)
                 started_at: Some(state.started_at.clone()),
                 listen: Some(state.listen.clone()),
                 providers: Vec::new(),
+            },
+        },
+    ))
+}
+
+/// Builds the effective configuration for one `get_daemon_config_request`.
+fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest) -> SessionMessage {
+    let config = &state.config;
+    let relay = &config.relay;
+    let hostnames = (!config.hostnames.is_empty()).then(|| config.hostnames.clone());
+    let cors = (!config.cors_origins.is_empty()).then(|| CorsPayload {
+        allowed_origins: config.cors_origins.clone(),
+    });
+    SessionMessage::Known(KnownMessage::GetDaemonConfigResponse(
+        GetDaemonConfigResponse {
+            payload: GetDaemonConfigPayload {
+                request_id: request.request_id.clone(),
+                config: DaemonConfigPayload {
+                    relay: RelayPayload {
+                        enabled: relay.enabled,
+                        require_protected_security: relay.require_protected_security,
+                        endpoint: relay.endpoint.clone(),
+                        public_endpoint: relay.public_endpoint.clone(),
+                        use_tls: relay.use_tls,
+                        public_use_tls: relay.public_use_tls,
+                    },
+                    // Blocks this daemon does not implement are reported as their real,
+                    // disabled values rather than omitted.
+                    mcp: McpPayload {
+                        enabled: false,
+                        inject_into_agents: false,
+                    },
+                    providers: serde_json::Map::new(),
+                    browser_tools: BrowserToolsPayload { enabled: false },
+                    metadata_generation: MetadataGenerationPayload {
+                        providers: Vec::new(),
+                    },
+                    auto_archive_after_merge: false,
+                    enable_terminal_agent_hooks: false,
+                    append_system_prompt: String::new(),
+                    hostnames,
+                    cors,
+                },
             },
         },
     ))

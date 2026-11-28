@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agents::{FetchAgentsRequest, FetchAgentsResponse};
-use crate::daemon::{DaemonGetStatusRequest, DaemonGetStatusResponse};
+use crate::daemon::{
+    DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
+    GetDaemonConfigResponse,
+};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
@@ -78,6 +81,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::DaemonGetStatusRequest`].
     #[serde(rename = "daemon.get_status.response")]
     DaemonGetStatusResponse(DaemonGetStatusResponse),
+    /// Read the effective daemon configuration.
+    #[serde(rename = "get_daemon_config_request")]
+    GetDaemonConfigRequest(GetDaemonConfigRequest),
+    /// The answer to [`KnownMessage::GetDaemonConfigRequest`].
+    #[serde(rename = "get_daemon_config_response")]
+    GetDaemonConfigResponse(GetDaemonConfigResponse),
 }
 
 impl KnownMessage {
@@ -97,6 +106,8 @@ impl KnownMessage {
         "list_terminals_response",
         "daemon.get_status.request",
         "daemon.get_status.response",
+        "get_daemon_config_request",
+        "get_daemon_config_response",
     ];
 }
 
@@ -170,6 +181,8 @@ impl SessionMessage {
                 KnownMessage::ListTerminalsResponse(_) => "list_terminals_response",
                 KnownMessage::DaemonGetStatusRequest(_) => "daemon.get_status.request",
                 KnownMessage::DaemonGetStatusResponse(_) => "daemon.get_status.response",
+                KnownMessage::GetDaemonConfigRequest(_) => "get_daemon_config_request",
+                KnownMessage::GetDaemonConfigResponse(_) => "get_daemon_config_response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -215,6 +228,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::DaemonGetStatusRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,
@@ -406,6 +422,20 @@ mod tests {
             SessionMessage::Known(KnownMessage::DaemonGetStatusRequest(_))
         ));
         assert_eq!(message.request_id(), Some("status-1"));
+    }
+
+    #[test]
+    fn get_daemon_config_request_is_recognized_and_carries_its_request_id() {
+        let message = SessionMessage::from_value(serde_json::json!({
+            "type": "get_daemon_config_request",
+            "requestId": "cfg-1"
+        }))
+        .unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(_))
+        ));
+        assert_eq!(message.request_id(), Some("cfg-1"));
     }
 
     #[test]

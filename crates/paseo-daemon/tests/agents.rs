@@ -40,6 +40,20 @@ const WORKSPACES: &str = r#"[
     "createdAt": "2026-11-27T00:00:00Z",
     "updatedAt": "2026-11-27T00:00:00Z",
     "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_background_workspace",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico/.worktrees/background",
+    "kind": "worktree",
+    "displayName": "background-workspace",
+    "title": null,
+    "branch": "background",
+    "isPaseoOwnedWorktree": false,
+    "background": true,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
   }
 ]"#;
 
@@ -128,6 +142,14 @@ fn scratch_home_with_agents() -> PaseoHome {
                 &json!({ "workspaceId": "ws_missing" }),
             ),
         ),
+        (
+            "agt_workspace_background.json",
+            agent_record(
+                "agt_workspace_background",
+                "2026-11-27T15:00:00Z",
+                &json!({ "workspaceId": "ws_background_workspace" }),
+            ),
+        ),
     ];
     for (name, contents) in agents {
         fs::write(record_dir.join(name), contents).expect("write an agent record");
@@ -177,6 +199,11 @@ async fn fetch_agents_request_serves_the_stored_directory() {
         .map(|entry| entry["agent"]["id"].as_str().expect("agent id"))
         .collect();
     assert_eq!(ids, vec!["agt_1", "agt_old"], "entries = {entries:?}");
+    // An agent in a background workspace stays hidden even when its own flag is false.
+    assert!(
+        !ids.contains(&"agt_workspace_background"),
+        "entries = {entries:?}"
+    );
 
     let entry = &entries[0];
     let agent = &entry["agent"];
@@ -233,7 +260,12 @@ async fn include_background_lists_background_agents() {
         .collect();
     assert_eq!(
         ids,
-        vec!["agt_background", "agt_1", "agt_old"],
+        vec![
+            "agt_workspace_background",
+            "agt_background",
+            "agt_1",
+            "agt_old"
+        ],
         "entries = {entries:?}"
     );
 }

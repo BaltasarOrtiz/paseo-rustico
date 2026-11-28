@@ -443,12 +443,15 @@ async fn agents_response(
         .iter()
         .filter(|agent| !agent.internal)
         .filter(|agent| agent.archived_at.is_none())
-        .filter(|agent| include_background || !agent.background)
         .filter_map(|agent| {
             let workspace_id = agent.workspace_id.as_ref()?;
             let workspace = workspaces
                 .iter()
                 .find(|workspace| &workspace.workspace_id == workspace_id)?;
+            // Effective background includes the workspace's own flag.
+            if !include_background && (agent.background || workspace.background) {
+                return None;
+            }
             let project = projects
                 .iter()
                 .find(|project| project.project_id == workspace.project_id)?;
@@ -481,11 +484,6 @@ async fn agents_response(
 
 /// Projects one stored agent onto the wire snapshot.
 fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
-    // RFC-3339 `Z` strings compare lexically, so the later activity time wins directly.
-    let updated_at = match &agent.last_activity_at {
-        Some(last_activity) if last_activity > &agent.updated_at => last_activity.clone(),
-        _ => agent.updated_at.clone(),
-    };
     AgentSnapshot {
         id: agent.id.clone(),
         provider: agent.provider.clone(),
@@ -494,7 +492,7 @@ fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
         model: agent.config.model.clone(),
         thinking_option_id: agent.config.thinking_option_id.clone(),
         created_at: agent.created_at.clone(),
-        updated_at,
+        updated_at: projected_updated_at(agent),
         last_user_message_at: agent.last_user_message_at.clone(),
         status: agent.last_status,
         capabilities: AgentCapabilities::stored(),
@@ -562,13 +560,13 @@ fn project_placement(workspace: &Workspace, project: &Project) -> ProjectPlaceme
 
 /// Derives a workspace bucket and its entry timestamp from the workspace's agents.
 ///
-/// Priority: `needs_input`, `failed`, `running`, `attention`, `done`. Background and archived
-/// agents never contribute, so they never move a workspace status.
+/// Priority: `needs_input`, `failed`, `running`, `attention`, `done`. Background, internal and
+/// archived agents never contribute, so they never move a workspace status.
 fn derive_workspace_status(agents: &[&StoredAgent]) -> (WorkspaceBucket, Option<String>) {
     let contributing: Vec<&StoredAgent> = agents
         .iter()
         .copied()
-        .filter(|agent| !agent.background && agent.archived_at.is_none())
+        .filter(|agent| !agent.background && !agent.internal && agent.archived_at.is_none())
         .collect();
 
     let needs_input: Vec<&StoredAgent> = contributing
@@ -615,6 +613,16 @@ fn derive_workspace_status(agents: &[&StoredAgent]) -> (WorkspaceBucket, Option<
     (WorkspaceBucket::Done, None)
 }
 
+/// The later of the record's update and activity times.
+///
+/// RFC-3339 `Z` strings compare lexically, so the comparison is direct.
+fn projected_updated_at(agent: &StoredAgent) -> String {
+    match &agent.last_activity_at {
+        Some(last_activity) if last_activity > &agent.updated_at => last_activity.clone(),
+        _ => agent.updated_at.clone(),
+    }
+}
+
 /// The newest status timestamp among the agents that contributed the winning bucket.
 fn newest_status_time(agents: &[&StoredAgent]) -> Option<String> {
     agents
@@ -623,7 +631,7 @@ fn newest_status_time(agents: &[&StoredAgent]) -> Option<String> {
             agent
                 .attention_timestamp
                 .clone()
-                .unwrap_or_else(|| agent.updated_at.clone())
+                .unwrap_or_else(|| projected_updated_at(agent))
         })
         .max()
 }

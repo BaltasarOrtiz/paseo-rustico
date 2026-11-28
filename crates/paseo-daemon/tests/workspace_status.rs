@@ -87,6 +87,30 @@ const WORKSPACES: &str = r#"[
     "createdAt": "2026-11-27T00:00:00Z",
     "updatedAt": "2026-11-27T00:00:00Z",
     "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_internal",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "internal-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_projected",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "projected-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
   }
 ]"#;
 
@@ -175,6 +199,29 @@ fn scratch_home_with_status_agents() -> PaseoHome {
                 &json!({ "lastStatus": "running", "background": true }),
             ),
         ),
+        (
+            "agt_internal.json",
+            agent_record(
+                "agt_internal",
+                "ws_internal",
+                "2026-11-27T09:40:00Z",
+                &json!({ "lastStatus": "running", "internal": true }),
+            ),
+        ),
+        (
+            "agt_projected.json",
+            agent_record(
+                "agt_projected",
+                "ws_projected",
+                "2026-11-27T09:00:00Z",
+                &json!({
+                    "lastStatus": "error",
+                    "lastActivityAt": "2026-11-27T12:00:00Z",
+                    "requiresAttention": true,
+                    "attentionReason": "error"
+                }),
+            ),
+        ),
     ];
     for (name, contents) in agents {
         fs::write(record_dir.join(name), contents).expect("write an agent record");
@@ -203,7 +250,7 @@ async fn workspace_status_is_derived_from_agent_buckets() {
     let entries = payload["entries"]
         .as_array()
         .expect("entries must be an array");
-    assert_eq!(entries.len(), 5, "entries = {entries:?}");
+    assert_eq!(entries.len(), 7, "entries = {entries:?}");
 
     let by_id = |id: &str| {
         entries
@@ -219,6 +266,12 @@ async fn workspace_status_is_derived_from_agent_buckets() {
     assert_eq!(failed["statusEnteredAt"], "2026-11-27T12:00:00Z");
     assert_eq!(by_id("ws_input")["status"], "needs_input");
     assert_eq!(by_id("ws_background")["status"], "done");
+    // An internal agent never contributes to its workspace bucket.
+    assert_eq!(by_id("ws_internal")["status"], "done");
+    // The status time uses the projected updated time, so lastActivityAt wins.
+    let projected = by_id("ws_projected");
+    assert_eq!(projected["status"], "failed");
+    assert_eq!(projected["statusEnteredAt"], "2026-11-27T12:00:00Z");
 
     for entry in entries {
         assert_eq!(entry["activityAt"], json!(null), "entry = {entry:?}");

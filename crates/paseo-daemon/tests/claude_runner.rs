@@ -83,10 +83,19 @@ async fn connect(fixture: &Fixture) -> Ws {
     ws
 }
 
+/// Sends `message` and returns the next answer.
+///
+/// The attention announcements the daemon pushes to every socket while a turn runs are skipped: an
+/// event is not an answer to anything.
 async fn ask(ws: &mut Ws, message: Value) -> Value {
     ws.send(json!({ "type": "session", "message": message }))
         .await;
-    ws.next_json().await["message"].clone()
+    loop {
+        let answer = ws.next_json().await["message"].clone();
+        if answer["type"] != "agent_attention_required" {
+            return answer;
+        }
+    }
 }
 
 async fn create(ws: &mut Ws, fixture: &Fixture, extra: &Value) -> Value {

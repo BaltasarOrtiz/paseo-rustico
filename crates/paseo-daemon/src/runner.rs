@@ -445,7 +445,8 @@ async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, ou
         ),
         Outcome::Canceled => (AgentStatus::Idle, None, None),
     };
-    update_agent(state, agent_id, |agent| {
+    let mut settled = false;
+    let updated = update_agent(state, agent_id, |agent| {
         // A turn that was replaced meanwhile is not this one's to settle.
         if agent
             .active_turn
@@ -454,6 +455,7 @@ async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, ou
         {
             return;
         }
+        settled = true;
         agent.last_status = status;
         agent.active_turn = None;
         agent.updated_at.clone_from(&now);
@@ -465,6 +467,12 @@ async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, ou
     })
     .await;
     forget_turn(state, agent_id);
+
+    // A turn that needs the human says so, with the timestamp the record just took. A cancelled
+    // turn asks for nobody.
+    if let (true, Some(reason), Some(agent)) = (settled, attention, updated) {
+        crate::attention::announce(state, &agent, reason, &now);
+    }
 
     let provider = CLAUDE.to_string();
     let turn_id = turn_id.to_string();

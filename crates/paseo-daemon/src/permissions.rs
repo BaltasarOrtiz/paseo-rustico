@@ -196,11 +196,12 @@ pub async fn on_can_use_tool(
 
     // The agent says it is waiting before anyone is told, so a fetch after the question sees it.
     let entry = serde_json::to_value(&permission).unwrap_or(Value::Null);
-    update_agent(state, agent_id, |agent| {
+    let timestamp = now_rfc3339();
+    let waiting = update_agent(state, agent_id, |agent| {
         agent.pending_permissions.push(entry);
         agent.requires_attention = true;
         agent.attention_reason = Some(AttentionReason::Permission);
-        agent.attention_timestamp = Some(now_rfc3339());
+        agent.attention_timestamp = Some(timestamp.clone());
     })
     .await;
 
@@ -222,6 +223,11 @@ pub async fn on_can_use_tool(
             request: Box::new(permission),
         },
     });
+    // A question means the agent cannot go on without somebody, so the app is told even when it is
+    // not watching this agent's timeline.
+    if let Some(waiting) = waiting {
+        crate::attention::announce(state, &waiting, AttentionReason::Permission, &timestamp);
+    }
 
     let stdin = Arc::clone(stdin);
     let cli_request_id = cli_request_id.to_string();

@@ -983,3 +983,56 @@ Advisories:
    sign-in lives there and a scratch `CLAUDE_CONFIG_DIR` would not be signed in.
 4. Claude Code prints its own warnings and hook failures on stderr; the daemon keeps only the tail
    of stderr and shows it only when the process dies without a result.
+
+### M5 Tool permission prompts (`odd/tasks/client-parity-m5-permissions.md`)
+
+Claude Code is launched with `--permission-prompt-tool=stdio` in every mode except
+`bypassPermissions`. A tool that needs permission makes it send a `can_use_tool` control request
+on stdout; the daemon keeps it as a pending question on the agent, tells every connected socket
+with `agent_permission_request` (upstream's legacy feed has no subscription) and the sockets
+watching the agent's timeline with an `agent_stream` `permission_requested`, and writes the app's
+`agent_permission_response` back as a `control_response`. The agent stays `running` with
+`pendingPermissions` and `requiresAttention` (`permission`) on every snapshot until it is answered.
+
+Wire, captured against the real CLI (2.1.332): request
+`{"type":"control_request","request_id","request":{"subtype":"can_use_tool","tool_name",
+"display_name","input","description","permission_suggestions":[{"type":"setMode","mode":
+"acceptEdits","destination":"session"}],"tool_use_id"}}`; answer `{"type":"control_response",
+"response":{"subtype":"success","request_id","response":{"behavior":"allow","updatedInput":{...}}}}`
+or `{"behavior":"deny","message","interrupt"}`. An allow carries the app's `updatedInput` or, when
+it has none, the original input, and `updatedPermissions` when sent. A simple `echo` in `default`
+asks nothing: only the tools that need permission do.
+
+The app's `agent_permission_response` carries the permission id as its `requestId`, not a
+correlation id: the daemon answers it with `agent_permission_resolved`, which the client waits for
+(`respondToPermissionAndWait`, 15 s). A second answer to the same question is ignored. Questions
+still pending when a turn ends (or that Claude Code withdraws with `control_cancel_request`) are
+resolved as a deny with `Permission request canceled`.
+
+Observed with the real client library and the real `claude`, in `default`:
+
+- The app's own event feed is `observeEvents([...,"agent_permission_request",
+  "agent_permission_resolved"])` (`session-context.tsx:379`); `client.on` does not receive them.
+  A probe that used `client.on` waited in vain while the daemon already held the question, which
+  `fetchAgent` showed as `running`, `pendingPermissions: 1`, attention `permission`.
+- A `Write` was held; `respondToPermissionAndWait` allow resolved and the file existed afterwards.
+- A second agent was denied: no file, and the model answered that the write was refused.
+- A third agent was cancelled while the question was open: the question was withdrawn
+  (`deny`, `Permission request canceled`), the agent went `idle` with no pending list, no file,
+  and no `claude` process was left (14 before, 14 after).
+
+Advisories:
+
+1. `ExitPlanMode` and `AskUserQuestion` are refused on the spot with a message that says their
+   screen is not served, so plan mode cannot be left through the app yet and the model cannot ask
+   the user questions.
+2. The `actions` of a request (the `plan` kind's buttons) are never sent; the `tool` kind needs
+   none. The suggestions Claude Code offers are shown and handed back as `updatedPermissions`
+   when the app accepts one, which is how "always allow" reaches Claude Code.
+3. A daemon killed while a question is pending leaves the agent recorded as `running`: the same
+   restart gap as before (M4 advisory 4), now also with a stuck question in the record's
+   attention fields.
+4. `agent_attention_required` is still not broadcast, so there is no desktop notification for a
+   question; the agent row shows it through `requiresAttention`.
+5. `set_agent_mode` is not served, so a mode cannot be changed from the app after creation, and
+   with it the `acceptEdits` suggestion's `setMode` has no other effect than being handed back.

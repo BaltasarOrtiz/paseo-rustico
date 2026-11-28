@@ -1,14 +1,17 @@
 //! Workspace directory RPCs.
 //!
-//! `fetch_workspaces_request` is the directory the app's sidebar waits on. There is no workspace
-//! store yet, so every loaded project is reported as a project parent with zero active
-//! workspaces.
+//! `fetch_workspaces_request` is the directory the app's sidebar waits on. Entries come from the
+//! persisted workspace registry; `emptyProjects` lists the projects that have no active
+//! workspace.
 
+use paseo_model::workspace::{
+    Workspace as PersistedWorkspace, WorkspaceBucket, WorkspaceKind as PersistedWorkspaceKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::Subscribe;
 use crate::page::PageInfo;
-use crate::project::ProjectDescriptor;
+use crate::project::{ProjectDescriptor, WireProjectKind};
 
 /// `fetch_workspaces_request`.
 ///
@@ -22,6 +25,116 @@ pub struct FetchWorkspacesRequest {
     /// Subscription request, when the client asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<Subscribe>,
+}
+
+/// The kind of a workspace entry on the wire.
+///
+/// `checkout` is a legacy value this daemon never emits; `directory` comes from a directory
+/// kind in the registry, never from a persisted project's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireWorkspaceKind {
+    /// A plain directory.
+    #[serde(rename = "directory")]
+    Directory,
+    /// A plain checkout of the project repository.
+    #[serde(rename = "local_checkout")]
+    LocalCheckout,
+    /// Legacy checkout kind.
+    #[serde(rename = "checkout")]
+    Checkout,
+    /// A linked git worktree.
+    #[serde(rename = "worktree")]
+    Worktree,
+}
+
+impl From<PersistedWorkspaceKind> for WireWorkspaceKind {
+    fn from(kind: PersistedWorkspaceKind) -> Self {
+        match kind {
+            PersistedWorkspaceKind::LocalCheckout => Self::LocalCheckout,
+            PersistedWorkspaceKind::Worktree => Self::Worktree,
+            PersistedWorkspaceKind::Directory => Self::Directory,
+        }
+    }
+}
+
+/// One entry of `fetch_workspaces_response.payload.entries`.
+///
+/// Mirrors upstream `WorkspaceDescriptorPayloadSchema` with the required keys plus the ones the
+/// registry provides. Optional placement and runtime blocks the daemon does not have are omitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDescriptor {
+    /// The workspace id.
+    pub id: String,
+    /// Owning project id.
+    pub project_id: String,
+    /// Resolved project name: the custom name when set, otherwise the derived name.
+    pub project_display_name: String,
+    /// Raw custom project name, or `null` when the derived name is in use.
+    #[serde(default)]
+    pub project_custom_name: Option<String>,
+    /// Identifies the project's stored custom icon; `null` means automatic.
+    #[serde(default)]
+    pub project_custom_icon_revision: Option<String>,
+    /// Absolute project root.
+    pub project_root_path: String,
+    /// Whether the project root is a git checkout.
+    pub project_kind: WireProjectKind,
+    /// Whether this workspace is a checkout, a worktree or a directory.
+    pub workspace_kind: WireWorkspaceKind,
+    /// Resolved workspace name: the title when set, otherwise the derived name.
+    pub name: String,
+    /// Raw user-set title, or `null` when the name is derived.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// When the workspace was pinned, or `null`.
+    #[serde(default)]
+    pub pinned_at: Option<String>,
+    /// Labels, omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Last activity timestamp, or `null`.
+    pub activity_at: Option<String>,
+    /// Status bucket.
+    pub status: WorkspaceBucket,
+    /// When the status bucket was entered, or `null`.
+    #[serde(default)]
+    pub status_entered_at: Option<String>,
+    /// Workspace scripts. Empty until scripts exist.
+    #[serde(default)]
+    pub scripts: Vec<serde_json::Value>,
+}
+
+impl WorkspaceDescriptor {
+    /// Builds one entry from a persisted record and its already-resolved project descriptor.
+    #[must_use]
+    pub fn from_record(record: &PersistedWorkspace, project: &ProjectDescriptor) -> Self {
+        Self {
+            id: record.workspace_id.clone(),
+            project_id: record.project_id.clone(),
+            project_display_name: project.project_display_name.clone(),
+            project_custom_name: project.project_custom_name.clone(),
+            project_custom_icon_revision: project.project_custom_icon_revision.clone(),
+            project_root_path: project.project_root_path.clone(),
+            project_kind: project.project_kind,
+            workspace_kind: record.kind.into(),
+            name: record
+                .title
+                .clone()
+                .unwrap_or_else(|| record.display_name.clone()),
+            title: record.title.clone(),
+            pinned_at: record.pinned_at.clone(),
+            labels: record.labels.clone().unwrap_or_default(),
+            created_at: record.created_at.clone(),
+            // No agent store can produce a status yet; the last change is the best activity time.
+            activity_at: Some(record.updated_at.clone()),
+            status: WorkspaceBucket::Done,
+            status_entered_at: None,
+            scripts: Vec::new(),
+        }
+    }
 }
 
 /// `fetch_workspaces_response`.
@@ -40,9 +153,9 @@ pub struct FetchWorkspacesPayload {
     /// Subscription id, omitted when the request did not ask to subscribe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
-    /// Workspace entries. Empty until a workspace store exists.
+    /// Workspace entries.
     #[serde(default)]
-    pub entries: Vec<serde_json::Value>,
+    pub entries: Vec<WorkspaceDescriptor>,
     /// Projects with zero active workspaces. Always written, even when empty.
     #[serde(default)]
     pub empty_projects: Vec<ProjectDescriptor>,
@@ -51,22 +164,33 @@ pub struct FetchWorkspacesPayload {
 }
 
 impl FetchWorkspacesResponse {
-    /// Builds the empty directory snapshot for one request.
+    /// Builds the directory snapshot for one request.
     #[must_use]
-    pub fn empty(
+    pub fn new(
         request_id: impl Into<String>,
         subscription_id: Option<String>,
+        entries: Vec<WorkspaceDescriptor>,
         empty_projects: Vec<ProjectDescriptor>,
     ) -> Self {
         Self {
             payload: FetchWorkspacesPayload {
                 request_id: request_id.into(),
                 subscription_id,
-                entries: Vec::new(),
+                entries,
                 empty_projects,
                 page_info: PageInfo::empty(),
             },
         }
+    }
+
+    /// Builds a snapshot with no workspace entries.
+    #[must_use]
+    pub fn empty(
+        request_id: impl Into<String>,
+        subscription_id: Option<String>,
+        empty_projects: Vec<ProjectDescriptor>,
+    ) -> Self {
+        Self::new(request_id, subscription_id, Vec::new(), empty_projects)
     }
 }
 
@@ -87,6 +211,48 @@ mod tests {
             project_root_path: "/tmp/name".to_string(),
             project_kind: WireProjectKind::Git,
             sync_seq: None,
+        }
+    }
+
+    fn project(custom_name: Option<&str>) -> ProjectDescriptor {
+        ProjectDescriptor {
+            project_id: "prj_1".to_string(),
+            project_key: None,
+            project_display_name: custom_name.unwrap_or("derived-project").to_string(),
+            project_custom_name: custom_name.map(ToOwned::to_owned),
+            project_custom_icon_revision: None,
+            project_icon_revision: None,
+            project_root_path: "/tmp/project".to_string(),
+            project_kind: WireProjectKind::Git,
+            sync_seq: None,
+        }
+    }
+
+    fn record(title: Option<&str>) -> PersistedWorkspace {
+        PersistedWorkspace {
+            parent_workspace_id: None,
+            workspace_id: "wks_1".to_string(),
+            project_id: "prj_1".to_string(),
+            cwd: "/tmp/workspace".to_string(),
+            kind: PersistedWorkspaceKind::Worktree,
+            display_name: "derived-workspace".to_string(),
+            title: title.map(ToOwned::to_owned),
+            branch: Some("feature/x".to_string()),
+            head: None,
+            worktree_root: None,
+            base_branch: None,
+            is_paseo_owned_worktree: false,
+            main_repo_root: None,
+            worktree_manager_plugin_id: None,
+            created_at: "2026-11-27T09:00:00Z".to_string(),
+            updated_at: "2026-11-27T10:00:00Z".to_string(),
+            archived_at: None,
+            auto_archived_change_request_url: None,
+            pinned_at: None,
+            labels: None,
+            metadata: serde_json::Map::new(),
+            untrusted_source: None,
+            background: false,
         }
     }
 
@@ -138,5 +304,63 @@ mod tests {
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["payload"]["emptyProjects"][0]["projectId"], "prj_1");
         assert_eq!(json["payload"]["emptyProjects"][0]["projectKind"], "git");
+    }
+
+    #[test]
+    fn workspace_descriptor_resolves_names_and_splits_nulls_from_absent_keys() {
+        let descriptor = WorkspaceDescriptor::from_record(
+            &record(Some("Custom")),
+            &project(Some("Project Name")),
+        );
+        assert_eq!(descriptor.id, "wks_1");
+        assert_eq!(descriptor.name, "Custom");
+        assert_eq!(descriptor.title.as_deref(), Some("Custom"));
+        assert_eq!(descriptor.project_display_name, "Project Name");
+        assert_eq!(
+            descriptor.project_custom_name.as_deref(),
+            Some("Project Name")
+        );
+        assert_eq!(descriptor.workspace_kind, WireWorkspaceKind::Worktree);
+        assert_eq!(
+            descriptor.activity_at.as_deref(),
+            Some("2026-11-27T10:00:00Z")
+        );
+        assert_eq!(descriptor.status, WorkspaceBucket::Done);
+
+        let value = serde_json::to_value(&descriptor).unwrap();
+        assert_eq!(value["statusEnteredAt"], json!(null));
+        assert_eq!(value["title"], "Custom");
+        assert_eq!(value["scripts"], json!([]));
+        // Empty labels and every optional block this daemon does not have are absent.
+        for absent in [
+            "parentWorkspaceId",
+            "setupStatus",
+            "worktreeSlug",
+            "metadata",
+            "internal",
+            "background",
+            "archivingAt",
+            "lastUserMessageAt",
+            "diffStat",
+            "gitRuntime",
+            "githubRuntime",
+            "forge",
+            "forgeWeb",
+            "project",
+            "syncSeq",
+            "labels",
+        ] {
+            assert!(
+                value.get(absent).is_none(),
+                "{absent} must be absent: {value}"
+            );
+        }
+
+        let derived = WorkspaceDescriptor::from_record(&record(None), &project(None));
+        assert_eq!(derived.name, "derived-workspace");
+        assert_eq!(derived.title, None);
+        let value = serde_json::to_value(&derived).unwrap();
+        assert_eq!(value["title"], json!(null));
+        assert_eq!(value["projectCustomName"], json!(null));
     }
 }

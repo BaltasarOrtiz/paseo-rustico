@@ -31,7 +31,9 @@ use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::terminal::ListTerminalsResponse;
-use paseo_proto::workspaces::FetchWorkspacesResponse;
+use paseo_proto::workspaces::{
+    FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
+};
 use paseo_proto::WS_PROTOCOL_VERSION;
 
 use crate::state::DaemonState;
@@ -279,25 +281,7 @@ async fn dispatch(
             )))
         }
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
-            // Same subscription rule as the agent directory: only when the request subscribes.
-            let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
-                subscribe
-                    .subscription_id
-                    .clone()
-                    .unwrap_or_else(|| subscription_id.to_string())
-            });
-            // Deterministic order, and every project is a project parent with no workspaces.
-            let mut projects = state.projects.read().await.clone();
-            projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
-            let empty_projects: Vec<ProjectDescriptor> =
-                projects.iter().map(ProjectDescriptor::from).collect();
-            Some(SessionMessage::Known(
-                KnownMessage::FetchWorkspacesResponse(FetchWorkspacesResponse::empty(
-                    request.request_id.clone(),
-                    reply_subscription,
-                    empty_projects,
-                )),
-            ))
+            Some(workspaces_response(state, request, subscription_id).await)
         }
         SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
             Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
@@ -420,6 +404,59 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
                 },
             },
         },
+    ))
+}
+
+/// Builds the workspace directory for one `fetch_workspaces_request`.
+async fn workspaces_response(
+    state: &DaemonState,
+    request: &FetchWorkspacesRequest,
+    subscription_id: &str,
+) -> SessionMessage {
+    // Same subscription rule as the agent directory: only when the request subscribes.
+    let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
+        subscribe
+            .subscription_id
+            .clone()
+            .unwrap_or_else(|| subscription_id.to_string())
+    });
+
+    let projects = state.projects.read().await.clone();
+    let workspaces = state.workspaces.read().await.clone();
+    let project_descriptors: Vec<ProjectDescriptor> =
+        projects.iter().map(ProjectDescriptor::from).collect();
+
+    // Active workspaces only; a record whose project is not loaded is skipped.
+    let mut entries: Vec<WorkspaceDescriptor> = workspaces
+        .iter()
+        .filter(|workspace| workspace.archived_at.is_none())
+        .filter_map(|workspace| {
+            let project = project_descriptors
+                .iter()
+                .find(|project| project.project_id == workspace.project_id)?;
+            Some(WorkspaceDescriptor::from_record(workspace, project))
+        })
+        .collect();
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+
+    // Projects with no active workspace become project parents.
+    let mut empty_projects: Vec<ProjectDescriptor> = project_descriptors
+        .into_iter()
+        .filter(|project| {
+            !entries
+                .iter()
+                .any(|entry| entry.project_id == project.project_id)
+        })
+        .collect();
+    empty_projects.sort_by_cached_key(|project| project.project_display_name.to_lowercase());
+
+    SessionMessage::Known(KnownMessage::FetchWorkspacesResponse(
+        FetchWorkspacesResponse::new(
+            request.request_id.clone(),
+            reply_subscription,
+            entries,
+            empty_projects,
+        ),
     ))
 }
 

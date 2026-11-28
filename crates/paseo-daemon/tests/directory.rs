@@ -29,6 +29,81 @@ const REGISTRY: &str = r#"[{
   "archivedAt": null
 }]"#;
 
+/// Two upstream project records. Written without a BOM.
+const TWO_PROJECTS: &str = r#"[
+  {
+    "projectId": "prj_parity0001",
+    "rootPath": "H:/GitHub Projects/paseo-rustico",
+    "kind": "git",
+    "displayName": "paseo-rustico",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "projectId": "prj_parity0002",
+    "rootPath": "H:/GitHub Projects/other-project",
+    "kind": "git",
+    "displayName": "other-project",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+/// Three upstream workspace records: one active, two archived.
+const WORKSPACES: &str = r#"[
+  {
+    "workspaceId": "ws_active",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "paseo-rustico",
+    "title": null,
+    "createdAt": "2026-11-27T09:00:00Z",
+    "updatedAt": "2026-11-27T10:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_archived",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico/.worktrees/old",
+    "kind": "worktree",
+    "displayName": "old",
+    "title": null,
+    "createdAt": "2026-11-27T08:00:00Z",
+    "updatedAt": "2026-11-27T11:00:00Z",
+    "archivedAt": "2026-11-27T11:00:00Z"
+  },
+  {
+    "workspaceId": "ws_other_archived",
+    "projectId": "prj_parity0002",
+    "cwd": "H:/GitHub Projects/other-project",
+    "kind": "local_checkout",
+    "displayName": "other-project",
+    "title": null,
+    "createdAt": "2026-11-27T08:00:00Z",
+    "updatedAt": "2026-11-27T12:00:00Z",
+    "archivedAt": "2026-11-27T12:00:00Z"
+  }
+]"#;
+
+fn scratch_home_with_directory() -> PaseoHome {
+    let home = Harness::scratch_home();
+    let projects = home.projects_path();
+    fs::create_dir_all(projects.parent().expect("projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(&projects, TWO_PROJECTS).expect("write the projects registry");
+    fs::write(home.workspaces_path(), WORKSPACES).expect("write the workspaces registry");
+    home
+}
+
 fn scratch_home_with_project() -> PaseoHome {
     let home = Harness::scratch_home();
     let path = home.projects_path();
@@ -144,6 +219,70 @@ async fn fetch_workspaces_request_answers_every_loaded_project_as_empty() {
         payload["pageInfo"],
         json!({ "nextCursor": null, "prevCursor": null, "hasMore": false })
     );
+}
+
+#[tokio::test]
+async fn fetch_workspaces_request_serves_active_workspaces_and_filters_empty_projects() {
+    let harness = Harness::start_in(scratch_home_with_directory(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_workspaces_request",
+            "requestId": "ws-3",
+            "subscribe": {}
+        }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_workspaces_response");
+    let payload = &frame["message"]["payload"];
+    assert_eq!(payload["requestId"], "ws-3");
+
+    let entries = payload["entries"]
+        .as_array()
+        .expect("entries must be an array");
+    assert_eq!(entries.len(), 1, "entries = {entries:?}");
+
+    let entry = &entries[0];
+    assert_eq!(entry["id"], "ws_active");
+    assert_eq!(entry["projectId"], "prj_parity0001");
+    assert_eq!(entry["projectDisplayName"], "paseo-rustico");
+    assert_eq!(entry["projectRootPath"], "H:/GitHub Projects/paseo-rustico");
+    assert_eq!(entry["projectKind"], "git");
+    assert_eq!(entry["workspaceKind"], "local_checkout");
+    assert_eq!(entry["name"], "paseo-rustico");
+    assert_eq!(entry["title"], json!(null));
+    assert_eq!(entry["status"], "done");
+    assert_eq!(entry["statusEnteredAt"], json!(null));
+    assert_eq!(entry["activityAt"], "2026-11-27T10:00:00Z");
+    assert_eq!(entry["scripts"], json!([]));
+
+    // Archived workspaces never appear as entries.
+    assert!(
+        entries.iter().all(|entry| entry["id"] != "ws_archived"),
+        "entries = {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["id"] != "ws_other_archived"),
+        "entries = {entries:?}"
+    );
+
+    // Only the project with no active workspaces is a project parent.
+    let empty_projects = payload["emptyProjects"]
+        .as_array()
+        .expect("emptyProjects must be an array");
+    assert_eq!(
+        empty_projects.len(),
+        1,
+        "emptyProjects = {empty_projects:?}"
+    );
+    assert_eq!(empty_projects[0]["projectId"], "prj_parity0002");
 }
 
 #[tokio::test]

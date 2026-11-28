@@ -90,6 +90,20 @@ pub struct SentMessage {
     pub client_message_id: String,
 }
 
+/// Drops the bookkeeping that only means something while an agent exists.
+///
+/// Both maps are keyed by agent, and neither is worth keeping once the record is gone: the ids would
+/// accumulate for the life of the process and no row would ever ask for them again.
+fn forget_agent_bookkeeping(
+    messages: &mut HashMap<String, Vec<SentMessage>>,
+    receipts: &mut HashSet<String>,
+    agent_id: &str,
+) {
+    messages.remove(agent_id);
+    let prefix = format!("{agent_id}:");
+    receipts.retain(|receipt| !receipt.starts_with(&prefix));
+}
+
 /// One agent whose stored record was added, changed or removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChanged {
@@ -264,6 +278,19 @@ impl DaemonState {
             (Some(_), None) => false,
         }
     }
+
+    /// Forgets the per-agent bookkeeping an agent that no longer exists cannot use.
+    pub fn forget_bookkeeping(&self, agent_id: &str) {
+        let mut messages = self
+            .sent_messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut receipts = self
+            .message_receipts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        forget_agent_bookkeeping(&mut messages, &mut receipts, agent_id);
+    }
 }
 
 pub(crate) fn now_rfc3339() -> String {
@@ -277,4 +304,31 @@ fn hostname() -> Option<String> {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(text: &str, id: &str) -> SentMessage {
+        SentMessage {
+            text: text.to_string(),
+            client_message_id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_agent_that_is_gone_takes_its_ids_with_it() {
+        let mut messages = HashMap::from([
+            ("agt_a".to_string(), vec![sent("hello", "client-1")]),
+            ("agt_b".to_string(), vec![sent("hello", "client-2")]),
+        ]);
+        let mut receipts =
+            HashSet::from(["agt_a:client-1".to_string(), "agt_b:client-2".to_string()]);
+
+        forget_agent_bookkeeping(&mut messages, &mut receipts, "agt_a");
+
+        assert_eq!(messages.keys().collect::<Vec<_>>(), ["agt_b"]);
+        assert_eq!(receipts, HashSet::from(["agt_b:client-2".to_string()]));
+    }
 }

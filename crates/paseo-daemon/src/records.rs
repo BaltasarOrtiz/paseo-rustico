@@ -152,6 +152,8 @@ pub async fn discard_agent(state: &Arc<DaemonState>, agent_id: &str) -> bool {
     };
     let Some(removed) = removed else { return false };
     let _ = std::fs::remove_file(record_path(&state.home, &removed));
+    // Nothing keyed by an agent that no longer exists is worth keeping.
+    state.forget_bookkeeping(agent_id);
     let _ = state.agent_changes.send(AgentChanged {
         id: agent_id.to_string(),
         before: Some(Box::new(removed)),

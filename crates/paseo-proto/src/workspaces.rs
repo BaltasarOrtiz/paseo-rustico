@@ -135,8 +135,8 @@ impl WorkspaceDescriptor {
             pinned_at: record.pinned_at.clone(),
             labels: record.labels.clone().unwrap_or_default(),
             created_at: record.created_at.clone(),
-            // No agent store can produce a status yet; the last change is the best activity time.
-            activity_at: Some(record.updated_at.clone()),
+            // The current upstream build hardcodes this; agent-derived activity is not served.
+            activity_at: None,
             status: WorkspaceBucket::Done,
             status_entered_at: None,
             scripts: Vec::new(),
@@ -330,14 +330,12 @@ mod tests {
         );
         assert_eq!(descriptor.workspace_kind, WireWorkspaceKind::Worktree);
         assert_eq!(descriptor.workspace_directory, "/tmp/workspace");
-        assert_eq!(
-            descriptor.activity_at.as_deref(),
-            Some("2026-11-27T10:00:00Z")
-        );
+        assert_eq!(descriptor.activity_at, None);
         assert_eq!(descriptor.status, WorkspaceBucket::Done);
 
         let value = serde_json::to_value(&descriptor).unwrap();
         assert_eq!(value["workspaceDirectory"], "/tmp/workspace");
+        assert_eq!(value["activityAt"], json!(null));
         assert_eq!(value["statusEnteredAt"], json!(null));
         assert_eq!(value["title"], "Custom");
         assert_eq!(value["scripts"], json!([]));

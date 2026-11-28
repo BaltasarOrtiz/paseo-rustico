@@ -323,7 +323,8 @@ async fn fetch_workspaces_request_serves_active_workspaces_and_filters_empty_pro
     assert_eq!(entry["title"], json!(null));
     assert_eq!(entry["status"], "done");
     assert_eq!(entry["statusEnteredAt"], json!(null));
-    assert_eq!(entry["activityAt"], "2026-11-27T10:00:00Z");
+    // The current upstream build hardcodes activityAt to null; statusEnteredAt carries time.
+    assert_eq!(entry["activityAt"], json!(null));
     assert_eq!(entry["scripts"], json!([]));
 
     let worktree = entries

@@ -39,9 +39,9 @@ use paseo_proto::workspaces::{
 };
 use paseo_proto::WS_PROTOCOL_VERSION;
 
-use paseo_model::agent::StoredAgent;
+use paseo_model::agent::{AgentStatus, AttentionReason, StoredAgent};
 use paseo_model::project::{PersistedProjectKind, Project};
-use paseo_model::workspace::Workspace;
+use paseo_model::workspace::{Workspace, WorkspaceBucket};
 
 use crate::state::DaemonState;
 
@@ -560,6 +560,74 @@ fn project_placement(workspace: &Workspace, project: &Project) -> ProjectPlaceme
     }
 }
 
+/// Derives a workspace bucket and its entry timestamp from the workspace's agents.
+///
+/// Priority: `needs_input`, `failed`, `running`, `attention`, `done`. Background and archived
+/// agents never contribute, so they never move a workspace status.
+fn derive_workspace_status(agents: &[&StoredAgent]) -> (WorkspaceBucket, Option<String>) {
+    let contributing: Vec<&StoredAgent> = agents
+        .iter()
+        .copied()
+        .filter(|agent| !agent.background && agent.archived_at.is_none())
+        .collect();
+
+    let needs_input: Vec<&StoredAgent> = contributing
+        .iter()
+        .copied()
+        .filter(|agent| agent.attention_reason == Some(AttentionReason::Permission))
+        .collect();
+    if !needs_input.is_empty() {
+        return (
+            WorkspaceBucket::NeedsInput,
+            newest_status_time(&needs_input),
+        );
+    }
+
+    let failed: Vec<&StoredAgent> = contributing
+        .iter()
+        .copied()
+        .filter(|agent| {
+            agent.requires_attention && agent.attention_reason == Some(AttentionReason::Error)
+        })
+        .collect();
+    if !failed.is_empty() {
+        return (WorkspaceBucket::Failed, newest_status_time(&failed));
+    }
+
+    let running: Vec<&StoredAgent> = contributing
+        .iter()
+        .copied()
+        .filter(|agent| agent.last_status == AgentStatus::Running)
+        .collect();
+    if !running.is_empty() {
+        return (WorkspaceBucket::Running, newest_status_time(&running));
+    }
+
+    let attention: Vec<&StoredAgent> = contributing
+        .iter()
+        .copied()
+        .filter(|agent| agent.requires_attention)
+        .collect();
+    if !attention.is_empty() {
+        return (WorkspaceBucket::Attention, newest_status_time(&attention));
+    }
+
+    (WorkspaceBucket::Done, None)
+}
+
+/// The newest status timestamp among the agents that contributed the winning bucket.
+fn newest_status_time(agents: &[&StoredAgent]) -> Option<String> {
+    agents
+        .iter()
+        .map(|agent| {
+            agent
+                .attention_timestamp
+                .clone()
+                .unwrap_or_else(|| agent.updated_at.clone())
+        })
+        .max()
+}
+
 /// Builds the workspace directory for one `fetch_workspaces_request`.
 async fn workspaces_response(
     state: &DaemonState,
@@ -577,6 +645,7 @@ async fn workspaces_response(
     let include_background = request.include_background == Some(true);
     let projects = state.projects.read().await.clone();
     let workspaces = state.workspaces.read().await.clone();
+    let agents = state.agents.read().await.clone();
 
     // Active workspaces of active projects only. Background workspaces stay opt-in, and a
     // record whose project is archived or not loaded is skipped.
@@ -588,10 +657,19 @@ async fn workspaces_response(
             let project = projects.iter().find(|project| {
                 project.project_id == workspace.project_id && project.archived_at.is_none()
             })?;
-            Some(WorkspaceDescriptor::from_record(
-                workspace,
-                &ProjectDescriptor::from(project),
-            ))
+            let mut descriptor =
+                WorkspaceDescriptor::from_record(workspace, &ProjectDescriptor::from(project));
+            // A workspace reads as its highest-priority agent bucket.
+            let workspace_agents: Vec<&StoredAgent> = agents
+                .iter()
+                .filter(|agent| {
+                    agent.workspace_id.as_deref() == Some(workspace.workspace_id.as_str())
+                })
+                .collect();
+            let (status, status_entered_at) = derive_workspace_status(&workspace_agents);
+            descriptor.status = status;
+            descriptor.status_entered_at = status_entered_at;
+            Some(descriptor)
         })
         .collect();
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());

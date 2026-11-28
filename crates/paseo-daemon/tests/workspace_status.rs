@@ -1,0 +1,226 @@
+//! Workspace status derived from the stored agents.
+//!
+//! A workspace bucket is the highest-priority bucket of its non-background agents:
+//! `needs_input`, `failed`, `running`, `attention`, `done`.
+
+mod common;
+
+use std::fs;
+
+use paseo_store::PaseoHome;
+use serde_json::{json, Value};
+
+use common::{handshake, Harness};
+
+const PROJECTS: &str = r#"[
+  {
+    "projectId": "prj_parity0001",
+    "rootPath": "H:/GitHub Projects/paseo-rustico",
+    "kind": "git",
+    "displayName": "paseo-rustico",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+const WORKSPACES: &str = r#"[
+  {
+    "workspaceId": "ws_done",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "done-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_running",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "running-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_failed",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "failed-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_input",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "input-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  },
+  {
+    "workspaceId": "ws_background",
+    "projectId": "prj_parity0001",
+    "cwd": "H:/GitHub Projects/paseo-rustico",
+    "kind": "local_checkout",
+    "displayName": "background-ws",
+    "title": null,
+    "branch": "main",
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+fn agent_record(id: &str, workspace_id: &str, updated_at: &str, extra: &Value) -> String {
+    let mut base = json!({
+        "id": id,
+        "provider": "claude",
+        "cwd": "H:/GitHub Projects/paseo-rustico",
+        "workspaceId": workspace_id,
+        "createdAt": "2026-11-27T08:00:00Z",
+        "updatedAt": updated_at,
+        "lastStatus": "closed",
+        "config": {}
+    });
+    if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base.to_string()
+}
+
+fn scratch_home_with_status_agents() -> PaseoHome {
+    let home = Harness::scratch_home();
+    let projects = home.projects_path();
+    fs::create_dir_all(projects.parent().expect("projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(&projects, PROJECTS).expect("write the projects registry");
+    fs::write(home.workspaces_path(), WORKSPACES).expect("write the workspaces registry");
+
+    let record_dir = home.agents_path().join("paseo-rustico-abc123");
+    fs::create_dir_all(&record_dir).expect("create the agent record directory");
+
+    let agents = [
+        (
+            "agt_done.json",
+            agent_record(
+                "agt_done",
+                "ws_done",
+                "2026-11-27T09:00:00Z",
+                &json!({ "lastStatus": "idle" }),
+            ),
+        ),
+        (
+            "agt_running.json",
+            agent_record(
+                "agt_running",
+                "ws_running",
+                "2026-11-27T09:10:00Z",
+                &json!({ "lastStatus": "running" }),
+            ),
+        ),
+        (
+            "agt_failed.json",
+            agent_record(
+                "agt_failed",
+                "ws_failed",
+                "2026-11-27T11:00:00Z",
+                &json!({
+                    "lastStatus": "error",
+                    "requiresAttention": true,
+                    "attentionReason": "error",
+                    "attentionTimestamp": "2026-11-27T12:00:00Z"
+                }),
+            ),
+        ),
+        (
+            "agt_input.json",
+            agent_record(
+                "agt_input",
+                "ws_input",
+                "2026-11-27T09:20:00Z",
+                &json!({
+                    "lastStatus": "idle",
+                    "requiresAttention": true,
+                    "attentionReason": "permission"
+                }),
+            ),
+        ),
+        (
+            "agt_background.json",
+            agent_record(
+                "agt_background",
+                "ws_background",
+                "2026-11-27T09:30:00Z",
+                &json!({ "lastStatus": "running", "background": true }),
+            ),
+        ),
+    ];
+    for (name, contents) in agents {
+        fs::write(record_dir.join(name), contents).expect("write an agent record");
+    }
+    home
+}
+
+#[tokio::test]
+async fn workspace_status_is_derived_from_agent_buckets() {
+    let harness = Harness::start_in(scratch_home_with_status_agents(), None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_workspaces_request",
+            "requestId": "ws-status-1"
+        }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_workspaces_response");
+    let payload = &frame["message"]["payload"];
+    let entries = payload["entries"]
+        .as_array()
+        .expect("entries must be an array");
+    assert_eq!(entries.len(), 5, "entries = {entries:?}");
+
+    let by_id = |id: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {entries:?}"))
+    };
+
+    assert_eq!(by_id("ws_done")["status"], "done");
+    assert_eq!(by_id("ws_running")["status"], "running");
+    let failed = by_id("ws_failed");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["statusEnteredAt"], "2026-11-27T12:00:00Z");
+    assert_eq!(by_id("ws_input")["status"], "needs_input");
+    assert_eq!(by_id("ws_background")["status"], "done");
+
+    for entry in entries {
+        assert_eq!(entry["activityAt"], json!(null), "entry = {entry:?}");
+    }
+}

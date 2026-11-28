@@ -15,6 +15,7 @@ pub mod git;
 pub mod history;
 pub mod instant;
 pub mod lifecycle;
+pub mod patch;
 pub mod permissions;
 pub mod providers;
 pub mod records;

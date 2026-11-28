@@ -229,7 +229,18 @@ impl Git {
         target: Option<&str>,
         ignore_whitespace: bool,
     ) -> Result<Patch, GitError> {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+        // The prefixes are forced so repository configuration cannot change the shape of the
+        // patch the parser reads, and `--no-relative` keeps the paths repository-relative.
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-M",
+        ];
         if ignore_whitespace {
             args.push("-w");
         }
@@ -264,13 +275,16 @@ impl Git {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let truncated = read_capped(&mut stdout, &mut out, limit).await?;
-            read_capped(&mut stderr, &mut err, STDERR_LIMIT).await?;
             if truncated {
-                // The cap is the answer: stop the walk rather than let git run on.
+                // The cap is the answer: stop the walk rather than let git run on. stderr is not
+                // read first, because a child blocked on a full stdout pipe never closes it.
                 let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok::<_, io::Error>((true, None, out, err));
             }
+            read_capped(&mut stderr, &mut err, STDERR_LIMIT).await?;
             let status = child.wait().await?;
-            Ok::<_, io::Error>((truncated, status, out, err))
+            Ok((false, Some(status), out, err))
         };
 
         let (truncated, status, stdout, stderr) = tokio::time::timeout(self.timeout, read)
@@ -284,12 +298,14 @@ impl Git {
             })?;
 
         // A killed read has no meaningful status; the cap already decided the answer.
-        if !truncated && !status.success() {
-            return Err(GitError::Failed {
-                subcommand,
-                status: status.code(),
-                stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
-            });
+        if let Some(status) = status {
+            if !status.success() {
+                return Err(GitError::Failed {
+                    subcommand,
+                    status: status.code(),
+                    stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+                });
+            }
         }
         Ok(RawOutput { stdout, truncated })
     }

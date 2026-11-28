@@ -630,6 +630,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::CheckoutStatusRequest(request)) => {
             Some(checkout::status(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::CheckoutDiffGetRequest(request)) => {
+            Some(checkout::diff(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
         other => unanswered(other),
     }

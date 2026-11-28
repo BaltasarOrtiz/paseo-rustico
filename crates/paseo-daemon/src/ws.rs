@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use paseo_proto::agents::FetchAgentsResponse;
 use paseo_proto::envelope::{InboundFrame, OutboundFrame};
 use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
 use paseo_proto::limits::{
@@ -152,6 +153,9 @@ async fn wait_for_hello(socket: &mut WebSocket) -> Result<Hello, HandshakeFailur
 }
 
 async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
+    // One subscription id per accepted socket, so a subscribe-less fetch can echo a stable id
+    // for the socket's lifetime without claiming `ownedSubscriptions`.
+    let subscription_id = format!("legacy:{}", uuid::Uuid::new_v4());
     let mut ticker = tokio::time::interval(Duration::from_millis(LIVENESS_PING_MS));
     let mut awaiting_pong = false;
     let mut misses: u32 = 0;
@@ -189,7 +193,7 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
 
                 match message {
                     Message::Text(text) => {
-                        if !handle_text(socket, &state, text.as_str()).await {
+                        if !handle_text(socket, &state, &subscription_id, text.as_str()).await {
                             break;
                         }
                     }
@@ -209,7 +213,12 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
 }
 
 /// Handles one text frame. Returns `false` when the socket can no longer be written.
-async fn handle_text(socket: &mut WebSocket, state: &Arc<DaemonState>, text: &str) -> bool {
+async fn handle_text(
+    socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
+    subscription_id: &str,
+    text: &str,
+) -> bool {
     let frame = match InboundFrame::from_json(text) {
         Ok(frame) => frame,
         Err(error) => {
@@ -227,20 +236,38 @@ async fn handle_text(socket: &mut WebSocket, state: &Arc<DaemonState>, text: &st
             tracing::debug!("ignoring a repeated hello");
             true
         }
-        InboundFrame::Session(frame) => match dispatch(state, &frame.message).await {
-            Some(response) => send(socket, &response.into()).await,
-            None => true,
-        },
+        InboundFrame::Session(frame) => {
+            match dispatch(state, &frame.message, subscription_id).await {
+                Some(response) => send(socket, &response.into()).await,
+                None => true,
+            }
+        }
     }
 }
 
-async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<SessionMessage> {
+async fn dispatch(
+    state: &Arc<DaemonState>,
+    message: &SessionMessage,
+    subscription_id: &str,
+) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
             let mut projects = state.projects.read().await.clone();
             projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
             Some(SessionMessage::Known(KnownMessage::ProjectListResponse(
                 ProjectListResponse::new(request.request_id.clone(), &projects),
+            )))
+        }
+        SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
+            // A subscription id is only promised when the request asks to subscribe.
+            let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
+                subscribe
+                    .subscription_id
+                    .clone()
+                    .unwrap_or_else(|| subscription_id.to_string())
+            });
+            Some(SessionMessage::Known(KnownMessage::FetchAgentsResponse(
+                FetchAgentsResponse::empty(request.request_id.clone(), reply_subscription),
             )))
         }
         // The session-level latency probe is answered with its timings. This is not the

@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agents::{FetchAgentsRequest, FetchAgentsResponse};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
@@ -50,6 +51,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::Ping`].
     #[serde(rename = "pong")]
     Pong(PongMessage),
+    /// Fetch the agent directory.
+    #[serde(rename = "fetch_agents_request")]
+    FetchAgentsRequest(FetchAgentsRequest),
+    /// The answer to [`KnownMessage::FetchAgentsRequest`].
+    #[serde(rename = "fetch_agents_response")]
+    FetchAgentsResponse(FetchAgentsResponse),
 }
 
 impl KnownMessage {
@@ -61,6 +68,8 @@ impl KnownMessage {
         "project.list.response",
         "ping",
         "pong",
+        "fetch_agents_request",
+        "fetch_agents_response",
     ];
 }
 
@@ -126,6 +135,8 @@ impl SessionMessage {
                 KnownMessage::ProjectListResponse(_) => "project.list.response",
                 KnownMessage::Ping(_) => "ping",
                 KnownMessage::Pong(_) => "pong",
+                KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",
+                KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -161,6 +172,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::Ping(ping)) => return Some(ping.request_id.as_str()),
+            Self::Known(KnownMessage::FetchAgentsRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
             Self::Unrecognized(value) => value,
             Self::Known(_) => return None,
         };
@@ -286,6 +300,23 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn fetch_agents_request_is_recognized_and_carries_its_request_id() {
+        let message = SessionMessage::from_value(serde_json::json!({
+            "type": "fetch_agents_request",
+            "requestId": "agents-1",
+            "sort": [{ "key": "updated_at", "direction": "desc" }],
+            "page": { "limit": 200 },
+            "subscribe": { "subscriptionId": "legacy:1" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::FetchAgentsRequest(_))
+        ));
+        assert_eq!(message.request_id(), Some("agents-1"));
     }
 
     #[test]

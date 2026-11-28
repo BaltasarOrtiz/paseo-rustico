@@ -76,20 +76,12 @@ impl DaemonState {
         });
 
         let mut features = Features::new();
-        // Directory and status surface.
-        features.claim("daemonStatusRpc");
-        features.claim("daemonDiagnostics");
+        // Directory and status surface. Claim a flag only when the RPC behind it exists.
         features.claim("projectList");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,
         );
-        features.claim_if("daemonConfigReload", false);
-        features.claim_if("plugins", false);
-        features.claim_if("connectedHosts", false);
-        features.claim_if("hubRelationship", false);
-        features.claim_if("terminalCollection", false);
-        features.claim_if("agentRequestReceipts", false);
         info.features = Some(features);
         info
     }

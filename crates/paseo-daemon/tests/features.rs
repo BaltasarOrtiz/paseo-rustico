@@ -1,0 +1,44 @@
+//! `status.server_info` feature flags.
+//!
+//! A flag is a promise: a client gates on it once at the connection boundary and never
+//! re-checks, so `server_info` must not claim an RPC the daemon does not answer.
+
+use serde_json::Value;
+
+mod common;
+
+use common::{hello, Harness};
+
+/// Whether a feature flag is present and set to `true`.
+fn claimed(features: &Value, name: &str) -> bool {
+    features.get(name).and_then(Value::as_bool).unwrap_or(false)
+}
+
+#[tokio::test]
+async fn server_info_claims_only_implemented_rpcs() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+
+    ws.send(hello(1)).await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "status");
+    let payload = &frame["message"]["payload"];
+    assert_eq!(payload["status"], "server_info");
+
+    let features = &payload["features"];
+    assert!(
+        !claimed(features, "daemonStatusRpc"),
+        "daemonStatusRpc has no RPC behind it; features = {features}"
+    );
+    assert!(
+        !claimed(features, "daemonDiagnostics"),
+        "daemonDiagnostics has no RPC behind it; features = {features}"
+    );
+    assert!(
+        claimed(features, "projectList"),
+        "projectList is implemented and must stay claimed; features = {features}"
+    );
+
+    drop(ws);
+    drop(harness);
+}

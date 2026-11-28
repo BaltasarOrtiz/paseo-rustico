@@ -8,6 +8,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use paseo_model::agent::StoredAgent;
 use paseo_model::project::Project;
 use paseo_model::workspace::Workspace;
 use paseo_proto::status::StatusPayload;
@@ -63,6 +64,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     );
     load_projects(&state).await;
     load_workspaces(&state).await;
+    load_agents(&state).await;
 
     let record = PidRecord {
         pid: std::process::id(),
@@ -133,6 +135,61 @@ async fn load_workspaces(state: &Arc<DaemonState>) {
 
     tracing::info!(count = workspaces.len(), "workspaces loaded");
     *state.workspaces.write().await = workspaces;
+}
+
+async fn load_agents(state: &Arc<DaemonState>) {
+    let root = state.home.agents_path();
+    let mut agents = Vec::new();
+
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        // A missing store is an empty list, not an error.
+        *state.agents.write().await = agents;
+        return;
+    };
+
+    // One level of project directories plus the legacy flat files at the root.
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for file in files.flatten() {
+                    let file_path = file.path();
+                    if is_json_file(&file_path) {
+                        load_agent_file(&file_path, &mut agents);
+                    }
+                }
+            }
+        } else if is_json_file(&path) {
+            load_agent_file(&path, &mut agents);
+        }
+    }
+
+    agents.sort_by(|left, right| left.id.cmp(&right.id));
+    tracing::info!(count = agents.len(), "agents loaded");
+    *state.agents.write().await = agents;
+}
+
+fn load_agent_file(path: &std::path::Path, agents: &mut Vec<StoredAgent>) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "skipping an unreadable agent record");
+            return;
+        }
+    };
+    match serde_json::from_str::<StoredAgent>(&raw) {
+        Ok(agent) => agents.push(agent),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "skipping an invalid agent record");
+        }
+    }
+}
+
+fn is_json_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
 }
 
 async fn health() -> impl IntoResponse {

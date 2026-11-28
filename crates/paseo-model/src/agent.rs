@@ -2,8 +2,15 @@
 //!
 //! The daemon, not the provider, delimits turns. A provider may emit a terminal event for a
 //! turn the daemon already settled, and that event is dropped rather than believed.
+//!
+//! [`StoredAgent`] is the persisted record: upstream writes one JSON file per agent under
+//! `<home>/agents`, not an array. It mirrors `RAW_STORED_AGENT_SCHEMA` so a `PASEO_HOME` can move
+//! between the two implementations.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// The lifecycle state of one agent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,53 +51,134 @@ pub enum AttentionReason {
     Finished,
     /// The run failed.
     Error,
-}
-
-impl AttentionReason {
-    /// The reason implied by a terminal status.
-    #[must_use]
-    pub const fn for_status(status: AgentStatus) -> Option<Self> {
-        match status {
-            AgentStatus::Idle | AgentStatus::Closed => Some(Self::Finished),
-            AgentStatus::Error => Some(Self::Error),
-            AgentStatus::Initializing | AgentStatus::Running => None,
-        }
-    }
+    /// The agent is blocked on a permission request.
+    Permission,
 }
 
 /// A provider identifier, e.g. `claude`, `codex`, `opencode`.
 pub type ProviderId = String;
 
-/// A summarized agent, as a directory listing shows it.
+/// The serializable subset of an agent's session configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfig {
+    /// Selected mode, when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    /// Selected model, when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Selected thinking option, when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_option_id: Option<String>,
+}
+
+/// The provider session a stored agent resumes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentSummary {
+pub struct PersistenceHandle {
+    /// Which provider owns the session.
+    pub provider: String,
+    /// The provider session id.
+    pub session_id: String,
+    /// Provider-native handle, when the provider has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_handle: Option<Value>,
+    /// Provider-owned data. Paseo stores it and never reads a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+}
+
+fn default_last_status() -> AgentStatus {
+    AgentStatus::Closed
+}
+
+/// A stored agent, as upstream persists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAgent {
     /// Daemon-assigned identifier.
     pub id: String,
     /// Which provider drives it.
     pub provider: ProviderId,
+    /// Working directory.
+    pub cwd: String,
     /// Owning workspace, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
-    /// Working directory.
-    pub cwd: String,
-    /// Display title.
+    /// Creation timestamp, ISO-8601 with an offset.
+    pub created_at: String,
+    /// Last update timestamp, ISO-8601 with an offset.
+    pub updated_at: String,
+    /// Last time the agent did anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
+    /// Last time the user sent it a message.
     #[serde(default)]
-    pub title: String,
-    /// Lifecycle state.
-    pub status: AgentStatus,
+    pub last_user_message_at: Option<String>,
+    /// User-set title, or `null` when it has none.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Labels attached to this agent.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Plugin-owned data. Paseo stores it and never reads a key.
+    #[serde(default)]
+    pub metadata: Map<String, Value>,
+    /// Last known lifecycle state.
+    #[serde(default = "default_last_status")]
+    pub last_status: AgentStatus,
+    /// Whether the agent resumes on daemon startup, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_on_startup: Option<bool>,
+    /// Last selected mode, or `null`.
+    #[serde(default)]
+    pub last_mode_id: Option<String>,
+    /// Serializable session configuration.
+    #[serde(default)]
+    pub config: AgentConfig,
+    /// Environment the agent was launched with, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_env: Option<BTreeMap<String, String>>,
+    /// Provider runtime snapshot, preserved verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_info: Option<Value>,
+    /// Provider option controls, preserved verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Value>,
+    /// Legacy feature values, preserved verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Value>,
+    /// The provider session this agent resumes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<PersistenceHandle>,
+    /// Session metrics, preserved verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_metrics: Option<Value>,
+    /// The last error, when the last attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     /// Whether the user should look at it.
     #[serde(default)]
     pub requires_attention: bool,
     /// Why, when they should.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub attention_reason: Option<AttentionReason>,
-    /// Creation timestamp.
+    /// When the attention state was entered.
+    #[serde(default)]
+    pub attention_timestamp: Option<String>,
+    /// Internal agents are never listed.
+    #[serde(default)]
+    pub internal: bool,
+    /// Background agents stay opt-in in directory listings.
+    #[serde(default)]
+    pub background: bool,
+    /// When the agent was archived.
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    /// Owner record, preserved verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<String>,
-    /// Last activity timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    pub owner: Option<Value>,
 }
 
 #[cfg(test)]
@@ -105,19 +193,145 @@ mod tests {
     }
 
     #[test]
-    fn attention_reason_follows_terminal_status() {
-        assert_eq!(
-            AttentionReason::for_status(AgentStatus::Idle),
-            Some(AttentionReason::Finished)
-        );
-        assert_eq!(AttentionReason::for_status(AgentStatus::Running), None);
-    }
-
-    #[test]
     fn status_serializes_lowercase() {
         assert_eq!(
             serde_json::to_string(&AgentStatus::Idle).unwrap(),
             "\"idle\""
         );
+    }
+
+    #[test]
+    fn attention_reasons_match_the_stored_enum() {
+        assert_eq!(
+            serde_json::to_string(&AttentionReason::Permission).unwrap(),
+            "\"permission\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AttentionReason::Finished).unwrap(),
+            "\"finished\""
+        );
+    }
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use super::*;
+
+    /// One stored record with every field from `RAW_STORED_AGENT_SCHEMA`.
+    const STORED_RECORD: &str = r#"{
+  "id": "agt_1",
+  "provider": "claude",
+  "cwd": "H:/GitHub Projects/paseo-rustico",
+  "workspaceId": "wks_1",
+  "createdAt": "2026-11-28T00:00:00Z",
+  "updatedAt": "2026-11-28T01:00:00Z",
+  "lastActivityAt": "2026-11-28T01:30:00Z",
+  "lastUserMessageAt": "2026-11-28T01:20:00Z",
+  "title": null,
+  "labels": { "paseo.important": "1" },
+  "metadata": { "plugin": { "k": 1 } },
+  "lastStatus": "idle",
+  "resumeOnStartup": true,
+  "lastModeId": "mode-1",
+  "config": {
+    "modeId": "mode-1",
+    "model": "claude-sonnet",
+    "thinkingOptionId": "high",
+    "providerOptions": { "temperature": 0.2 }
+  },
+  "launchEnv": { "FOO": "bar" },
+  "runtimeInfo": { "provider": "claude", "sessionId": "s1" },
+  "controls": [{ "id": "c1" }],
+  "features": [{ "id": "f1" }],
+  "persistence": {
+    "provider": "claude",
+    "sessionId": "s1",
+    "nativeHandle": { "pid": 1 },
+    "metadata": { "k": "v" }
+  },
+  "sessionMetrics": [{ "k": 1 }],
+  "lastError": null,
+  "requiresAttention": true,
+  "attentionReason": "permission",
+  "attentionTimestamp": "2026-11-28T01:40:00Z",
+  "internal": false,
+  "background": true,
+  "archivedAt": null,
+  "owner": { "kind": "user", "id": "u1" }
+}"#;
+
+    #[test]
+    fn reads_a_full_stored_agent_record() {
+        let agent: StoredAgent = serde_json::from_str(STORED_RECORD).unwrap();
+
+        assert_eq!(agent.id, "agt_1");
+        assert_eq!(agent.provider, "claude");
+        assert_eq!(agent.cwd, "H:/GitHub Projects/paseo-rustico");
+        assert_eq!(agent.workspace_id.as_deref(), Some("wks_1"));
+        assert_eq!(agent.created_at, "2026-11-28T00:00:00Z");
+        assert_eq!(agent.updated_at, "2026-11-28T01:00:00Z");
+        assert_eq!(
+            agent.last_activity_at.as_deref(),
+            Some("2026-11-28T01:30:00Z")
+        );
+        assert_eq!(
+            agent.last_user_message_at.as_deref(),
+            Some("2026-11-28T01:20:00Z")
+        );
+        assert_eq!(agent.title, None);
+        assert_eq!(agent.labels.get("paseo.important"), Some(&"1".to_string()));
+        assert!(agent.metadata.contains_key("plugin"));
+        assert_eq!(agent.last_status, AgentStatus::Idle);
+        assert_eq!(agent.resume_on_startup, Some(true));
+        assert_eq!(agent.last_mode_id.as_deref(), Some("mode-1"));
+        assert_eq!(agent.config.model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(agent.config.mode_id.as_deref(), Some("mode-1"));
+        assert_eq!(agent.config.thinking_option_id.as_deref(), Some("high"));
+        assert!(agent.launch_env.is_some());
+        assert!(agent.runtime_info.is_some());
+        assert!(agent.controls.is_some());
+        assert!(agent.features.is_some());
+
+        let persistence = agent.persistence.as_ref().expect("persistence must parse");
+        assert_eq!(persistence.provider, "claude");
+        assert_eq!(persistence.session_id, "s1");
+        assert!(persistence.native_handle.is_some());
+        assert!(persistence.metadata.is_some());
+
+        assert!(agent.session_metrics.is_some());
+        assert_eq!(agent.last_error, None);
+        assert!(agent.requires_attention);
+        assert_eq!(agent.attention_reason, Some(AttentionReason::Permission));
+        assert_eq!(
+            agent.attention_timestamp.as_deref(),
+            Some("2026-11-28T01:40:00Z")
+        );
+        assert!(!agent.internal);
+        assert!(agent.background);
+        assert_eq!(agent.archived_at, None);
+        assert!(agent.owner.is_some());
+    }
+
+    #[test]
+    fn a_minimal_record_defaults_every_optional_field() {
+        let raw = r#"{
+  "id": "agt_2",
+  "provider": "codex",
+  "cwd": "/tmp/project",
+  "createdAt": "2026-11-28T00:00:00Z",
+  "updatedAt": "2026-11-28T00:00:00Z"
+}"#;
+        let agent: StoredAgent = serde_json::from_str(raw).unwrap();
+
+        assert_eq!(agent.last_status, AgentStatus::Closed);
+        assert_eq!(agent.config, AgentConfig::default());
+        assert!(agent.labels.is_empty());
+        assert!(agent.metadata.is_empty());
+        assert!(!agent.requires_attention);
+        assert_eq!(agent.attention_reason, None);
+        assert!(!agent.internal);
+        assert!(!agent.background);
+        assert_eq!(agent.archived_at, None);
+        assert!(agent.workspace_id.is_none());
     }
 }

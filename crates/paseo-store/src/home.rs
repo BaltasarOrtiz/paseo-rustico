@@ -112,6 +112,12 @@ impl PaseoHome {
         self.root.join("projects").join("workspaces.json")
     }
 
+    /// Path to the per-agent record directory.
+    #[must_use]
+    pub fn agents_path(&self) -> PathBuf {
+        self.root.join("agents")
+    }
+
     /// Returns the daemon identity, creating one on first use.
     ///
     /// The file holds a bare UUID with no wrapper, matching the TypeScript daemon so a home can
@@ -186,6 +192,12 @@ mod tests {
             first
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agents_path_lives_under_the_root() {
+        let home = PaseoHome::at("C:/tmp/paseo");
+        assert!(home.agents_path().ends_with("agents"));
     }
 
     #[test]

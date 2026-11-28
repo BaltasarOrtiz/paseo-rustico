@@ -1036,3 +1036,76 @@ Advisories:
    question; the agent row shows it through `requiresAttention`.
 5. `set_agent_mode` is not served, so a mode cannot be changed from the app after creation, and
    with it the `acceptEdits` suggestion's `setMode` has no other effect than being handed back.
+
+### M6 Agent config: mode and model (`odd/tasks/client-parity-m6-agent-config.md`)
+
+`set_agent_mode_request` and `set_agent_model_request` are served. Each answers the shared
+`AgentActionResponsePayloadSchema` envelope — `{requestId, agentId, accepted, error}` with `error`
+written as `null` on success — and the optional `notice` is omitted, which the client reads as
+`null`. The change is validated against the four modes this daemon offers, written to the
+agent record under the same lock as every other write, and announced as an `agent_update` upsert
+to every directory subscriber, the way upstream's `emitState` publishes it.
+
+Finding that shaped the unit: the app reads the mode catalog from the **agent**, not from the
+providers snapshot. `composer/agent-controls/mode-control.tsx` takes `availableModes` from the
+agent in the store and returns no control at all while the list is empty, while
+`composer/agent-controls/index.tsx` takes the models from the snapshot. So the model control
+already worked and the mode control could not, even with the request served. Every Claude agent's
+snapshot now carries the same four modes (`paseo-daemon/src/providers.rs::claude_modes`), one
+source of truth for both catalogs; a provider this daemon cannot drive keeps an empty list.
+
+A change applies from the next turn, not the running one. This daemon runs one `claude`
+process per turn with `--permission-mode` and `--model` fixed at launch; upstream applies it to
+its live session over the SDK control channel (`set_permission_mode`, `set_model`), which
+would not be honoured here for `bypassPermissions` without `--allow-dangerously-skip-permissions`,
+a flag this daemon passes only for an agent created in that mode (M4 S7). A running turn keeps
+what it started with, which is the conservative direction: a switch away from
+`bypassPermissions` cannot leave a turn with more permission than the record now says.
+
+Model ids are not validated against the catalog, exactly as upstream does not validate them: an
+id the signed-in account cannot use fails at the first turn, with Claude Code's own message. An
+empty, whitespace-only or `null` model id clears it, and the next turn runs without `--model`.
+
+| Unit | Commit | Subject |
+| --- | --- | --- |
+| T10.1 | `4bf22d928` | `feat(proto): model the agent mode and model config messages` |
+| T10.2-T10.4 | `e6c3363fa` | `feat(daemon): serve set_agent_mode and set_agent_model` |
+
+Tests: `tests/agent_config.rs` (7, with the fake `claude`), four in
+`paseo-proto/src/agent_config.rs` for the wire shapes, and two unit tests for the model
+normalisation. `cargo test --workspace` passes 193 tests; `cargo clippy --workspace
+--all-targets` and `cargo fmt --check` are clean. One existing expectation changed:
+`tests/agents.rs` asserted an empty `availableModes` for a stored agent.
+
+Acceptance with the real client library (`parity-probe-config.mjs`, against the fake `claude`),
+ten steps, all passing:
+
+```text
+AGENT  currentModeId "default"  modes ["plan","default","acceptEdits","bypassPermissions"]
+OK setAgentMode resolves with no notice {"notice":null}
+OK the snapshot carries the new mode "acceptEdits"
+OK an unknown mode is rejected "Invalid mode 'definitely-not-a-mode' for Claude provider.
+   Valid modes: plan, default, acceptEdits, bypassPermissions"
+OK a rejected mode changes nothing
+OK setAgentModel sets the model / a null model clears it
+OK an unknown agent is rejected "Agent not found: agt_missing"
+ARGS "args: --output-format=stream-json --verbose --input-format=stream-json
+      --permission-mode=acceptEdits --permission-prompt-tool=stdio --model=claude-opus-5-5"
+```
+
+Advisories:
+
+1. A turn already running keeps its mode and model. The app's control is live, so a change made
+   mid-turn shows in the composer before it is in effect.
+2. `set_agent_thinking_request`, `set_agent_feature_request` and `agent.config.apply.request` are not
+   served, so the thinking level cannot be changed after creation and a profile cannot be applied
+   in one bundle.
+3. A rejected change sends no `activity_log` error frame (upstream sends one before the rejected
+   answer). The app's toast still shows the error from the answer itself; the in-app activity log
+   gets no entry.
+4. The mode catalog has four ids; upstream's Claude catalog also lists `auto`, which this daemon
+   does not offer because its runner has never launched the CLI in that mode.
+5. `supportsDynamicModes` stays `false` on every snapshot, as the stored-record capability block
+   has it. Nothing the app consults gates the mode control on it.
+6. A change touches `updatedAt`, so the agent moves to the top of a directory sorted by last
+   update, as upstream's `touchUpdatedAt` does.

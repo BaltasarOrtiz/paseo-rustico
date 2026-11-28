@@ -582,6 +582,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::SetAgentThinkingRequest(request)) => {
             Some(agent_config::set_thinking(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::AgentConfigApplyRequest(request)) => {
+            Some(agent_config::apply_config(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => Some(
             providers::snapshot_message(request, state.claude_binary.as_deref()),
         ),

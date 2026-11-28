@@ -1,4 +1,4 @@
-//! Changing an agent's permission mode, model or thinking level from the app.
+//! Changing an agent's permission mode, model, thinking level or whole config bundle from the app.
 //!
 //! The change is written to the record under the same lock as every other write, announced to
 //! the directory subscribers and used by the next turn's `claude` process, which this daemon
@@ -8,22 +8,31 @@
 //! applies the change to its live session over the SDK control channel, but a live switch to
 //! `bypassPermissions` would need `--allow-dangerously-skip-permissions`, which this daemon passes
 //! only for an agent created in that mode.
+//!
+//! Unlike upstream, a bundle is validated as a whole before anything is written: a refused bundle
+//! leaves the agent exactly as it was, where upstream can leave its earlier steps applied.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paseo_model::agent::StoredAgent;
 use paseo_proto::agent_config::{
-    AgentActionPayload, AgentProviderNotice, SetAgentModeRequest, SetAgentModeResponse,
-    SetAgentModelRequest, SetAgentModelResponse, SetAgentThinkingRequest, SetAgentThinkingResponse,
+    AgentActionPayload, AgentConfigApply, AgentConfigApplyRequest, AgentConfigApplyResponse,
+    AgentProviderNotice, SetAgentModeRequest, SetAgentModeResponse, SetAgentModelRequest,
+    SetAgentModelResponse, SetAgentThinkingRequest, SetAgentThinkingResponse,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
+use serde_json::Value;
 
-use crate::providers::{CLAUDE, CLAUDE_MODES, CLAUDE_THINKING_LEVELS};
+use crate::providers::{self, CLAUDE, CLAUDE_MODES};
 use crate::records::update_agent;
 use crate::state::{now_rfc3339, DaemonState};
 
 /// What the app is told when a thinking change has to wait for the next turn.
 const THINKING_APPLIES_NEXT_TURN: &str = "Thinking level applies next turn";
+
+/// What the app is told when it patches provider options, which this daemon cannot enact.
+const OPTIONS_NOT_SUPPORTED: &str = "Provider options are not supported by this daemon";
 
 async fn find_agent(state: &Arc<DaemonState>, agent_id: &str) -> Option<StoredAgent> {
     state
@@ -57,6 +66,27 @@ async fn check(state: &Arc<DaemonState>, agent_id: &str) -> Result<StoredAgent, 
     Ok(agent)
 }
 
+/// Why a mode id cannot be stored, or `None` when it can.
+fn invalid_mode(mode_id: &str) -> Option<String> {
+    (!CLAUDE_MODES.contains(&mode_id)).then(|| {
+        format!(
+            "Invalid mode '{mode_id}' for Claude provider. Valid modes: {}",
+            CLAUDE_MODES.join(", ")
+        )
+    })
+}
+
+/// Why a thinking option id cannot be stored, or `None` when it can.
+fn invalid_thinking(option_id: &str) -> Option<String> {
+    let valid = providers::claude_thinking_option_ids();
+    (!valid.contains(&option_id)).then(|| {
+        format!(
+            "Invalid thinking option '{option_id}' for Claude provider. Valid options: {}",
+            valid.join(", ")
+        )
+    })
+}
+
 /// Writes the mode to the record. The agent was checked a moment ago, so a miss means it was
 /// removed in between.
 async fn store_mode(state: &Arc<DaemonState>, agent_id: &str, mode_id: &str) -> Result<(), String> {
@@ -74,12 +104,8 @@ async fn store_mode(state: &Arc<DaemonState>, agent_id: &str, mode_id: &str) -> 
 
 async fn apply_mode(state: &Arc<DaemonState>, request: &SetAgentModeRequest) -> Result<(), String> {
     check(state, &request.agent_id).await?;
-    if !CLAUDE_MODES.contains(&request.mode_id.as_str()) {
-        return Err(format!(
-            "Invalid mode '{}' for Claude provider. Valid modes: {}",
-            request.mode_id,
-            CLAUDE_MODES.join(", ")
-        ));
+    if let Some(error) = invalid_mode(&request.mode_id) {
+        return Err(error);
     }
     store_mode(state, &request.agent_id, &request.mode_id).await
 }
@@ -147,20 +173,8 @@ async fn apply_thinking(
 ) -> Result<(), String> {
     check(state, &request.agent_id).await?;
     let thinking = request.thinking_option_id.clone();
-    if let Some(id) = thinking.as_deref() {
-        let valid = CLAUDE_THINKING_LEVELS
-            .iter()
-            .any(|(known, _, _)| *known == id);
-        if !valid {
-            return Err(format!(
-                "Invalid thinking option '{id}' for Claude provider. Valid options: {}",
-                CLAUDE_THINKING_LEVELS
-                    .iter()
-                    .map(|(known, _, _)| *known)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+    if let Some(error) = thinking.as_deref().and_then(invalid_thinking) {
+        return Err(error);
     }
     let updated = update_agent(state, &request.agent_id, |agent| {
         agent.config.thinking_option_id.clone_from(&thinking);
@@ -185,6 +199,83 @@ pub async fn set_thinking(
     }
     SessionMessage::Known(KnownMessage::SetAgentThinkingResponse(
         SetAgentThinkingResponse { payload },
+    ))
+}
+
+/// Whether the bundle carries a provider-options patch of any kind.
+fn patches_options(config: &AgentConfigApply) -> bool {
+    let non_empty = |entries: &Option<BTreeMap<String, Value>>| {
+        entries.as_ref().is_some_and(|entries| !entries.is_empty())
+    };
+    non_empty(&config.options) || non_empty(&config.feature_values)
+}
+
+/// Validates the whole bundle and applies it in upstream's order, or writes nothing.
+///
+/// Model first, then mode, then thinking: the order upstream uses, because a thinking option only
+/// means something against the model that offers it.
+async fn apply_bundle(
+    state: &Arc<DaemonState>,
+    request: &AgentConfigApplyRequest,
+) -> Result<Option<AgentProviderNotice>, String> {
+    check(state, &request.agent_id).await?;
+    let config = &request.config;
+    if patches_options(config) {
+        return Err(OPTIONS_NOT_SUPPORTED.to_string());
+    }
+    if let Some(error) = config.mode_id.as_deref().and_then(invalid_mode) {
+        return Err(error);
+    }
+    let thinking = config.thinking_option_id.clone();
+    if let Some(error) = thinking
+        .as_ref()
+        .and_then(Option::as_deref)
+        .and_then(invalid_thinking)
+    {
+        return Err(error);
+    }
+    let model = config
+        .model_id
+        .as_ref()
+        .map(|model| normalized_model(model.as_deref()));
+    let mode = config.mode_id.clone();
+
+    let updated = update_agent(state, &request.agent_id, |agent| {
+        if let Some(model) = &model {
+            agent.config.model.clone_from(model);
+        }
+        if let Some(mode) = &mode {
+            agent.last_mode_id = Some(mode.clone());
+            agent.config.mode_id = Some(mode.clone());
+        }
+        if let Some(thinking) = &thinking {
+            agent.config.thinking_option_id.clone_from(thinking);
+        }
+        agent.updated_at = now_rfc3339();
+    })
+    .await;
+    updated
+        .map(|_applied| ())
+        .ok_or_else(|| format!("Agent not found: {}", request.agent_id))?;
+
+    // A running turn keeps the level it started with, so the app is told when it will land.
+    Ok(thinking.and_then(|_| deferred_notice(state, &request.agent_id)))
+}
+
+/// Answers one `agent.config.apply.request`.
+pub async fn apply_config(
+    state: &Arc<DaemonState>,
+    request: &AgentConfigApplyRequest,
+) -> SessionMessage {
+    let outcome = apply_bundle(state, request).await;
+    let (error, notice) = match outcome {
+        Ok(notice) => (None, notice),
+        Err(error) => (Some(error), None),
+    };
+    let mut payload = answer(&request.request_id, &request.agent_id, error);
+    payload.notice = notice;
+    SessionMessage::Known(KnownMessage::AgentConfigApplyResponse(
+        AgentConfigApplyResponse { payload },
     ))
 }
 

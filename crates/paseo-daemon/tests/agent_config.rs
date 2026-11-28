@@ -629,3 +629,167 @@ async fn the_next_turn_runs_with_the_chosen_effort() {
     let args = next_turn_args(&mut ws, &agent_id, 2).await;
     assert!(!args.contains("--effort"), "args = {args}");
 }
+
+async fn apply_config(ws: &mut Ws, agent_id: &str, config: Value) -> Value {
+    ask(
+        ws,
+        json!({
+            "type": "agent.config.apply.request",
+            "requestId": "apply-1",
+            "agentId": agent_id,
+            "config": config
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_config_bundle_applies_model_mode_and_thinking_at_once() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = apply_config(
+        &mut ws,
+        &agent_id,
+        json!({
+            "modelId": "claude-opus-5-5",
+            "modeId": "plan",
+            "thinkingOptionId": "max"
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        reply["type"], "agent.config.apply.response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["requestId"], "apply-1");
+    assert_eq!(reply["payload"]["agentId"], agent_id.as_str());
+    assert_eq!(reply["payload"]["accepted"], true, "reply = {reply}");
+    assert_eq!(reply["payload"]["error"], Value::Null, "reply = {reply}");
+    assert!(
+        reply["payload"].get("notice").is_none(),
+        "no turn is running: {reply}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["model"], "claude-opus-5-5", "agent = {agent}");
+    assert_eq!(agent["currentModeId"], "plan", "agent = {agent}");
+    assert_eq!(agent["thinkingOptionId"], "max", "agent = {agent}");
+
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"]["model"], "claude-opus-5-5",
+        "record = {record}"
+    );
+    assert_eq!(record["lastModeId"], "plan", "record = {record}");
+    assert_eq!(record["config"]["modeId"], "plan", "record = {record}");
+    assert_eq!(
+        record["config"]["thinkingOptionId"], "max",
+        "record = {record}"
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_with_a_bad_mode_applies_nothing() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    // What the agent holds before the refused bundle.
+    assert_eq!(
+        ask(
+            &mut ws,
+            json!({ "type": "set_agent_model_request", "requestId": "model-1",
+                    "agentId": agent_id, "modelId": "claude-opus-5-5" }),
+        )
+        .await["payload"]["accepted"],
+        true
+    );
+    assert_eq!(
+        set_thinking(&mut ws, &agent_id, json!("low")).await["payload"]["accepted"],
+        true
+    );
+
+    let reply = apply_config(
+        &mut ws,
+        &agent_id,
+        json!({
+            "modelId": "claude-haiku-4-5",
+            "modeId": "definitely-not-a-mode",
+            "thinkingOptionId": "max"
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        reply["type"], "agent.config.apply.response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    let error = reply["payload"]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Invalid mode 'definitely-not-a-mode'"),
+        "reply = {reply}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["model"], "claude-opus-5-5", "agent = {agent}");
+    assert_eq!(agent["thinkingOptionId"], "low", "agent = {agent}");
+    assert_eq!(agent["currentModeId"], "default", "agent = {agent}");
+
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(
+        record["config"]["model"], "claude-opus-5-5",
+        "record = {record}"
+    );
+    assert_eq!(
+        record["config"]["thinkingOptionId"], "low",
+        "record = {record}"
+    );
+    assert_eq!(record["lastModeId"], "default", "record = {record}");
+}
+
+#[tokio::test]
+async fn a_bundle_that_patches_provider_options_is_refused() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create(&mut ws, &fixture).await;
+
+    let reply = apply_config(
+        &mut ws,
+        &agent_id,
+        json!({
+            "modelId": "claude-opus-5-5",
+            "options": { "temperature": 0.2 }
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply["type"], "agent.config.apply.response",
+        "reply = {reply}"
+    );
+    assert_eq!(reply["payload"]["accepted"], false, "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["error"], "Provider options are not supported by this daemon",
+        "reply = {reply}"
+    );
+
+    let legacy = apply_config(
+        &mut ws,
+        &agent_id,
+        json!({ "featureValues": { "fast_mode": true } }),
+    )
+    .await;
+    assert_eq!(legacy["payload"]["accepted"], false, "reply = {legacy}");
+    assert_eq!(
+        legacy["payload"]["error"], "Provider options are not supported by this daemon",
+        "reply = {legacy}"
+    );
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(agent["model"], Value::Null, "agent = {agent}");
+    let record = record_of(&fixture, &agent_id);
+    assert_eq!(record["config"].get("model"), None, "record = {record}");
+}

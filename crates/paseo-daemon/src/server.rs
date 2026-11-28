@@ -103,17 +103,9 @@ async fn load_projects(state: &Arc<DaemonState>) {
         return;
     };
 
-    // Accept both the registry object and a bare array, so an existing home is readable either
-    // way.
-    let projects: Vec<Project> = serde_json::from_str::<Vec<Project>>(&raw).or_else(|_| {
-        #[derive(serde::Deserialize)]
-        struct Registry {
-            #[serde(default)]
-            projects: Vec<Project>,
-        }
-        serde_json::from_str::<Registry>(&raw).map(|registry| registry.projects)
-    })
-    .unwrap_or_else(|error| {
+    // The upstream registry is a bare array of persisted project records. An object wrapper is
+    // a legacy shape this daemon never wrote, so a file that does not parse is ignored.
+    let projects: Vec<Project> = serde_json::from_str(&raw).unwrap_or_else(|error| {
         tracing::warn!(%error, path = %path.display(), "ignoring an unreadable projects registry");
         Vec::new()
     });

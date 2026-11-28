@@ -25,6 +25,9 @@ use crate::agents::{
     FetchAgentsResponse,
 };
 use crate::attention::AgentAttentionRequiredMessage;
+use crate::checkout::{
+    CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutStatusRequest, CheckoutStatusResponse,
+};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -211,6 +214,18 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::GetDaemonConfigRequest`].
     #[serde(rename = "get_daemon_config_response")]
     GetDaemonConfigResponse(GetDaemonConfigResponse),
+    /// Describe what one workspace's checkout looks like.
+    #[serde(rename = "checkout_status_request")]
+    CheckoutStatusRequest(CheckoutStatusRequest),
+    /// The answer to [`KnownMessage::CheckoutStatusRequest`].
+    #[serde(rename = "checkout_status_response")]
+    CheckoutStatusResponse(Box<CheckoutStatusResponse>),
+    /// Read the patch of one comparison in a workspace.
+    #[serde(rename = "checkout.diff.get.request")]
+    CheckoutDiffGetRequest(CheckoutDiffGetRequest),
+    /// The answer to [`KnownMessage::CheckoutDiffGetRequest`].
+    #[serde(rename = "checkout.diff.get.response")]
+    CheckoutDiffGetResponse(Box<CheckoutDiffGetResponse>),
 }
 
 impl KnownMessage {
@@ -266,6 +281,10 @@ impl KnownMessage {
         "daemon.get_status.response",
         "get_daemon_config_request",
         "get_daemon_config_response",
+        "checkout_status_request",
+        "checkout_status_response",
+        "checkout.diff.get.request",
+        "checkout.diff.get.response",
     ];
 }
 
@@ -379,6 +398,10 @@ impl SessionMessage {
                 KnownMessage::DaemonGetStatusResponse(_) => "daemon.get_status.response",
                 KnownMessage::GetDaemonConfigRequest(_) => "get_daemon_config_request",
                 KnownMessage::GetDaemonConfigResponse(_) => "get_daemon_config_response",
+                KnownMessage::CheckoutStatusRequest(_) => "checkout_status_request",
+                KnownMessage::CheckoutStatusResponse(_) => "checkout_status_response",
+                KnownMessage::CheckoutDiffGetRequest(_) => "checkout.diff.get.request",
+                KnownMessage::CheckoutDiffGetResponse(_) => "checkout.diff.get.response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -469,6 +492,12 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::CheckoutStatusRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::CheckoutDiffGetRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,
@@ -921,6 +950,76 @@ mod tests {
     }
 
     #[test]
+    fn the_checkout_status_messages_round_trip_with_their_discriminators() {
+        let request = serde_json::json!({
+            "type": "checkout_status_request",
+            "cwd": "H:/ws",
+            "requestId": "cs-1"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "checkout_status_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("cs-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let not_git = serde_json::json!({
+            "type": "checkout_status_response",
+            "payload": {
+                "cwd": "H:/ws",
+                "requestId": "cs-1",
+                "error": null,
+                "isGit": false,
+                "isPaseoOwnedWorktree": false,
+                "repoRoot": null,
+                "currentBranch": null,
+                "isDirty": null,
+                "baseRef": null,
+                "aheadBehind": null,
+                "aheadOfOrigin": null,
+                "behindOfOrigin": null,
+                "hasRemote": false,
+                "remoteUrl": null
+            }
+        });
+        let message = known(&not_git);
+        assert_eq!(message.message_type(), "checkout_status_response");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), not_git);
+    }
+
+    #[test]
+    fn the_checkout_diff_messages_round_trip_with_their_discriminators() {
+        let request = serde_json::json!({
+            "type": "checkout.diff.get.request",
+            "cwd": "H:/ws",
+            "compare": { "mode": "uncommitted", "ignoreWhitespace": true },
+            "requestId": "d-1"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "checkout.diff.get.request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("d-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let response = serde_json::json!({
+            "type": "checkout.diff.get.response",
+            "payload": {
+                "cwd": "H:/ws",
+                "files": [],
+                "error": { "code": "INVALID_COMPARE", "message": "not implemented yet" },
+                "diffTooLarge": true,
+                "requestId": "d-1"
+            }
+        });
+        let message = known(&response);
+        assert_eq!(message.message_type(), "checkout.diff.get.response");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
     fn the_new_message_types_are_in_the_catalog() {
         for message_type in [
             "archive_agent_request",
@@ -934,6 +1033,10 @@ mod tests {
             "set_agent_feature_response",
             "agent.config.apply.request",
             "agent.config.apply.response",
+            "checkout_status_request",
+            "checkout_status_response",
+            "checkout.diff.get.request",
+            "checkout.diff.get.response",
         ] {
             assert!(
                 KnownMessage::TYPES.contains(&message_type),

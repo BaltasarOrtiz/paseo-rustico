@@ -22,6 +22,9 @@ use crate::project::{ProjectDescriptor, WireProjectKind};
 pub struct FetchWorkspacesRequest {
     /// Correlates the response.
     pub request_id: String,
+    /// Whether background workspaces should be listed. Accepted and defaulted to off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_background: Option<bool>,
     /// Subscription request, when the client asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<Subscribe>,
@@ -80,6 +83,9 @@ pub struct WorkspaceDescriptor {
     pub project_root_path: String,
     /// Whether the project root is a git checkout.
     pub project_kind: WireProjectKind,
+    /// The workspace's own directory. The client defaults a missing value to the project root,
+    /// so a worktree must always carry it.
+    pub workspace_directory: String,
     /// Whether this workspace is a checkout, a worktree or a directory.
     pub workspace_kind: WireWorkspaceKind,
     /// Resolved workspace name: the title when set, otherwise the derived name.
@@ -119,6 +125,7 @@ impl WorkspaceDescriptor {
             project_custom_icon_revision: project.project_custom_icon_revision.clone(),
             project_root_path: project.project_root_path.clone(),
             project_kind: project.project_kind,
+            workspace_directory: record.cwd.clone(),
             workspace_kind: record.kind.into(),
             name: record
                 .title
@@ -270,6 +277,7 @@ mod tests {
         });
         let request: FetchWorkspacesRequest = serde_json::from_value(raw).unwrap();
         assert_eq!(request.request_id, "ws-1");
+        assert_eq!(request.include_background, Some(true));
         assert_eq!(
             request
                 .subscribe
@@ -321,6 +329,7 @@ mod tests {
             Some("Project Name")
         );
         assert_eq!(descriptor.workspace_kind, WireWorkspaceKind::Worktree);
+        assert_eq!(descriptor.workspace_directory, "/tmp/workspace");
         assert_eq!(
             descriptor.activity_at.as_deref(),
             Some("2026-11-27T10:00:00Z")
@@ -328,6 +337,7 @@ mod tests {
         assert_eq!(descriptor.status, WorkspaceBucket::Done);
 
         let value = serde_json::to_value(&descriptor).unwrap();
+        assert_eq!(value["workspaceDirectory"], "/tmp/workspace");
         assert_eq!(value["statusEnteredAt"], json!(null));
         assert_eq!(value["title"], "Custom");
         assert_eq!(value["scripts"], json!([]));

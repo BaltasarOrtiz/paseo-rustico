@@ -421,32 +421,39 @@ async fn workspaces_response(
             .unwrap_or_else(|| subscription_id.to_string())
     });
 
+    let include_background = request.include_background == Some(true);
     let projects = state.projects.read().await.clone();
     let workspaces = state.workspaces.read().await.clone();
-    let project_descriptors: Vec<ProjectDescriptor> =
-        projects.iter().map(ProjectDescriptor::from).collect();
 
-    // Active workspaces only; a record whose project is not loaded is skipped.
+    // Active workspaces of active projects only. Background workspaces stay opt-in, and a
+    // record whose project is archived or not loaded is skipped.
     let mut entries: Vec<WorkspaceDescriptor> = workspaces
         .iter()
         .filter(|workspace| workspace.archived_at.is_none())
+        .filter(|workspace| include_background || !workspace.background)
         .filter_map(|workspace| {
-            let project = project_descriptors
-                .iter()
-                .find(|project| project.project_id == workspace.project_id)?;
-            Some(WorkspaceDescriptor::from_record(workspace, project))
+            let project = projects.iter().find(|project| {
+                project.project_id == workspace.project_id && project.archived_at.is_none()
+            })?;
+            Some(WorkspaceDescriptor::from_record(
+                workspace,
+                &ProjectDescriptor::from(project),
+            ))
         })
         .collect();
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
 
-    // Projects with no active workspace become project parents.
-    let mut empty_projects: Vec<ProjectDescriptor> = project_descriptors
-        .into_iter()
+    // Projects with no visible active workspace become project parents. Archived projects never
+    // appear.
+    let mut empty_projects: Vec<ProjectDescriptor> = projects
+        .iter()
+        .filter(|project| project.archived_at.is_none())
         .filter(|project| {
             !entries
                 .iter()
                 .any(|entry| entry.project_id == project.project_id)
         })
+        .map(ProjectDescriptor::from)
         .collect();
     empty_projects.sort_by_cached_key(|project| project.project_display_name.to_lowercase());
 

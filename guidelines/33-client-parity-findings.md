@@ -266,3 +266,171 @@ Handshake, as captured (capabilities abbreviated only in this doc; the raw line 
 
 Every one of those requests except `project.list.request` (and the envelope `ping`) received
 `rpc_error` with `code:"unsupported_request"` and the matching `requestId`.
+
+## 8. Implementation status after M0 and M1
+
+M0 and M1 of `guidelines/34` are implemented on `rust-rewrite` at `b62a1e799`. This section
+records the message types the daemon serves now, the claims that follow from them, and the
+statements in earlier sections that the implementation corrected. Sections 1-7 stay as the record
+of the first client run; where they conflict with this section, this section is the current state.
+
+### 8.1 Message types served
+
+| Message | Rust | Upstream shape it mirrors |
+| --- | --- | --- |
+| `project.list.request` / `project.list.response` | `paseo_proto::project::{ProjectListRequest, ProjectListResponse, ProjectDescriptor, WireProjectKind}` over `paseo_model::project::Project`; read by `paseo-daemon/src/server.rs::load_projects`, answered in `paseo-daemon/src/ws.rs::dispatch` | `PersistedProjectRecord` in a bare array at `<home>/projects/projects.json`, emitted as `WorkspaceProjectDescriptorPayload` (`messages.ts:4768-4784`) |
+| `status.server_info` | `paseo_proto::status::{StatusPayload, ServerInfo, Features}`; built by `DaemonState::server_info` | Exactly one `status` key, owned by the `StatusPayload` tag (`messages.ts:4006-4008`). Claims only `projectList`, `workspaceMultiplicity`, and `relayProtectedSecurity` when `relay.require_protected_security` is set |
+| session-level `ping` / `pong` | `paseo_proto::session::{PingMessage, PongMessage, PongPayload}`; answered in `ws::dispatch` | `requestId`, optional `clientSentAt`, `serverReceivedAt`, `serverSentAt` in epoch milliseconds (`messages.ts:3283-3287`, `:4293-4302`). The envelope pair `{"type":"ping"}` / `{"type":"pong"}` is unchanged and still carries no payload |
+| `fetch_agents_request` / `fetch_agents_response` | `paseo_proto::agents::{FetchAgentsRequest, FetchAgentsResponse, Subscribe}`, `paseo_proto::page::PageInfo` | Empty snapshot: `entries: []`, `pageInfo {nextCursor:null, prevCursor:null, hasMore:false}` (`messages.ts:1421-1436`, `:4725-4735`) |
+| `fetch_workspaces_request` / `fetch_workspaces_response` | `paseo_proto::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse}`, `paseo_proto::page::PageInfo` | `entries: []`; every loaded project in `emptyProjects` as the same wire descriptor, sorted by display name (`messages.ts:1458-1491`, `:4786-4804`) |
+
+The envelope pair is `WSPingMessageSchema` / `WSPongMessageSchema` (`messages.ts:8575-8581`); the
+latency pair above travels inside a `session` frame.
+
+Two `project.list` request fields are tolerated and ignored: no filtering on `includeArchived`
+and no decoration from `includeCounts`. Archived records stay loaded, as upstream keeps them in
+the registry.
+
+### 8.2 What a client now sees
+
+`workspaceMultiplicity` is claimed, so `LegacySubscriptions` keeps `workspaces = null`
+(`client/src/connection/legacy.ts:28`) and its rewrite branch never runs (`:46-70`). A client that
+asks for the workspace directory therefore puts `fetch_workspaces_request` on the wire instead of
+the `fetch_agents_request` with `scope:"active"` seen in 3.2, so the proxy log must show the real
+frame. The local conversion of a `fetch_agents_response` into a `fetch_workspaces_response`
+(`:57-68`) is gone with it: the client consumes the daemon's `entries` and `emptyProjects` as sent.
+
+This paragraph is derived from the client code. The app was not launched for this section.
+
+### 8.3 Still unimplemented, and therefore unclaimed
+
+| Flag | Why it stays unclaimed |
+| --- | --- |
+| `explicitEventSubscriptions` | neither `session.events.set_subscription.request` nor a pushed event exists |
+| `ownedSubscriptions` | subscription ids are echoed or socket-scoped; the daemon does not own or track subscriptions |
+| `directorySync` | no `sync` cursors on any fetch |
+| `providersSnapshot` | `get_providers_snapshot_request` still answers `unsupported_request` |
+| `daemonStatusRpc` | `daemon.get_status.request` still answers `unsupported_request`; the claim was removed in `422fd0873` |
+| `daemonDiagnostics` | no diagnostics payload exists |
+| `backgroundWorkspaces` | `includeBackground` is accepted and ignored |
+| `backgroundAgents` | `includeBackground` is accepted and ignored |
+
+Directory events (`project.update`, `agent_update`) and T1.3 are deferred because the daemon has no
+store to watch, so it cannot push the events a subscription would promise. Section 6 stays as written:
+its Phase 0 and Phase 1 items 1-5 are what this milestone delivered; item 6 and Phases 2-3 are
+untouched.
+
+### 8.4 Divergences the implementation confirmed
+
+1. `guidelines/03:350` lists `pong` among the server-push events. Upstream and the daemon treat it
+   as the correlated reply to a session `ping` (`messages.ts:3283-3287`, `:4293-4302`):
+   `PongMessageSchema` carries `requestId` and timings in `payload`, and the daemon sends it only
+   in answer to a `ping`. The only unsolicited `pong` is the envelope one (`messages.ts:8579`).
+2. `guidelines/09-storage-and-data-model.md` describes `projects.json` entries as
+   `{id,path,name,icon,createdAt}`. Upstream persists `PersistedProjectRecord` —
+   `projectId`, `rootPath`, `kind`, `displayName`, `projectKey`, `customName`,
+   `customIconRevision`, `createdAt`, `updatedAt`, `archivedAt` — as a bare array.
+   `paseo_model::project::Project` follows upstream; the object-wrapper registry is not read.
+3. `subscriptionId` is returned only when the request carries `subscribe`. That resolves open
+   decision 3 of the plan in favor of the echo: the client-assigned `legacy:<uuid>` is echoed,
+   and a request without `subscribe` receives no `subscriptionId` at all rather than a generated
+   one.
+
+### 8.5 Commits
+
+| Unit | Commit | Subject |
+| --- | --- | --- |
+| Harness prep | `8b466586c` | `test(daemon): share the socket harness between integration tests` |
+| T0.1 | `8b5f50ebf` | `fix(store): read the upstream project registry shape` |
+| T0.2 | `f0d37370b` | `fix(proto): emit project list entries in the wire descriptor shape` |
+| T0.4 | `422fd0873` | `fix(daemon): stop advertising RPCs that do not exist` |
+| T0.3 | `8a6a2147b` | `fix(proto): stop duplicating the status key in server_info` |
+| T0.5 | `91b45b095` | `fix(daemon): answer session-level pings with latency timings` |
+| T1.1 | `1fa831695` | `feat(daemon): answer fetch_agents_request with an empty snapshot` |
+| T1.2 | `b62a1e799` | `feat(daemon): serve the workspace directory and claim workspaceMultiplicity` |
+
+`8b466586c` carries `Harness::scratch_home` and `Harness::start_in`, which the registry
+fixtures need; the plan was written against an earlier revision of the same change.
+
+### 8.6 How this was proven
+
+| Unit | RED test |
+| --- | --- |
+| T0.1 | `tests/projects.rs::project_list_reads_the_upstream_registry_shape` |
+| T0.2 | the same integration test, extended with the descriptor assertions; plus `project::tests::maps_a_persisted_record_to_the_wire_descriptor` and `project::tests::a_project_without_a_custom_name_uses_its_display_name_and_writes_null` |
+| T0.3 | `tests/status.rs::server_info_status_tag_appears_once` |
+| T0.4 | `tests/features.rs::server_info_claims_only_implemented_rpcs` |
+| T0.5 | `tests/ping.rs::session_ping_is_answered_with_latency_timings`, `::session_ping_without_client_sent_at_omits_it`, `::envelope_ping_still_answers_a_bare_pong` |
+| T1.1 | `tests/directory.rs::fetch_agents_request_answers_an_empty_snapshot`, `::subscribe_requests_without_an_id_reuse_one_socket_scoped_id`, `::a_request_without_subscribe_gets_no_subscription_id` |
+| T1.2 | `tests/directory.rs::fetch_workspaces_request_answers_every_loaded_project_as_empty`, `::a_workspaces_request_without_subscribe_gets_no_subscription_id`, `::server_info_claims_workspace_multiplicity_only` |
+
+`cargo test --workspace --locked` passes 61 tests: 1 daemon lib, 6 `directory`, 1 `features`,
+13 `handshake`, 3 `ping`, 1 `projects`, 1 `status`, 6 `paseo-model`, 21 `paseo-proto` and
+8 `paseo-store`; `paseo-cli` and `xtask` carry none.
+
+No real-client acceptance is reported here. The observed CLI and probe output follows.
+
+### 8.7 Real-client acceptance (observed)
+
+Run against `b62a1e799` on 2026-11-27, with `target/debug/paseo.exe` built by
+`cargo build -p paseo-cli --locked`, on a fresh temporary home holding the 271-byte bare-array
+registry from section 4, through the logging proxy of doc 34 Appendix A. Client: the
+`upstream/main` worktree at `6d8938e26`, `node v24.22.1`.
+
+`paseo project ls --host 127.0.0.1:16871 --json` exited 0:
+
+```json
+[{"projectId":"prj_parity0001","name":"paseo-rustico","kind":"git","path":"H:/GitHub Projects/paseo-rustico"}]
+```
+
+The directory probe exited 0. The six public calls it drives:
+
+```text
+OK session.events.set_subscription.request {"requestId":"legacy:...","subscriptionId":"legacy:..."}
+OK project.list.request {"requestId":"9674c040-...","projects":[{"projectId":"prj_parity0001","projectDisplayName":"paseo-rustico","projectCustomName":null,"projectCustomIconRevision":null,"projectRootPath":"H:/GitHub Projects/paseo-rustico","projectKind":"git"}]}
+OK fetch_agents_request {"requestId":"460a9038-...","subscriptionId":"legacy:97285e38-...","entries":[],"pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}}
+OK fetch_workspaces_request {"requestId":"ee7793f7-...","subscriptionId":"legacy:45ecd12c-...","entries":[],"emptyProjects":[{"projectId":"prj_parity0001",...
+FAIL get_providers_snapshot_request unsupported_request
+FAIL get_daemon_config_request unsupported_request
+FAIL list_terminals_request unsupported_request
+```
+
+The first `OK` is resolved locally by the client while `ownedSubscriptions` is unclaimed (the
+harness caveat in section 3.2 still applies); the three `FAIL` lines are the M2 surfaces that
+doc 34 section 8 item 3 allows to stay unimplemented.
+
+`paseo daemon status` exited 1 with "Update the host to read daemon status". The client gates
+that call on `features.daemonStatusRpc` (`client/src/daemon-client.ts:6164-6166`), which is now
+correctly absent, so it sends no frame at all instead of receiving `unsupported_request`.
+
+Proxy log over 20 frames and three connections:
+
+- `fetch_workspaces_request` is a real client frame and received a real
+  `fetch_workspaces_response`. It was not rewritten to `fetch_agents_request` with
+  `scope:"active"`, which is the observable effect of claiming `workspaceMultiplicity`.
+- `unsupported_request` appears 3 times, answering exactly `get_providers_snapshot_request`,
+  `get_daemon_config_request` and `list_terminals_request`.
+- `daemon.get_status.request` appears 0 times.
+- Each `server_info` frame contains exactly one `"status":"server_info"`, and `features` is
+  `{"projectList":true,"workspaceMultiplicity":true}`.
+- No `Message validation failed`, `ZodError` or other client-side validation error appeared in
+  the probe, the CLI or the proxy log.
+- The full response frames are:
+
+```json
+{"type":"session","message":{"type":"project.list.response","payload":{"requestId":"d767eead-...","projects":[{"projectId":"prj_parity0001","projectDisplayName":"paseo-rustico","projectCustomName":null,"projectCustomIconRevision":null,"projectRootPath":"H:/GitHub Projects/paseo-rustico","projectKind":"git"}]}}}
+{"type":"session","message":{"type":"fetch_agents_response","payload":{"requestId":"460a9038-...","subscriptionId":"legacy:97285e38-...","entries":[],"pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}}}}
+{"type":"session","message":{"type":"fetch_workspaces_response","payload":{"requestId":"ee7793f7-...","subscriptionId":"legacy:45ecd12c-...","entries":[],"emptyProjects":[{"projectId":"prj_parity0001","projectDisplayName":"paseo-rustico","projectCustomName":null,"projectCustomIconRevision":null,"projectRootPath":"H:/GitHub Projects/paseo-rustico","projectKind":"git"}],"pageInfo":{"nextCursor":null,"prevCursor":null,"hasMore":false}}}}
+```
+
+A second daemon instance was used to close the latency requirement with the real client:
+`client.ping()` returned `{"requestId":"ping-...","clientSentAt":1795834285087,"serverReceivedAt":1795834285090,"serverSentAt":1795834285090,"rttMs":3}`
+and passed the client's own schema; a raw envelope `{"type":"ping"}` still answered
+`{"type":"pong"}` with no `message` and no `payload`.
+
+Definition of done, doc 34 section 8: all eight items pass. `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings` (also with a fresh target
+directory) and `cargo test --workspace --locked` (61 tests, 0 failed) are green; the real CLI and
+the probe report no validation error for any implemented type.
+
+

@@ -26,7 +26,9 @@ use crate::agents::{
 };
 use crate::attention::AgentAttentionRequiredMessage;
 use crate::checkout::{
-    CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutStatusRequest, CheckoutStatusResponse,
+    CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutDiffUpdate, CheckoutStatusRequest,
+    CheckoutStatusResponse, SubscribeCheckoutDiffRequest, SubscribeCheckoutDiffResponse,
+    UnsubscribeCheckoutDiffRequest,
 };
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
@@ -226,6 +228,18 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CheckoutDiffGetRequest`].
     #[serde(rename = "checkout.diff.get.response")]
     CheckoutDiffGetResponse(Box<CheckoutDiffGetResponse>),
+    /// Watch one comparison and receive it again whenever it changes.
+    #[serde(rename = "subscribe_checkout_diff_request")]
+    SubscribeCheckoutDiffRequest(Box<SubscribeCheckoutDiffRequest>),
+    /// The answer to a subscribe request.
+    #[serde(rename = "subscribe_checkout_diff_response")]
+    SubscribeCheckoutDiffResponse(Box<SubscribeCheckoutDiffResponse>),
+    /// Release a diff stream. It carries no request id, so nothing answers it.
+    #[serde(rename = "unsubscribe_checkout_diff_request")]
+    UnsubscribeCheckoutDiffRequest(UnsubscribeCheckoutDiffRequest),
+    /// A diff stream's payload changed.
+    #[serde(rename = "checkout_diff_update")]
+    CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
 }
 
 impl KnownMessage {
@@ -285,6 +299,10 @@ impl KnownMessage {
         "checkout_status_response",
         "checkout.diff.get.request",
         "checkout.diff.get.response",
+        "subscribe_checkout_diff_request",
+        "subscribe_checkout_diff_response",
+        "unsubscribe_checkout_diff_request",
+        "checkout_diff_update",
     ];
 }
 
@@ -402,6 +420,14 @@ impl SessionMessage {
                 KnownMessage::CheckoutStatusResponse(_) => "checkout_status_response",
                 KnownMessage::CheckoutDiffGetRequest(_) => "checkout.diff.get.request",
                 KnownMessage::CheckoutDiffGetResponse(_) => "checkout.diff.get.response",
+                KnownMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
+                KnownMessage::SubscribeCheckoutDiffResponse(_) => {
+                    "subscribe_checkout_diff_response"
+                }
+                KnownMessage::UnsubscribeCheckoutDiffRequest(_) => {
+                    "unsubscribe_checkout_diff_request"
+                }
+                KnownMessage::CheckoutDiffUpdate(_) => "checkout_diff_update",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -498,6 +524,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::CheckoutDiffGetRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,

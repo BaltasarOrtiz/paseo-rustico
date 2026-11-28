@@ -270,9 +270,19 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     let mut subscriptions = SocketState::default();
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut diff_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
+    diff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = diff_ticker.tick(), if !subscriptions.checkout_diffs.is_empty() => {
+                // git's state lives outside this daemon, so a watched comparison is recomputed
+                // rather than watched on disk.
+                let updates = diff_updates(&state, &mut subscriptions.checkout_diffs).await;
+                if !send_all(socket, updates).await {
+                    break;
+                }
+            }
             _ = stream_ticker.tick(), if !subscriptions.timelines.is_empty() => {
                 // Claude Code appends to the transcript from outside this daemon.
                 let updates = stream_updates(&state, &mut subscriptions.timelines).await;
@@ -350,6 +360,18 @@ struct SocketState {
     directory: Option<AgentSubscription>,
     /// Set by `agent.timeline.set_subscription.request`, keyed by agent id.
     timelines: HashMap<String, WatchedTimeline>,
+    /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
+    checkout_diffs: HashMap<String, WatchedDiff>,
+}
+
+/// One diff stream a socket watches, and the payload it was last sent for it.
+struct WatchedDiff {
+    /// The directory the app asked about.
+    cwd: String,
+    /// What to compare.
+    compare: paseo_proto::checkout::CheckoutDiffCompare,
+    /// The payload it already has, so an unchanged comparison pushes nothing.
+    last: String,
 }
 
 /// Where a socket stands in one agent's timeline.
@@ -523,7 +545,7 @@ async fn handle_text(
                 }
                 _ => {}
             }
-            match dispatch(state, &frame.message, subscription_id).await {
+            match dispatch(state, &frame.message, subscription_id, subscriptions).await {
                 Some(response) => send(socket, &response.into()).await,
                 None => true,
             }
@@ -552,6 +574,7 @@ async fn dispatch(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
     subscription_id: &str,
+    subscriptions: &mut SocketState,
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
@@ -632,6 +655,17 @@ async fn dispatch(
         }
         SessionMessage::Known(KnownMessage::CheckoutDiffGetRequest(request)) => {
             Some(checkout::diff(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
+            Some(subscribe_checkout_diff(state, request, subscriptions).await)
+        }
+        SessionMessage::Known(KnownMessage::UnsubscribeCheckoutDiffRequest(request)) => {
+            // Its type ends in `_request` but it carries no id, so nothing answers it: releasing a
+            // stream is fire-and-forget, and an unknown id is not an error either.
+            subscriptions
+                .checkout_diffs
+                .remove(&request.subscription_id);
+            None
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
         other => unanswered(other),
@@ -1367,6 +1401,83 @@ async fn close(socket: &mut WebSocket, code: CloseCode, reason: &'static str) {
         reason: reason.into(),
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+/// Registers a diff stream for this socket and answers with its first payload.
+///
+/// The id is the app's when it sent one: this daemon owns no subscriptions, so an id it invents would
+/// only be worth reusing. The payload the answer carries is also the baseline, so the next tick cannot
+/// repeat what the answer already said.
+async fn subscribe_checkout_diff(
+    state: &Arc<DaemonState>,
+    request: &paseo_proto::checkout::SubscribeCheckoutDiffRequest,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let subscription_id = request
+        .subscription_id
+        .clone()
+        .unwrap_or_else(|| format!("diff-{}", uuid::Uuid::new_v4()));
+    let (files, error, too_large) =
+        checkout::comparison(state, &request.cwd, &request.compare).await;
+    let payload = paseo_proto::checkout::CheckoutDiffSubscriptionPayload {
+        subscription_id: subscription_id.clone(),
+        cwd: request.cwd.clone(),
+        files,
+        error,
+        diff_too_large: too_large,
+        request_id: Some(request.request_id.clone()),
+    };
+    subscriptions.checkout_diffs.insert(
+        subscription_id,
+        WatchedDiff {
+            cwd: request.cwd.clone(),
+            compare: request.compare.clone(),
+            last: diff_digest(&payload),
+        },
+    );
+    SessionMessage::Known(KnownMessage::SubscribeCheckoutDiffResponse(Box::new(
+        paseo_proto::checkout::SubscribeCheckoutDiffResponse { payload },
+    )))
+}
+
+/// What a payload says about the comparison, with the request id left out: two payloads with the same
+/// digest describe the same change.
+fn diff_digest(payload: &paseo_proto::checkout::CheckoutDiffSubscriptionPayload) -> String {
+    serde_json::json!({
+        "files": payload.files,
+        "error": payload.error,
+        "diffTooLarge": payload.diff_too_large,
+    })
+    .to_string()
+}
+
+/// The updates a tick earns: one per stream whose comparison changed since that socket last heard.
+async fn diff_updates(
+    state: &Arc<DaemonState>,
+    watched: &mut HashMap<String, WatchedDiff>,
+) -> Vec<SessionMessage> {
+    let mut messages = Vec::new();
+    for (subscription_id, stream) in watched.iter_mut() {
+        let (files, error, too_large) =
+            checkout::comparison(state, &stream.cwd, &stream.compare).await;
+        let payload = paseo_proto::checkout::CheckoutDiffSubscriptionPayload {
+            subscription_id: subscription_id.clone(),
+            cwd: stream.cwd.clone(),
+            files,
+            error,
+            diff_too_large: too_large,
+            request_id: None,
+        };
+        let digest = diff_digest(&payload);
+        if digest == stream.last {
+            continue;
+        }
+        stream.last = digest;
+        messages.push(SessionMessage::Known(KnownMessage::CheckoutDiffUpdate(
+            Box::new(paseo_proto::checkout::CheckoutDiffUpdate { payload }),
+        )));
+    }
+    messages
 }
 
 #[cfg(test)]

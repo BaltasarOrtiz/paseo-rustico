@@ -763,3 +763,149 @@ mod tests {
         assert_eq!(value["payload"]["diffTooLarge"], json!(true));
     }
 }
+
+/// `subscribe_checkout_diff_request`: watch one comparison and receive it again whenever it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeCheckoutDiffRequest {
+    /// Correlates the response.
+    pub request_id: String,
+    /// The id the app wants the stream under. Generated when absent, because this daemon owns no
+    /// subscriptions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// The working directory the app asks about.
+    pub cwd: String,
+    /// What to compare.
+    pub compare: CheckoutDiffCompare,
+}
+
+/// `subscribe_checkout_diff_response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeCheckoutDiffResponse {
+    /// The answer, which is the first payload of the stream.
+    pub payload: CheckoutDiffSubscriptionPayload,
+}
+
+/// The body of a `subscribe_checkout_diff_response` and of every update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutDiffSubscriptionPayload {
+    /// The id every update of this stream carries.
+    pub subscription_id: String,
+    /// The directory the app asked about, echoed.
+    pub cwd: String,
+    /// The files the comparison found, in git's order.
+    #[serde(default)]
+    pub files: Vec<ParsedDiffFile>,
+    /// Why the diff could not be produced, `null` on success.
+    pub error: Option<CheckoutError>,
+    /// Set when the total cap stopped the walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_too_large: Option<bool>,
+    /// Echo of the request id, written only on the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// `unsubscribe_checkout_diff_request`: release a stream.
+///
+/// It carries no request id, so nothing answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeCheckoutDiffRequest {
+    /// The stream to release.
+    pub subscription_id: String,
+}
+
+/// `checkout_diff_update`: the stream's payload changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutDiffUpdate {
+    /// The changed payload.
+    pub payload: CheckoutDiffSubscriptionPayload,
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    fn one_file() -> Vec<ParsedDiffFile> {
+        vec![ParsedDiffFile {
+            path: "a.txt".to_string(),
+            old_path: None,
+            is_new: false,
+            is_deleted: false,
+            additions: 1,
+            deletions: 0,
+            hunks: Vec::new(),
+            status: DiffFileStatus::Ok,
+        }]
+    }
+
+    #[test]
+    fn the_subscribe_request_round_trips_without_a_subscription_id() {
+        let request = SubscribeCheckoutDiffRequest {
+            request_id: "r1".to_string(),
+            subscription_id: None,
+            cwd: "/repo".to_string(),
+            compare: CheckoutDiffCompare {
+                mode: CheckoutDiffMode::Uncommitted,
+                base_ref: None,
+                ignore_whitespace: None,
+            },
+        };
+        let wire = serde_json::to_value(&request).expect("serialises");
+        assert!(wire.get("subscriptionId").is_none(), "wire = {wire}");
+        assert_eq!(
+            serde_json::from_value::<SubscribeCheckoutDiffRequest>(wire).expect("reads"),
+            request
+        );
+    }
+
+    #[test]
+    fn the_answer_carries_the_subscription_id_and_the_request_id() {
+        let response = SubscribeCheckoutDiffResponse {
+            payload: CheckoutDiffSubscriptionPayload {
+                subscription_id: "diff-1".to_string(),
+                cwd: "/repo".to_string(),
+                files: one_file(),
+                error: None,
+                diff_too_large: None,
+                request_id: Some("r1".to_string()),
+            },
+        };
+        let wire = serde_json::to_value(&response).expect("serialises");
+        assert_eq!(wire["payload"]["subscriptionId"], "diff-1");
+        assert_eq!(wire["payload"]["requestId"], "r1");
+        assert!(
+            wire["payload"].get("diffTooLarge").is_none(),
+            "wire = {wire}"
+        );
+    }
+
+    #[test]
+    fn an_update_carries_no_request_id() {
+        let update = CheckoutDiffUpdate {
+            payload: CheckoutDiffSubscriptionPayload {
+                subscription_id: "diff-1".to_string(),
+                cwd: "/repo".to_string(),
+                files: one_file(),
+                error: None,
+                diff_too_large: None,
+                request_id: None,
+            },
+        };
+        let wire = serde_json::to_value(&update).expect("serialises");
+        assert!(wire["payload"].get("requestId").is_none(), "wire = {wire}");
+        assert_eq!(wire["payload"]["subscriptionId"], "diff-1");
+    }
+
+    #[test]
+    fn the_unsubscribe_request_is_just_an_id() {
+        let request = UnsubscribeCheckoutDiffRequest {
+            subscription_id: "diff-1".to_string(),
+        };
+        let wire = serde_json::to_value(&request).expect("serialises");
+        assert_eq!(wire, serde_json::json!({ "subscriptionId": "diff-1" }),);
+    }
+}

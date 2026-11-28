@@ -12,8 +12,8 @@ use std::path::Path;
 
 use paseo_model::workspace::Workspace;
 use paseo_proto::checkout::{
-    CheckoutDiffGetPayload, CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutDiffMode,
-    CheckoutError, CheckoutErrorCode, CheckoutStatusGit, CheckoutStatusNotGit,
+    CheckoutDiffCompare, CheckoutDiffGetPayload, CheckoutDiffGetRequest, CheckoutDiffGetResponse,
+    CheckoutDiffMode, CheckoutError, CheckoutErrorCode, CheckoutStatusGit, CheckoutStatusNotGit,
     CheckoutStatusPayload, CheckoutStatusRequest, CheckoutStatusResponse, ParsedDiffFile,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
@@ -92,29 +92,39 @@ fn not_git(request: &CheckoutStatusRequest) -> CheckoutStatusPayload {
 
 /// Answers one `checkout.diff.get.request`.
 pub async fn diff(state: &DaemonState, request: &CheckoutDiffGetRequest) -> SessionMessage {
-    // The runner keeps the whole patch at the total cap, so a generated directory cannot make the
-    // daemon buffer whatever it holds.
-    let git = Git::default().with_stdout_limit(patch::TOTAL_CAP);
-    let workspaces = state.workspaces.read().await.clone();
-    let payload = match diff_files(&git, &workspaces, request).await {
-        Ok((files, too_large)) => diff_payload(request, files, None, too_large),
-        // Every failure is the payload's own field, never an `rpc_error`.
-        Err(error) => diff_payload(request, Vec::new(), Some(error), None),
-    };
+    let (files, error, too_large) = comparison(state, &request.cwd, &request.compare).await;
+    let payload = diff_payload(request, files, error, too_large);
     SessionMessage::Known(KnownMessage::CheckoutDiffGetResponse(Box::new(
         CheckoutDiffGetResponse { payload },
     )))
 }
 
 /// Walks the comparison and returns its files, plus whether a cap cut the answer short.
+pub async fn comparison(
+    state: &DaemonState,
+    cwd: &str,
+    compare: &CheckoutDiffCompare,
+) -> (Vec<ParsedDiffFile>, Option<CheckoutError>, Option<bool>) {
+    // The runner keeps the whole patch at the total cap, so a generated directory cannot make the
+    // daemon buffer whatever it holds.
+    let git = Git::default().with_stdout_limit(patch::TOTAL_CAP);
+    let workspaces = state.workspaces.read().await.clone();
+    match diff_files(&git, &workspaces, cwd, compare).await {
+        Ok((files, too_large)) => (files, None, too_large),
+        // Every failure is the payload's own field, never an `rpc_error`.
+        Err(error) => (Vec::new(), Some(error), None),
+    }
+}
+
 async fn diff_files(
     git: &Git,
     workspaces: &[Workspace],
-    request: &CheckoutDiffGetRequest,
+    cwd: &str,
+    compare: &CheckoutDiffCompare,
 ) -> Result<(Vec<ParsedDiffFile>, Option<bool>), CheckoutError> {
-    let anchor = anchor(workspaces, &request.cwd).map_err(unknown)?;
-    let ignore_whitespace = request.compare.ignore_whitespace.unwrap_or(false);
-    let target = comparison_target(git, &anchor, request).await?;
+    let anchor = anchor(workspaces, cwd).map_err(unknown)?;
+    let ignore_whitespace = compare.ignore_whitespace.unwrap_or(false);
+    let target = comparison_target(git, &anchor, compare).await?;
     let patch = match git
         .diff(&anchor.cwd, target.as_deref(), ignore_whitespace)
         .await
@@ -130,14 +140,13 @@ async fn diff_files(
 async fn comparison_target(
     git: &Git,
     anchor: &Anchor,
-    request: &CheckoutDiffGetRequest,
+    compare: &CheckoutDiffCompare,
 ) -> Result<Option<String>, CheckoutError> {
-    match request.compare.mode {
+    match compare.mode {
         // The panel's default view: index and working tree against the last commit.
         CheckoutDiffMode::Uncommitted => Ok(Some("HEAD".to_string())),
         CheckoutDiffMode::Base => {
-            let base = request
-                .compare
+            let base = compare
                 .base_ref
                 .clone()
                 .or_else(|| anchor.base_branch.clone());

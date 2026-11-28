@@ -779,9 +779,13 @@ the conditional `relayProtectedSecurity` (`crates/paseo-daemon/src/state.rs:86-9
    (`workspace-directory.ts:420-450`).
 6. `page.limit: 0` is accepted and yields an empty page with `hasMore: true`; upstream's schema
    requires a positive integer, so a client never sends it.
-7. `agent_update` is still not pushed. Only a `fetch_agents_request` with `subscribe: {}` could
-   receive one, and the daemon emits none, so the directory refreshes on reconnect only and T1.3
-   stays deferred.
+7. `agent_update` is pushed, fed by a poll. A 1 s poller re-reads the agent store and announces
+   each changed record; a socket that sent a subscribing `fetch_agents_request` receives
+   `upsert` (listed) or `remove` (it stopped being listed; never for an agent it was not shown).
+   The payload omits the optional `generation`/`seq` because there is no change log to resume
+   from (`messages.ts:4643-4662`). A record that fails to parse never counts as a deletion. A
+   socket that falls 256 events behind misses events until it reconnects. Workspace and project
+   changes are not polled, and T1.3 (`session.events.set_subscription`) stays deferred.
 
 #### Acceptance (observed)
 

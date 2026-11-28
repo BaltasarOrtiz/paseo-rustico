@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use paseo_proto::agents::{
-    AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot, CheckoutLite,
-    FetchAgentsRequest, FetchAgentsResponse, ProjectPlacement,
+    AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot,
+    AgentUpdateMessage, CheckoutLite, FetchAgentsRequest, FetchAgentsResponse, ProjectPlacement,
 };
 use paseo_proto::daemon::{
     BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
@@ -44,6 +44,7 @@ use paseo_model::project::{PersistedProjectKind, Project};
 use paseo_model::workspace::{Workspace, WorkspaceBucket};
 
 use crate::state::DaemonState;
+use tokio::sync::broadcast::error::RecvError;
 
 /// How the handshake ended when it did not succeed.
 enum HandshakeFailure {
@@ -176,9 +177,29 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     let mut ticker = tokio::time::interval(Duration::from_millis(LIVENESS_PING_MS));
     let mut awaiting_pong = false;
     let mut misses: u32 = 0;
+    // Subscribed before the first request, so a change that lands between a snapshot and the
+    // subscription is replayed rather than lost.
+    let mut changes = state.agent_changes.subscribe();
+    let mut agent_subscription: Option<AgentSubscription> = None;
 
     loop {
         tokio::select! {
+            change = changes.recv() => match change {
+                Ok(change) => {
+                    if let Some(subscription) = &agent_subscription {
+                        if let Some(update) = agent_update(&state, &change, subscription).await {
+                            if !send(socket, &update.into()).await {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    // Directory refreshes on the next reconnect; a resync needs a change log.
+                    tracing::warn!(skipped, "a socket fell behind the agent changes");
+                }
+                Err(RecvError::Closed) => break,
+            },
             _ = ticker.tick() => {
                 if awaiting_pong {
                     misses += 1;
@@ -210,7 +231,15 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
 
                 match message {
                     Message::Text(text) => {
-                        if !handle_text(socket, &state, &subscription_id, text.as_str()).await {
+                        if !handle_text(
+                            socket,
+                            &state,
+                            &subscription_id,
+                            &mut agent_subscription,
+                            text.as_str(),
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -234,6 +263,7 @@ async fn handle_text(
     socket: &mut WebSocket,
     state: &Arc<DaemonState>,
     subscription_id: &str,
+    agent_subscription: &mut Option<AgentSubscription>,
     text: &str,
 ) -> bool {
     let frame = match InboundFrame::from_json(text) {
@@ -254,6 +284,15 @@ async fn handle_text(
             true
         }
         InboundFrame::Session(frame) => {
+            if let SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) = &frame.message
+            {
+                // The latest subscribing fetch decides what this socket is pushed.
+                if let Some(subscription) =
+                    AgentSubscription::from_request(request, subscription_id)
+                {
+                    *agent_subscription = Some(subscription);
+                }
+            }
             match dispatch(state, &frame.message, subscription_id).await {
                 Some(response) => send(socket, &response.into()).await,
                 None => true,
@@ -413,19 +452,97 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
     ))
 }
 
+/// What a socket asked to be pushed when it sent a subscribing `fetch_agents_request`.
+struct AgentSubscription {
+    /// The id echoed on every pushed event.
+    id: String,
+    /// Whether background agents are in scope, as the subscribing request set it.
+    include_background: bool,
+}
+
+impl AgentSubscription {
+    /// `None` unless the request subscribes. An absent client id falls back to the socket's.
+    fn from_request(request: &FetchAgentsRequest, socket_subscription_id: &str) -> Option<Self> {
+        let subscribe = request.subscribe.as_ref()?;
+        Some(Self {
+            id: subscribe
+                .subscription_id
+                .clone()
+                .unwrap_or_else(|| socket_subscription_id.to_string()),
+            include_background: request.include_background == Some(true),
+        })
+    }
+}
+
+/// The directory entry for one stored agent, or `None` when the directory does not list it.
+///
+/// Hidden and unresolvable agents never reach the directory.
+fn directory_entry(
+    agent: &StoredAgent,
+    workspaces: &[Workspace],
+    projects: &[Project],
+    include_background: bool,
+) -> Option<AgentDirectoryEntry> {
+    if agent.internal || agent.archived_at.is_some() {
+        return None;
+    }
+    let workspace_id = agent.workspace_id.as_ref()?;
+    let workspace = workspaces
+        .iter()
+        .find(|workspace| &workspace.workspace_id == workspace_id)?;
+    // Effective background includes the workspace's own flag.
+    if !include_background && (agent.background || workspace.background) {
+        return None;
+    }
+    let project = projects
+        .iter()
+        .find(|project| project.project_id == workspace.project_id)?;
+    Some(AgentDirectoryEntry {
+        agent: agent_snapshot(agent),
+        project: project_placement(workspace, project),
+    })
+}
+
+/// The `agent_update` that brings a subscriber up to date on one agent: an upsert while the
+/// directory lists it, a remove when it stopped being listed, and nothing for an agent the
+/// subscriber was never shown.
+async fn agent_update(
+    state: &DaemonState,
+    change: &crate::state::AgentChanged,
+    subscription: &AgentSubscription,
+) -> Option<SessionMessage> {
+    let projects = state.projects.read().await.clone();
+    let workspaces = state.workspaces.read().await.clone();
+    let agents = state.agents.read().await;
+    let scope = subscription.include_background;
+
+    let entry = agents
+        .iter()
+        .find(|agent| agent.id == change.id)
+        .and_then(|agent| directory_entry(agent, &workspaces, &projects, scope));
+    let was_listed = change
+        .before
+        .as_deref()
+        .is_some_and(|before| directory_entry(before, &workspaces, &projects, scope).is_some());
+
+    let update = match entry {
+        Some(entry) => AgentUpdateMessage::upsert(Some(subscription.id.clone()), entry),
+        None if was_listed => {
+            AgentUpdateMessage::remove(Some(subscription.id.clone()), change.id.clone())
+        }
+        None => return None,
+    };
+    Some(SessionMessage::Known(KnownMessage::AgentUpdate(update)))
+}
+
 /// Builds the agent directory for one `fetch_agents_request`.
 async fn agents_response(
     state: &DaemonState,
     request: &FetchAgentsRequest,
     subscription_id: &str,
 ) -> SessionMessage {
-    // Same subscription rule as the workspace directory: only when the request subscribes.
-    let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
-        subscribe
-            .subscription_id
-            .clone()
-            .unwrap_or_else(|| subscription_id.to_string())
-    });
+    let reply_subscription = AgentSubscription::from_request(request, subscription_id)
+        .map(|subscription| subscription.id);
     let include_background = request.include_background == Some(true);
     let limit = request
         .page
@@ -438,28 +555,9 @@ async fn agents_response(
     let workspaces = state.workspaces.read().await.clone();
     let agents = state.agents.read().await.clone();
 
-    // Hidden and unresolvable agents never reach the directory.
     let mut entries: Vec<AgentDirectoryEntry> = agents
         .iter()
-        .filter(|agent| !agent.internal)
-        .filter(|agent| agent.archived_at.is_none())
-        .filter_map(|agent| {
-            let workspace_id = agent.workspace_id.as_ref()?;
-            let workspace = workspaces
-                .iter()
-                .find(|workspace| &workspace.workspace_id == workspace_id)?;
-            // Effective background includes the workspace's own flag.
-            if !include_background && (agent.background || workspace.background) {
-                return None;
-            }
-            let project = projects
-                .iter()
-                .find(|project| project.project_id == workspace.project_id)?;
-            Some(AgentDirectoryEntry {
-                agent: agent_snapshot(agent),
-                project: project_placement(workspace, project),
-            })
-        })
+        .filter_map(|agent| directory_entry(agent, &workspaces, &projects, include_background))
         .collect();
 
     // Newest first; the id breaks ties deterministically.

@@ -227,6 +227,67 @@ pub struct AgentDirectoryEntry {
     pub project: ProjectPlacement,
 }
 
+/// `agent_update`: one live change to the agent directory.
+///
+/// `generation` and `seq` are optional upstream and are omitted here: this daemon keeps no
+/// change log a client could resume from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentUpdateMessage {
+    /// The change.
+    pub payload: AgentUpdatePayload,
+}
+
+/// The body of an `agent_update`, discriminated by `kind`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentUpdatePayload {
+    /// An agent appeared or changed.
+    #[serde(rename_all = "camelCase")]
+    Upsert {
+        /// The subscription this event belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+        /// The agent after the change.
+        agent: Box<AgentSnapshot>,
+        /// Where it lives.
+        project: ProjectPlacement,
+    },
+    /// An agent left the directory.
+    #[serde(rename_all = "camelCase")]
+    Remove {
+        /// The subscription this event belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
+        /// The agent that left.
+        agent_id: String,
+    },
+}
+
+impl AgentUpdateMessage {
+    /// An agent appeared or changed.
+    #[must_use]
+    pub fn upsert(subscription_id: Option<String>, entry: AgentDirectoryEntry) -> Self {
+        Self {
+            payload: AgentUpdatePayload::Upsert {
+                subscription_id,
+                agent: Box::new(entry.agent),
+                project: entry.project,
+            },
+        }
+    }
+
+    /// An agent left the directory.
+    #[must_use]
+    pub fn remove(subscription_id: Option<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            payload: AgentUpdatePayload::Remove {
+                subscription_id,
+                agent_id: agent_id.into(),
+            },
+        }
+    }
+}
+
 /// `fetch_agents_response`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FetchAgentsResponse {

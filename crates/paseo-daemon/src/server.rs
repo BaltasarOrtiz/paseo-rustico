@@ -14,7 +14,10 @@ use paseo_model::workspace::Workspace;
 use paseo_proto::status::StatusPayload;
 use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
 
-use crate::state::DaemonState;
+use crate::state::{AgentChanged, DaemonState};
+
+/// How often the agent store is re-read for changes made by other processes.
+const AGENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 use crate::ws;
 
 /// How to start a daemon.
@@ -65,6 +68,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     load_projects(&state).await;
     load_workspaces(&state).await;
     load_agents(&state).await;
+    let _poller = spawn_agent_poller(state.clone());
 
     let record = PidRecord {
         pid: std::process::id(),
@@ -138,13 +142,29 @@ async fn load_workspaces(state: &Arc<DaemonState>) {
 }
 
 async fn load_agents(state: &Arc<DaemonState>) {
-    let root = state.home.agents_path();
-    let mut agents = Vec::new();
+    let agents = read_agents(&state.home.agents_path(), true).agents;
+    tracing::info!(count = agents.len(), "agents loaded");
+    *state.agents.write().await = agents;
+}
 
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        // A missing store is an empty list, not an error.
-        *state.agents.write().await = agents;
-        return;
+/// What one pass over the agent store found.
+struct AgentScan {
+    /// Every record that parsed, sorted by id.
+    agents: Vec<StoredAgent>,
+    /// Whether any record was skipped. A skipped record is not a deleted one.
+    skipped_any: bool,
+}
+
+fn read_agents(root: &std::path::Path, warn_on_skip: bool) -> AgentScan {
+    let mut agents = Vec::new();
+    let mut skipped_any = false;
+
+    // A missing store is an empty list, not an error.
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return AgentScan {
+            agents,
+            skipped_any,
+        };
     };
 
     // One level of project directories plus the legacy flat files at the root.
@@ -155,32 +175,117 @@ async fn load_agents(state: &Arc<DaemonState>) {
                 for file in files.flatten() {
                     let file_path = file.path();
                     if is_json_file(&file_path) {
-                        load_agent_file(&file_path, &mut agents);
+                        skipped_any |= !load_agent_file(&file_path, &mut agents, warn_on_skip);
                     }
                 }
             }
         } else if is_json_file(&path) {
-            load_agent_file(&path, &mut agents);
+            skipped_any |= !load_agent_file(&path, &mut agents, warn_on_skip);
         }
     }
 
     agents.sort_by(|left, right| left.id.cmp(&right.id));
-    tracing::info!(count = agents.len(), "agents loaded");
-    *state.agents.write().await = agents;
+    AgentScan {
+        agents,
+        skipped_any,
+    }
 }
 
-fn load_agent_file(path: &std::path::Path, agents: &mut Vec<StoredAgent>) {
+/// Re-reads the agent store, publishes the result and announces what changed.
+///
+/// Records are written by other processes, so a half-written file can fail to parse for one
+/// pass. An unreadable record therefore never counts as a removal: an agent leaves only after
+/// a pass that skipped nothing.
+async fn refresh_agents(state: &Arc<DaemonState>) {
+    let root = state.home.agents_path();
+    let Ok(scan) = tokio::task::spawn_blocking(move || read_agents(&root, false)).await else {
+        return;
+    };
+
+    let mut current = state.agents.write().await;
+    let mut changed: Vec<AgentChanged> = Vec::new();
+    let mut next = scan.agents;
+
+    for agent in &next {
+        let before = current.iter().find(|known| known.id == agent.id);
+        if before != Some(agent) {
+            changed.push(AgentChanged {
+                id: agent.id.clone(),
+                before: before.cloned().map(Box::new),
+            });
+        }
+    }
+    for known in current.iter() {
+        if next.iter().any(|agent| agent.id == known.id) {
+            continue;
+        }
+        if scan.skipped_any {
+            // Keep the last good copy until a clean pass proves the record is gone.
+            next.push(known.clone());
+        } else {
+            changed.push(AgentChanged {
+                id: known.id.clone(),
+                before: Some(Box::new(known.clone())),
+            });
+        }
+    }
+    next.sort_by(|left, right| left.id.cmp(&right.id));
+
+    if changed.is_empty() {
+        return;
+    }
+    *current = next;
+    drop(current);
+
+    for change in changed {
+        // No receiver is fine: nobody is connected.
+        let _ = state.agent_changes.send(change);
+    }
+}
+
+/// Stops the poller when the daemon stops serving.
+struct PollerGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for PollerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_agent_poller(state: Arc<DaemonState>) -> PollerGuard {
+    PollerGuard(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(AGENT_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first tick fires at once, and the store was just loaded.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            refresh_agents(&state).await;
+        }
+    }))
+}
+
+/// Reads one record into `agents`. Returns `false` when the record was skipped.
+fn load_agent_file(path: &std::path::Path, agents: &mut Vec<StoredAgent>, warn: bool) -> bool {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "skipping an unreadable agent record");
-            return;
+            if warn {
+                tracing::warn!(%error, path = %path.display(), "skipping an unreadable agent record");
+            }
+            return false;
         }
     };
     match serde_json::from_str::<StoredAgent>(&raw) {
-        Ok(agent) => agents.push(agent),
+        Ok(agent) => {
+            agents.push(agent);
+            true
+        }
         Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "skipping an invalid agent record");
+            if warn {
+                tracing::warn!(%error, path = %path.display(), "skipping an invalid agent record");
+            }
+            false
         }
     }
 }

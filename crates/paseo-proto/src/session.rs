@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agents::{FetchAgentsRequest, FetchAgentsResponse};
+use crate::agents::{AgentUpdateMessage, FetchAgentsRequest, FetchAgentsResponse};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -63,6 +63,9 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchAgentsRequest`].
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse(FetchAgentsResponse),
+    /// A live change to the agent directory, pushed to subscribed sockets.
+    #[serde(rename = "agent_update")]
+    AgentUpdate(AgentUpdateMessage),
     /// Fetch the workspace directory.
     #[serde(rename = "fetch_workspaces_request")]
     FetchWorkspacesRequest(FetchWorkspacesRequest),
@@ -100,6 +103,7 @@ impl KnownMessage {
         "pong",
         "fetch_agents_request",
         "fetch_agents_response",
+        "agent_update",
         "fetch_workspaces_request",
         "fetch_workspaces_response",
         "list_terminals_request",
@@ -175,6 +179,7 @@ impl SessionMessage {
                 KnownMessage::Pong(_) => "pong",
                 KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",
                 KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
+                KnownMessage::AgentUpdate(_) => "agent_update",
                 KnownMessage::FetchWorkspacesRequest(_) => "fetch_workspaces_request",
                 KnownMessage::FetchWorkspacesResponse(_) => "fetch_workspaces_response",
                 KnownMessage::ListTerminalsRequest(_) => "list_terminals_request",

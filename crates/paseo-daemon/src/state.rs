@@ -9,7 +9,20 @@ use paseo_proto::status::{
     Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
 };
 use paseo_store::{DaemonConfig, PaseoHome};
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
+
+/// How many unread agent changes a socket may fall behind before it starts missing some.
+const AGENT_CHANGE_BACKLOG: usize = 256;
+
+/// One agent whose stored record was added, changed or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChanged {
+    /// The agent's id.
+    pub id: String,
+    /// The record before the change, `None` for a new agent. A subscriber needs it to tell an
+    /// agent it was shown from one the directory never listed.
+    pub before: Option<Box<StoredAgent>>,
+}
 
 /// Everything a request handler may read.
 pub struct DaemonState {
@@ -31,6 +44,9 @@ pub struct DaemonState {
     pub workspaces: RwLock<Vec<Workspace>>,
     /// Stored agents, loaded from the per-agent record directory.
     pub agents: RwLock<Vec<StoredAgent>>,
+    /// Announces each agent whose stored record changed. A socket turns it into an
+    /// `agent_update` against the state as it stands when the event arrives.
+    pub agent_changes: broadcast::Sender<AgentChanged>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -59,6 +75,7 @@ impl DaemonState {
             projects: RwLock::new(Vec::new()),
             workspaces: RwLock::new(Vec::new()),
             agents: RwLock::new(Vec::new()),
+            agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
             password: password.filter(|value| !value.is_empty()),
         })
     }

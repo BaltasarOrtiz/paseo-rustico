@@ -22,7 +22,7 @@ use paseo_proto::limits::{
 };
 use paseo_proto::project::ProjectListResponse;
 use paseo_proto::rpc::{codes, RpcError};
-use paseo_proto::session::{KnownMessage, SessionMessage};
+use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::WS_PROTOCOL_VERSION;
 
 use crate::state::DaemonState;
@@ -243,13 +243,19 @@ async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<
                 ProjectListResponse::new(request.request_id.clone(), &projects),
             )))
         }
-        // The legacy session-level ping is answered in kind.
-        SessionMessage::Unrecognized(value)
-            if value.get("type").and_then(|v| v.as_str()) == Some("ping") =>
-        {
-            Some(SessionMessage::Unrecognized(
-                serde_json::json!({ "type": "pong" }),
-            ))
+        // The session-level latency probe is answered with its timings. This is not the
+        // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.
+        SessionMessage::Known(KnownMessage::Ping(ping)) => {
+            let server_received_at = epoch_millis();
+            let server_sent_at = epoch_millis();
+            Some(SessionMessage::Known(KnownMessage::Pong(PongMessage {
+                payload: PongPayload {
+                    request_id: ping.request_id.clone(),
+                    client_sent_at: ping.client_sent_at,
+                    server_received_at,
+                    server_sent_at,
+                },
+            })))
         }
         // Only a malformed request is answered; a malformed event is still an event.
         other if other.is_malformed_known() && other.is_request() => {
@@ -284,6 +290,15 @@ async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<
             ))
         }
     }
+}
+
+/// Milliseconds since the Unix epoch, for latency timings.
+fn epoch_millis() -> i64 {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
 /// Whether a read failed because the message exceeded the configured size limit.

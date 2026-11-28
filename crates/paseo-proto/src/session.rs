@@ -44,6 +44,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::ProjectListRequest`].
     #[serde(rename = "project.list.response")]
     ProjectListResponse(ProjectListResponse),
+    /// A session-level latency probe.
+    #[serde(rename = "ping")]
+    Ping(PingMessage),
+    /// The answer to [`KnownMessage::Ping`].
+    #[serde(rename = "pong")]
+    Pong(PongMessage),
 }
 
 impl KnownMessage {
@@ -53,7 +59,45 @@ impl KnownMessage {
         "rpc_error",
         "project.list.request",
         "project.list.response",
+        "ping",
+        "pong",
     ];
+}
+
+/// A session-level latency probe.
+///
+/// Distinct from the envelope `{"type":"ping"}` liveness frame: this one travels inside a
+/// `session` frame and expects a [`PongMessage`] answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingMessage {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// The client's send time, echoed back when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_sent_at: Option<i64>,
+}
+
+/// The answer to a [`PingMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PongMessage {
+    /// The latency timings.
+    pub payload: PongPayload,
+}
+
+/// Latency timings for one [`PingMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PongPayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// Echo of the client's send time, absent when the client did not send one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_sent_at: Option<i64>,
+    /// Server receive time, epoch milliseconds.
+    pub server_received_at: i64,
+    /// Server send time, epoch milliseconds.
+    pub server_sent_at: i64,
 }
 
 impl SessionMessage {
@@ -80,6 +124,8 @@ impl SessionMessage {
                 KnownMessage::RpcError(_) => "rpc_error",
                 KnownMessage::ProjectListRequest(_) => "project.list.request",
                 KnownMessage::ProjectListResponse(_) => "project.list.response",
+                KnownMessage::Ping(_) => "ping",
+                KnownMessage::Pong(_) => "pong",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -114,6 +160,7 @@ impl SessionMessage {
             Self::Known(KnownMessage::ProjectListRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
+            Self::Known(KnownMessage::Ping(ping)) => return Some(ping.request_id.as_str()),
             Self::Unrecognized(value) => value,
             Self::Known(_) => return None,
         };
@@ -204,6 +251,41 @@ mod tests {
         ));
         assert!(!request(serde_json::json!({ "type": "pong" })));
         assert!(!request(serde_json::json!({ "type": "agent_update" })));
+    }
+
+    #[test]
+    fn session_ping_and_pong_use_the_latency_shapes() {
+        let probe = SessionMessage::from_value(serde_json::json!({
+            "type": "ping",
+            "requestId": "lat-1",
+            "clientSentAt": 1_730_000_000_000_i64
+        }))
+        .unwrap();
+        assert!(matches!(
+            probe,
+            SessionMessage::Known(KnownMessage::Ping(_))
+        ));
+        assert_eq!(probe.request_id(), Some("lat-1"));
+
+        let timed_reply = SessionMessage::Known(KnownMessage::Pong(PongMessage {
+            payload: PongPayload {
+                request_id: "lat-1".to_string(),
+                client_sent_at: None,
+                server_received_at: 10,
+                server_sent_at: 11,
+            },
+        }));
+        assert_eq!(
+            serde_json::to_value(&timed_reply).unwrap(),
+            serde_json::json!({
+                "type": "pong",
+                "payload": {
+                    "requestId": "lat-1",
+                    "serverReceivedAt": 10,
+                    "serverSentAt": 11
+                }
+            })
+        );
     }
 
     #[test]

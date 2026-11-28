@@ -902,3 +902,50 @@ Advisories:
    not announce anything.
 3. The client's own live-row rules decide what it shows: a row whose `seq` is not `endSeq + 1`
    triggers its catch-up fetch, which this daemon answers from the same rows.
+
+### M4 Launching Claude Code (`odd/tasks/client-parity-m4-claude-runner.md`)
+
+The daemon now creates Claude agents, runs their turns and cancels them by launching the user's own
+`claude` executable (`PATH`, or `PASEO_CLAUDE_BINARY`). No SDK, no API client and no credentials
+are involved on this side: Claude Code authenticates itself. One process runs per turn:
+`claude --output-format=stream-json --verbose --input-format=stream-json
+--permission-mode=<mode> [--model=<id>] [--resume=<sessionId>]` in the agent's `cwd`, the prompt as
+one `user` JSON line on stdin, stdin closed after the `result` line. `system/init` gives the
+session id, stored in the record's `persistence` for the next `--resume`. The conversation reaches
+the app through the transcript Claude Code writes (M3.4, M3.5); this layer adds the record, the
+status (`running` with `activeTurn`, then `idle` or `error`), the turn events and the answers.
+
+Messages served: `get_providers_snapshot_request` (claims `providersSnapshot`; Claude is `ready`
+only when the executable is found, with the four permission modes and the model catalog),
+`create_agent_request` (legacy path: `agent_created` / `agent_create_failed`), 
+`send_agent_message_request` (one id runs once; `activeTurnBehavior: interrupt` cancels first) and
+`cancel_agent_request`.
+
+Safety choices. Upstream always passes `--allow-dangerously-skip-permissions` so a mode can be
+switched later; this daemon passes it, and the bypass mode itself, only for an agent created in
+`bypassPermissions`. It does not pass `--permission-prompt-tool=stdio`, so in the other modes a
+tool that needs permission is denied by Claude Code and the model sees the denial.
+
+Observed with the real client library against the fake `claude`: `getProvidersSnapshot` listed
+`claude:ready`; `createAgent` with a prompt answered `running` with an `activeTurn`, then `idle`
+with a stored session; the timeline showed the user and assistant rows; `sendAgentMessage` resumed
+the session and the stream carried `turn_started`, `turn_completed` and the four new timeline rows;
+`cancelAgent` ended a slow turn as `turn_canceled`; a missing workspace was rejected with the
+daemon's message. The tests (14 in `tests/claude_runner.rs`, 4 in `tests/providers.rs`) use the
+fake; the real `claude` has not been run by this daemon.
+
+Advisories:
+
+1. No permission prompts: `agent_permission_request`/`response`/`resolved` and
+   `--permission-prompt-tool=stdio` are the next unit. Until then only `bypassPermissions` and
+   `acceptEdits` can do much, and `default` denies every tool that asks.
+2. Not served: `set_agent_mode`/`set_agent_model`, archive, delete, images, attachments,
+   worktrees, `agent.create.request` (`creationLifecycle` stays unclaimed), other providers.
+3. The thinking option is stored but not passed; `--model` is passed as given.
+4. A daemon restart leaves a stored `running` status as it is: nothing resumes or settles a turn
+   that was in flight.
+5. The timeline `user_message` comes from the transcript and carries no `clientMessageId`, so the
+   app may show its optimistic message and the real one until it learns to reconcile them. Not
+   checked against the app's screens.
+6. No `agent_status`, no `agent_attention_required` broadcast and no `turn_*` usage or metrics.
+7. A turn that crashes before `system/init` leaves no session; the next turn starts a new one.

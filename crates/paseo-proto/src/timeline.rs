@@ -335,9 +335,63 @@ pub enum AgentStreamEvent {
         /// The row.
         item: TimelineItem,
     },
+    /// A turn began.
+    #[serde(rename_all = "camelCase")]
+    TurnStarted {
+        /// The provider driving the agent.
+        provider: String,
+        /// The turn's id.
+        turn_id: String,
+    },
+    /// A turn finished.
+    #[serde(rename_all = "camelCase")]
+    TurnCompleted {
+        /// The provider driving the agent.
+        provider: String,
+        /// The turn's id.
+        turn_id: String,
+    },
+    /// A turn failed.
+    #[serde(rename_all = "camelCase")]
+    TurnFailed {
+        /// The provider driving the agent.
+        provider: String,
+        /// The turn's id.
+        turn_id: String,
+        /// What went wrong.
+        error: String,
+    },
+    /// A turn was cancelled.
+    #[serde(rename_all = "camelCase")]
+    TurnCanceled {
+        /// The provider driving the agent.
+        provider: String,
+        /// The turn's id.
+        turn_id: String,
+        /// Why.
+        reason: String,
+    },
 }
 
 impl AgentStreamMessage {
+    /// A turn event: it carries no sequence or epoch, because it is not a timeline row.
+    #[must_use]
+    pub fn turn(
+        agent_id: impl Into<String>,
+        event: AgentStreamEvent,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self {
+            payload: AgentStreamPayload {
+                agent_id: agent_id.into(),
+                event,
+                timestamp: timestamp.into(),
+                seq: None,
+                epoch: None,
+            },
+        }
+    }
+
     /// A row appended to an agent's timeline.
     #[must_use]
     pub fn timeline(

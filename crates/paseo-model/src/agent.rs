@@ -93,6 +93,15 @@ fn default_last_status() -> AgentStatus {
     AgentStatus::Closed
 }
 
+/// A turn in progress. Runtime state: it is never written to the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTurn {
+    /// The turn's id.
+    pub turn_id: String,
+    /// When it started, ISO-8601.
+    pub started_at: String,
+}
+
 /// A stored agent, as upstream persists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,6 +188,9 @@ pub struct StoredAgent {
     /// Owner record, preserved verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Value>,
+    /// The turn in progress, kept in memory only.
+    #[serde(skip)]
+    pub active_turn: Option<ActiveTurn>,
 }
 
 #[cfg(test)]

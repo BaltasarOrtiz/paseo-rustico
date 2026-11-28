@@ -203,6 +203,8 @@ fn read_agents(root: &std::path::Path, warn_on_skip: bool) -> AgentScan {
 /// pass. An unreadable record therefore never counts as a removal: an agent leaves only after
 /// a pass that skipped nothing.
 async fn refresh_agents(state: &Arc<DaemonState>) {
+    // Held for the whole refresh: a change the daemon is making must not be read half done.
+    let _serial = state.agent_write.lock().await;
     let root = state.home.agents_path();
     let Ok(scan) = tokio::task::spawn_blocking(move || read_agents(&root, false)).await else {
         return;
@@ -211,6 +213,12 @@ async fn refresh_agents(state: &Arc<DaemonState>) {
     let mut current = state.agents.write().await;
     let mut changed: Vec<AgentChanged> = Vec::new();
     let mut next = scan.agents;
+    // The turn in progress lives in memory only; the file knows nothing of it.
+    for agent in &mut next {
+        if let Some(known) = current.iter().find(|known| known.id == agent.id) {
+            agent.active_turn.clone_from(&known.active_turn);
+        }
+    }
 
     for agent in &next {
         let before = current.iter().find(|known| known.id == agent.id);

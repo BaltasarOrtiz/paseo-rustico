@@ -69,9 +69,9 @@ S12. Every unit starts with a RED test; conventional commits, no `Co-Authored-By
 | ID | Task | Specs | Route | Status |
 | --- | --- | --- | --- | --- |
 | T8.1 | Providers snapshot | S2, S4 | inline | done |
-| T8.2 | `create_agent_request` and the agent record | S3, S5 | inline | pending |
-| T8.3 | Claude turn runner, statuses, turn events | S3, S7, S8, S9, S11 | inline | pending |
-| T8.4 | `send_agent_message` and `cancel_agent` | S6, S10 | inline | pending |
+| T8.2 | `create_agent_request` and the agent record | S3, S5 | inline | done |
+| T8.3 | Claude turn runner, statuses, turn events | S3, S7, S8, S9, S11 | inline | done |
+| T8.4 | `send_agent_message` and `cancel_agent` | S6, S10 | inline | done |
 
 Route declaration: the units share the runner, the state and the message module, so none is an
 independent unit of behaviour for a parallel writer; they run inline, one commit each.
@@ -84,3 +84,11 @@ L2 (2026-11-28): the upstream map found that the SDK always passes
 `--allow-dangerously-skip-permissions` and `--permission-prompt-tool=stdio`. This daemon does not
 copy the first: it passes the bypass flags only for an agent whose mode is `bypassPermissions`
 (S7). The permission prompt round trip is a separate, later unit (S1).
+L3 (2026-11-28): T8.2-T8.4 landed in one commit because one test file (`tests/claude_runner.rs`,
+14 tests with the fake `claude`) exercises them together. Observed: `cargo test --workspace` 169
+passed, 0 failed; clippy and `cargo fmt --check` clean. Deliberate choices: the record is written
+before memory changes, under a lock the store poller shares, so the poller can never announce an
+older state; the turn in progress lives in memory only and the poller carries it over; a daemon
+restart leaves a stored `running` status as it is (advisory below). Risk: item 5 (it launches a
+process the user did not start: the user's own `claude`, with the permission mode of the agent;
+the bypass flags only for `bypassPermissions`).

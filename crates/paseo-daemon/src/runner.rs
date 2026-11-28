@@ -1,0 +1,445 @@
+//! Driving the `claude` CLI: one process per turn.
+//!
+//! A turn writes the prompt as one stream-json line, reads stdout until the `result` line, then
+//! closes stdin so the process exits. Claude Code writes its own transcript, which the history
+//! reader already serves, so this module owns only the process, the session id, the agent's status
+//! and the turn events.
+//!
+//! Tools that need permission are denied by Claude Code in this mode and the model sees the
+//! denial; no permission prompt reaches the app yet.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use paseo_model::agent::{
+    ActiveTurn, AgentStatus, AttentionReason, PersistenceHandle, StoredAgent,
+};
+use paseo_proto::timeline::AgentStreamEvent;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+
+use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE};
+use crate::records::update_agent;
+use crate::state::{AgentNotice, DaemonState, RunningTurn};
+
+/// How long a process gets to exit on its own once it reported its result.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a cancel waits for the turn to wind down before answering anyway.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a turn could not be started.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// No agent has this id.
+    UnknownAgent,
+    /// The agent's provider is not Claude.
+    UnsupportedProvider(String),
+    /// The `claude` executable is not there.
+    MissingBinary,
+    /// A turn is already running.
+    Busy,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownAgent => formatter.write_str("Agent not found"),
+            Self::UnsupportedProvider(provider) => {
+                write!(formatter, "Unsupported provider: {provider}")
+            }
+            Self::MissingBinary => formatter.write_str(
+                "The claude executable was not found. Install Claude Code or set PASEO_CLAUDE_BINARY",
+            ),
+            Self::Busy => formatter.write_str(
+                "Agent is already running. Cancel it, or send with activeTurnBehavior interrupt",
+            ),
+        }
+    }
+}
+
+/// How a turn ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Completed,
+    Failed(String),
+    Canceled,
+}
+
+/// Starts a turn: marks the agent running, announces it and launches the process. Returns the
+/// turn id once the agent is running, before the process has produced anything.
+///
+/// # Errors
+/// See [`StartError`].
+pub async fn start_turn(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    prompt: &str,
+) -> Result<String, StartError> {
+    let agent = state
+        .agents
+        .read()
+        .await
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .cloned()
+        .ok_or(StartError::UnknownAgent)?;
+    if agent.provider != CLAUDE {
+        return Err(StartError::UnsupportedProvider(agent.provider));
+    }
+    let binary =
+        providers::find_claude(state.claude_binary.as_deref()).ok_or(StartError::MissingBinary)?;
+
+    let (cancel, cancelled) = oneshot::channel();
+    {
+        let mut turns = state
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if turns.contains_key(agent_id) {
+            return Err(StartError::Busy);
+        }
+        turns.insert(
+            agent_id.to_string(),
+            RunningTurn {
+                cancel: Some(cancel),
+            },
+        );
+    }
+
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let started_at = crate::state::now_rfc3339();
+    let running = update_agent(state, agent_id, |agent| {
+        agent.last_status = AgentStatus::Running;
+        agent.active_turn = Some(ActiveTurn {
+            turn_id: turn_id.clone(),
+            started_at: started_at.clone(),
+        });
+        agent.last_user_message_at = Some(started_at.clone());
+        agent.updated_at.clone_from(&started_at);
+        agent.last_activity_at = Some(started_at.clone());
+        agent.requires_attention = false;
+        agent.attention_reason = None;
+        agent.attention_timestamp = None;
+        agent.last_error = None;
+    })
+    .await;
+    let Some(running) = running else {
+        forget_turn(state, agent_id);
+        return Err(StartError::UnknownAgent);
+    };
+
+    notify(
+        state,
+        agent_id,
+        AgentStreamEvent::TurnStarted {
+            provider: CLAUDE.to_string(),
+            turn_id: turn_id.clone(),
+        },
+    );
+
+    tokio::spawn({
+        let state = Arc::clone(state);
+        let prompt = prompt.to_string();
+        let turn_id = turn_id.clone();
+        async move {
+            let outcome = drive(&state, &running, &binary, &prompt, cancelled).await;
+            finish_turn(&state, &running.id, &turn_id, outcome).await;
+        }
+    });
+    Ok(turn_id)
+}
+
+/// Cancels the agent's turn and waits for it to wind down. `true` when there was a turn.
+pub async fn cancel_turn(state: &Arc<DaemonState>, agent_id: &str) -> bool {
+    let sender = state
+        .turns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(agent_id)
+        .and_then(|turn| turn.cancel.take());
+    let Some(sender) = sender else { return false };
+    let _ = sender.send(());
+
+    let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        let running = state
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(agent_id);
+        if !running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn forget_turn(state: &DaemonState, agent_id: &str) {
+    state
+        .turns
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(agent_id);
+}
+
+fn notify(state: &DaemonState, agent_id: &str, event: AgentStreamEvent) {
+    // Nobody connected is fine.
+    let _ = state.agent_events.send(AgentNotice {
+        agent_id: agent_id.to_string(),
+        event,
+    });
+}
+
+/// The command line of one turn. `--allow-dangerously-skip-permissions` is passed only for the
+/// mode that asks for every permission check to be lifted.
+fn claude_args(agent: &StoredAgent) -> Vec<String> {
+    let mode = agent
+        .config
+        .mode_id
+        .as_deref()
+        .or(agent.last_mode_id.as_deref())
+        .unwrap_or(CLAUDE_DEFAULT_MODE);
+    let mut args = vec![
+        "--output-format=stream-json".to_string(),
+        "--verbose".to_string(),
+        "--input-format=stream-json".to_string(),
+        format!("--permission-mode={mode}"),
+    ];
+    if mode == "bypassPermissions" {
+        args.push("--allow-dangerously-skip-permissions".to_string());
+    }
+    if let Some(model) = agent
+        .config
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    {
+        args.push(format!("--model={model}"));
+    }
+    if let Some(persistence) = &agent.persistence {
+        args.push(format!("--resume={}", persistence.session_id));
+    }
+    args
+}
+
+/// The one stdin line that carries the prompt.
+fn user_line(prompt: &str, session_id: &str) -> String {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+        "parent_tool_use_id": null,
+        "uuid": uuid::Uuid::new_v4().to_string(),
+        "session_id": session_id
+    })
+    .to_string()
+}
+
+/// Runs the process and reads it until the turn is over.
+async fn drive(
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+    binary: &Path,
+    prompt: &str,
+    mut cancelled: oneshot::Receiver<()>,
+) -> Outcome {
+    let mut command = Command::new(binary);
+    command
+        .args(claude_args(agent))
+        .current_dir(&agent.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    if let Some(dir) = &state.claude_config_dir {
+        command.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Outcome::Failed(format!("could not start claude: {error}")),
+    };
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Outcome::Failed("could not attach to the claude process".to_string());
+    };
+
+    // Keep the end of stderr: it is what explains a process that died.
+    let stderr_tail = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text).await;
+        let keep = text.len().saturating_sub(2000);
+        let start = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .find(|index| *index >= keep)
+            .unwrap_or(text.len());
+        text[start..].trim().to_string()
+    });
+
+    let session_id = agent
+        .persistence
+        .as_ref()
+        .map_or(String::new(), |handle| handle.session_id.clone());
+    let line = format!("{}\n", user_line(prompt, &session_id));
+    if let Err(error) = stdin.write_all(line.as_bytes()).await {
+        return Outcome::Failed(format!("could not send the prompt to claude: {error}"));
+    }
+    let _ = stdin.flush().await;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let outcome = loop {
+        tokio::select! {
+            _ = &mut cancelled => {
+                let _ = child.kill().await;
+                return Outcome::Canceled;
+            }
+            next = lines.next_line() => match next {
+                Ok(Some(line)) => {
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                    match message.get("type").and_then(Value::as_str) {
+                        Some("system") if message.get("subtype").and_then(Value::as_str) == Some("init") => {
+                            if let Some(session) = message.get("session_id").and_then(Value::as_str) {
+                                remember_session(state, &agent.id, session).await;
+                            }
+                        }
+                        Some("result") => break result_outcome(&message),
+                        _ => {}
+                    }
+                }
+                Ok(None) => {
+                    let status = child.wait().await.ok();
+                    let tail = stderr_tail.await.unwrap_or_default();
+                    let status = status.map(|status| format!(" ({status})")).unwrap_or_default();
+                    let tail = if tail.is_empty() { String::new() } else { format!(": {tail}") };
+                    return Outcome::Failed(format!("claude exited without a result{status}{tail}"));
+                }
+                Err(error) => return Outcome::Failed(format!("could not read claude's output: {error}")),
+            }
+        }
+    };
+
+    // The turn is over: closing stdin lets the process exit; a stuck one is killed.
+    drop(stdin);
+    if tokio::time::timeout(EXIT_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    outcome
+}
+
+/// A `result` line: a success that is not flagged as an error ends the turn well.
+fn result_outcome(message: &Value) -> Outcome {
+    let is_error = message.get("is_error").and_then(Value::as_bool) == Some(true);
+    let subtype = message.get("subtype").and_then(Value::as_str);
+    if subtype == Some("success") && !is_error {
+        return Outcome::Completed;
+    }
+    let text = message
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            message
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|errors| {
+                    errors
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "the turn failed".to_string());
+    Outcome::Failed(text)
+}
+
+/// Stores the session Claude Code reported, so the next turn resumes it.
+async fn remember_session(state: &Arc<DaemonState>, agent_id: &str, session_id: &str) {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return;
+    }
+    update_agent(state, agent_id, |agent| {
+        let same = agent
+            .persistence
+            .as_ref()
+            .is_some_and(|handle| handle.session_id == session_id);
+        if !same {
+            agent.persistence = Some(PersistenceHandle {
+                provider: CLAUDE.to_string(),
+                session_id: session_id.to_string(),
+                native_handle: Some(Value::String(session_id.to_string())),
+                metadata: None,
+            });
+        }
+    })
+    .await;
+}
+
+/// Settles the agent after its turn and announces how it ended.
+async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, outcome: Outcome) {
+    let now = crate::state::now_rfc3339();
+    let (status, attention, error) = match &outcome {
+        Outcome::Completed => (AgentStatus::Idle, Some(AttentionReason::Finished), None),
+        Outcome::Failed(reason) => (
+            AgentStatus::Error,
+            Some(AttentionReason::Error),
+            Some(reason.clone()),
+        ),
+        Outcome::Canceled => (AgentStatus::Idle, None, None),
+    };
+    update_agent(state, agent_id, |agent| {
+        // A turn that was replaced meanwhile is not this one's to settle.
+        if agent
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn_id != turn_id)
+        {
+            return;
+        }
+        agent.last_status = status;
+        agent.active_turn = None;
+        agent.updated_at.clone_from(&now);
+        agent.last_activity_at = Some(now.clone());
+        agent.requires_attention = attention.is_some();
+        agent.attention_reason = attention;
+        agent.attention_timestamp = attention.map(|_| now.clone());
+        agent.last_error.clone_from(&error);
+    })
+    .await;
+    forget_turn(state, agent_id);
+
+    let provider = CLAUDE.to_string();
+    let turn_id = turn_id.to_string();
+    notify(
+        state,
+        agent_id,
+        match outcome {
+            Outcome::Completed => AgentStreamEvent::TurnCompleted { provider, turn_id },
+            Outcome::Failed(error) => AgentStreamEvent::TurnFailed {
+                provider,
+                turn_id,
+                error,
+            },
+            Outcome::Canceled => AgentStreamEvent::TurnCanceled {
+                provider,
+                turn_id,
+                reason: "Interrupted".to_string(),
+            },
+        },
+    );
+}

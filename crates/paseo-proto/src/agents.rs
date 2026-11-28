@@ -105,6 +105,16 @@ pub struct AgentPersistenceHandle {
     pub session_id: String,
 }
 
+/// A turn in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTurn {
+    /// The turn's id, which its stream events carry.
+    pub turn_id: String,
+    /// When it started, ISO-8601.
+    pub started_at: String,
+}
+
 /// One agent in a directory entry.
 ///
 /// Mirrors upstream `AgentSnapshotPayloadSchema` with the required keys plus the ones the stored
@@ -136,6 +146,10 @@ pub struct AgentSnapshot {
     pub last_user_message_at: Option<String>,
     /// Last known lifecycle state.
     pub status: AgentStatus,
+    /// The turn in progress, `null` when the agent is not running. Always written: an absent
+    /// value makes the client fall back to `status`.
+    #[serde(default)]
+    pub active_turn: Option<ActiveTurn>,
     /// Provider capabilities.
     pub capabilities: AgentCapabilities,
     /// Last selected mode, or `null`.

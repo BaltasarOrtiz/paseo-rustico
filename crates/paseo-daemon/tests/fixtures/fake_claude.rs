@@ -1,6 +1,141 @@
 //! A stand-in for the `claude` CLI that the integration tests launch instead of the real one.
 //!
 //! The real binary talks to the Anthropic API with the user's credentials; this one reads the
-//! same stream-json lines on stdin and answers with the same shapes, deterministically.
+//! same stream-json lines on stdin and answers with the same shapes, deterministically. Like the
+//! real one it writes the conversation to `<CLAUDE_CONFIG_DIR>/projects/<cwd>/<session>.jsonl`,
+//! announces the session with a `system/init` line, ends a turn with a `result` line and stays
+//! alive until its stdin closes.
+//!
+//! What the prompt starts with picks the behaviour:
+//! - `!slow`: never answers, so a test can cancel it;
+//! - `!fail`: ends the turn with an error result;
+//! - `!crash`: exits without a result;
+//! - `!args`: answers with the command line it was started with;
+//! - anything else: answers `echo: <prompt>`.
 
-fn main() {}
+use std::io::{BufRead, Write};
+
+use serde_json::{json, Value};
+
+fn encode_cwd(cwd: &str) -> String {
+    cwd.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format!("2026-11-28T00:00:{:02}.000Z", seconds % 60)
+}
+
+fn emit(value: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| {
+        args.iter()
+            .find_map(|arg| arg.strip_prefix(&format!("{name}=")).map(str::to_string))
+    };
+    let resumed = flag("--resume");
+    let mode = flag("--permission-mode").unwrap_or_default();
+    let model = flag("--model").unwrap_or_else(|| "fake-model".to_string());
+    let session_id = resumed.clone().unwrap_or_else(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        format!("fake-{nanos:x}")
+    });
+
+    let stdin = std::io::stdin();
+    let mut prompt = None;
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message["type"] == "user" {
+            prompt = message["message"]["content"][0]["text"]
+                .as_str()
+                .map(str::to_string);
+            break;
+        }
+    }
+    let Some(prompt) = prompt else { return };
+
+    emit(&json!({
+        "type": "system", "subtype": "init", "session_id": session_id,
+        "permissionMode": mode, "model": model
+    }));
+
+    if prompt.starts_with("!crash") {
+        std::process::exit(3);
+    }
+    if prompt.starts_with("!slow") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    let answer = if prompt.starts_with("!args") {
+        format!("args: {}", args.join(" "))
+    } else {
+        format!("echo: {prompt}")
+    };
+
+    if let Some(config) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        let cwd = std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = std::path::Path::new(&config)
+            .join("projects")
+            .join(encode_cwd(&cwd));
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{session_id}.jsonl")))
+        {
+            let stamp = now();
+            let _ = writeln!(
+                file,
+                "{}",
+                json!({ "type": "user", "uuid": format!("u-{stamp}"), "isSidechain": false,
+                        "timestamp": stamp,
+                        "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] } })
+            );
+            let _ = writeln!(
+                file,
+                "{}",
+                json!({ "type": "assistant", "uuid": format!("a-{stamp}"), "isSidechain": false,
+                        "timestamp": stamp,
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": answer }] } })
+            );
+        }
+    }
+
+    if prompt.starts_with("!fail") {
+        emit(&json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "result": "the fake turn failed", "session_id": session_id
+        }));
+    } else {
+        emit(&json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "result": answer, "session_id": session_id
+        }));
+    }
+
+    // Stay alive until the daemon closes stdin, as the real CLI does between turns.
+    for _ in std::io::stdin().lock().lines().map_while(Result::ok) {}
+}

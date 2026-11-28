@@ -9,7 +9,10 @@
 //! Design and rationale: `guidelines/05-daemon-core.md`.
 
 pub mod history;
+pub mod lifecycle;
 pub mod providers;
+pub mod records;
+pub mod runner;
 pub mod server;
 pub mod state;
 pub mod ws;

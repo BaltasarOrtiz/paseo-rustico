@@ -23,6 +23,10 @@ use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
 };
+use crate::lifecycle::{
+    CancelAgentRequest, CancelAgentResponse, CreateAgentRequest, SendAgentMessageRequest,
+    SendAgentMessageResponse,
+};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
@@ -77,6 +81,21 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::GetProvidersSnapshotRequest`].
     #[serde(rename = "get_providers_snapshot_response")]
     GetProvidersSnapshotResponse(Box<GetProvidersSnapshotResponse>),
+    /// Create an agent.
+    #[serde(rename = "create_agent_request")]
+    CreateAgentRequest(Box<CreateAgentRequest>),
+    /// Send an agent a message, which starts a turn.
+    #[serde(rename = "send_agent_message_request")]
+    SendAgentMessageRequest(SendAgentMessageRequest),
+    /// The answer to [`KnownMessage::SendAgentMessageRequest`].
+    #[serde(rename = "send_agent_message_response")]
+    SendAgentMessageResponse(SendAgentMessageResponse),
+    /// Cancel an agent's turn.
+    #[serde(rename = "cancel_agent_request")]
+    CancelAgentRequest(CancelAgentRequest),
+    /// The answer to [`KnownMessage::CancelAgentRequest`].
+    #[serde(rename = "cancel_agent_response")]
+    CancelAgentResponse(Box<CancelAgentResponse>),
     /// Fetch one agent.
     #[serde(rename = "fetch_agent_request")]
     FetchAgentRequest(FetchAgentRequest),
@@ -146,6 +165,11 @@ impl KnownMessage {
         "agent.timeline.replacement",
         "get_providers_snapshot_request",
         "get_providers_snapshot_response",
+        "create_agent_request",
+        "send_agent_message_request",
+        "send_agent_message_response",
+        "cancel_agent_request",
+        "cancel_agent_response",
         "fetch_agent_request",
         "fetch_agent_response",
         "agent.timeline.set_subscription.request",
@@ -232,6 +256,11 @@ impl SessionMessage {
                 KnownMessage::TimelineReplacement(_) => "agent.timeline.replacement",
                 KnownMessage::GetProvidersSnapshotRequest(_) => "get_providers_snapshot_request",
                 KnownMessage::GetProvidersSnapshotResponse(_) => "get_providers_snapshot_response",
+                KnownMessage::CreateAgentRequest(_) => "create_agent_request",
+                KnownMessage::SendAgentMessageRequest(_) => "send_agent_message_request",
+                KnownMessage::SendAgentMessageResponse(_) => "send_agent_message_response",
+                KnownMessage::CancelAgentRequest(_) => "cancel_agent_request",
+                KnownMessage::CancelAgentResponse(_) => "cancel_agent_response",
                 KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
                 KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
                 KnownMessage::SetTimelineSubscriptionRequest(_) => {
@@ -289,6 +318,15 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::CreateAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SendAgentMessageRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::CancelAgentRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchAgentRequest(request)) => {

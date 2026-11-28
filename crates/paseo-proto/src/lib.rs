@@ -15,6 +15,7 @@ pub mod binary;
 pub mod daemon;
 pub mod envelope;
 pub mod hello;
+pub mod lifecycle;
 pub mod limits;
 pub mod page;
 pub mod project;

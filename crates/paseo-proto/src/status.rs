@@ -24,6 +24,24 @@ pub enum StatusPayload {
     PluginCatalogChanged(EmptyPayload),
     /// A plugin's settings changed.
     PluginSettingsChanged(PluginSettingsChanged),
+    /// The answer to a successful `create_agent_request`.
+    #[serde(rename_all = "camelCase")]
+    AgentCreated {
+        /// The new agent's id.
+        agent_id: String,
+        /// Echo of the request id.
+        request_id: String,
+        /// The agent as it stands once created, running when a first prompt was sent.
+        agent: Box<crate::agents::AgentSnapshot>,
+    },
+    /// The answer to a failed `create_agent_request`.
+    #[serde(rename_all = "camelCase")]
+    AgentCreateFailed {
+        /// Echo of the request id.
+        request_id: String,
+        /// What went wrong.
+        error: String,
+    },
 }
 
 /// A status payload with no fields.

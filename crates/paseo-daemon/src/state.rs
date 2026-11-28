@@ -1,6 +1,6 @@
 //! Shared daemon state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -11,6 +11,7 @@ use paseo_model::workspace::Workspace;
 use paseo_proto::status::{
     Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
 };
+use paseo_proto::timeline::AgentStreamEvent;
 use paseo_store::{DaemonConfig, PaseoHome};
 use tokio::sync::{broadcast, RwLock};
 
@@ -25,6 +26,21 @@ pub struct CachedTimeline {
     pub modified: Option<SystemTime>,
     /// What was built from it.
     pub snapshot: Arc<crate::history::TimelineSnapshot>,
+}
+
+/// A live event of an agent that is not a transcript row, such as the start of a turn.
+#[derive(Debug, Clone)]
+pub struct AgentNotice {
+    /// The agent it concerns.
+    pub agent_id: String,
+    /// What happened.
+    pub event: AgentStreamEvent,
+}
+
+/// A turn in progress.
+pub struct RunningTurn {
+    /// Cancels the turn when sent on. Taken by the first cancel.
+    pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// One agent whose stored record was added, changed or removed.
@@ -60,6 +76,14 @@ pub struct DaemonState {
     /// Announces each agent whose stored record changed. A socket turns it into an
     /// `agent_update` against the state as it stands when the event arrives.
     pub agent_changes: broadcast::Sender<AgentChanged>,
+    /// Announces what an agent did that is not a transcript row.
+    pub agent_events: broadcast::Sender<AgentNotice>,
+    /// Serializes every change to an agent record, and the store poller with it.
+    pub agent_write: tokio::sync::Mutex<()>,
+    /// The turns in progress, by agent id.
+    pub turns: Mutex<HashMap<String, RunningTurn>>,
+    /// Messages already accepted, as `agent:message`, so one id runs once.
+    pub message_receipts: Mutex<HashSet<String>>,
     /// Identifies this process's timelines. A cursor from another epoch is stale; upstream
     /// draws a fresh one on every load.
     pub timeline_epoch: String,
@@ -100,6 +124,10 @@ impl DaemonState {
             workspaces: RwLock::new(Vec::new()),
             agents: RwLock::new(Vec::new()),
             agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
+            agent_events: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
+            agent_write: tokio::sync::Mutex::new(()),
+            turns: Mutex::new(HashMap::new()),
+            message_receipts: Mutex::new(HashSet::new()),
             timeline_epoch: uuid::Uuid::new_v4().to_string(),
             claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
             claude_binary,

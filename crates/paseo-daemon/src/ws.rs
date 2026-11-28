@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use paseo_proto::agents::{
-    AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot,
+    ActiveTurn, AgentCapabilities, AgentDirectoryEntry, AgentPersistenceHandle, AgentSnapshot,
     AgentUpdateMessage, CheckoutLite, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
     FetchAgentsResponse, ProjectPlacement,
 };
@@ -43,7 +43,8 @@ use paseo_proto::timeline::{
 };
 
 use crate::history::{self, projection::PageRequest};
-use crate::providers;
+use crate::state::AgentNotice;
+use crate::{lifecycle, providers};
 
 /// How many entries a timeline page holds when the request does not say.
 const DEFAULT_TIMELINE_LIMIT: u64 = 200;
@@ -196,6 +197,7 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     // Subscribed before the first request, so a change that lands between a snapshot and the
     // subscription is replayed rather than lost.
     let mut changes = state.agent_changes.subscribe();
+    let mut notices = state.agent_events.subscribe();
     let mut subscriptions = SocketState::default();
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -205,17 +207,24 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
             _ = stream_ticker.tick(), if !subscriptions.timelines.is_empty() => {
                 // Claude Code appends to the transcript from outside this daemon.
                 let updates = stream_updates(&state, &mut subscriptions.timelines).await;
-                let mut writable = true;
-                for update in updates {
-                    if !send(socket, &update.into()).await {
-                        writable = false;
-                        break;
-                    }
-                }
-                if !writable {
+                if !send_all(socket, updates).await {
                     break;
                 }
             }
+            notice = notices.recv() => match notice {
+                Ok(notice) => {
+                    // Turn events reach the sockets that watch the agent's timeline.
+                    if let Some(message) = turn_message(&subscriptions, notice) {
+                        if !send(socket, &message.into()).await {
+                            break;
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "a socket fell behind the agent events");
+                }
+                Err(RecvError::Closed) => break,
+            },
             change = changes.recv() => match change {
                 Ok(change) => {
                     if let Some(subscription) = &subscriptions.directory {
@@ -305,6 +314,26 @@ struct WatchedTimeline {
     epoch: String,
     /// How many source rows it has been told about, either by subscribing or by the stream.
     sent_rows: usize,
+}
+
+/// Sends messages in order. `false` when the socket can no longer be written.
+async fn send_all(socket: &mut WebSocket, messages: Vec<SessionMessage>) -> bool {
+    for message in messages {
+        if !send(socket, &message.into()).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// The `agent_stream` for a turn event, when the socket watches that agent.
+fn turn_message(subscriptions: &SocketState, notice: AgentNotice) -> Option<SessionMessage> {
+    if !subscriptions.timelines.contains_key(&notice.agent_id) {
+        return None;
+    }
+    Some(SessionMessage::Known(KnownMessage::AgentStream(Box::new(
+        AgentStreamMessage::turn(notice.agent_id, notice.event, crate::state::now_rfc3339()),
+    ))))
 }
 
 /// Reads an agent's transcript off the async threads.
@@ -458,6 +487,23 @@ async fn handle_text(
     }
 }
 
+/// The registered projects, archived ones left out as upstream does though the registry keeps them.
+async fn project_list_response(state: &DaemonState, request_id: &str) -> SessionMessage {
+    let mut projects = state
+        .projects
+        .read()
+        .await
+        .iter()
+        .filter(|project| project.archived_at.is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
+    SessionMessage::Known(KnownMessage::ProjectListResponse(ProjectListResponse::new(
+        request_id.to_string(),
+        &projects,
+    )))
+}
+
 async fn dispatch(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
@@ -465,25 +511,22 @@ async fn dispatch(
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
-            // Upstream never lists an archived project, though the registry keeps it.
-            let mut projects = state
-                .projects
-                .read()
-                .await
-                .iter()
-                .filter(|project| project.archived_at.is_none())
-                .cloned()
-                .collect::<Vec<_>>();
-            projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
-            Some(SessionMessage::Known(KnownMessage::ProjectListResponse(
-                ProjectListResponse::new(request.request_id.clone(), &projects),
-            )))
+            Some(project_list_response(state, &request.request_id).await)
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
             Some(agents_response(state, request, subscription_id).await)
         }
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
             Some(workspaces_response(state, request, subscription_id).await)
+        }
+        SessionMessage::Known(KnownMessage::CreateAgentRequest(request)) => {
+            Some(lifecycle::create_agent(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::SendAgentMessageRequest(request)) => {
+            Some(lifecycle::send_message(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::CancelAgentRequest(request)) => {
+            Some(lifecycle::cancel_agent(state, request).await)
         }
         SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
             Some(SessionMessage::Known(
@@ -937,8 +980,12 @@ async fn agents_response(
 }
 
 /// Projects one stored agent onto the wire snapshot.
-fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
+pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
     AgentSnapshot {
+        active_turn: agent.active_turn.as_ref().map(|turn| ActiveTurn {
+            turn_id: turn.turn_id.clone(),
+            started_at: turn.started_at.clone(),
+        }),
         id: agent.id.clone(),
         provider: agent.provider.clone(),
         cwd: agent.cwd.clone(),

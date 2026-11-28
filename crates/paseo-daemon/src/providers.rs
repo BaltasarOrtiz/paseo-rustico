@@ -121,3 +121,15 @@ pub fn snapshot(
         },
     }
 }
+
+/// The snapshot as the message that answers the request.
+#[must_use]
+pub fn snapshot_message(
+    request: &GetProvidersSnapshotRequest,
+    binary: Option<&Path>,
+) -> paseo_proto::session::SessionMessage {
+    use paseo_proto::session::{KnownMessage, SessionMessage};
+    SessionMessage::Known(KnownMessage::GetProvidersSnapshotResponse(Box::new(
+        snapshot(request, binary, crate::state::now_rfc3339()),
+    )))
+}

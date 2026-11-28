@@ -125,6 +125,7 @@ fn new_record(
         archived_at: None,
         owner: None,
         active_turn: None,
+        pending_permissions: Vec::new(),
     }
 }
 

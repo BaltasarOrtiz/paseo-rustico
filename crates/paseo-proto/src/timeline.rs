@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agents::AgentSnapshot;
+use crate::permissions::{PermissionRequest, PermissionResponse};
 
 /// A position in one timeline: the epoch it was read in and a row sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +335,23 @@ pub enum AgentStreamEvent {
         provider: String,
         /// The row.
         item: TimelineItem,
+    },
+    /// Claude Code asks permission for a tool call.
+    PermissionRequested {
+        /// The provider that asks.
+        provider: String,
+        /// The question.
+        request: Box<PermissionRequest>,
+    },
+    /// A permission question was answered or withdrawn.
+    #[serde(rename_all = "camelCase")]
+    PermissionResolved {
+        /// The provider that asked.
+        provider: String,
+        /// The permission's id.
+        request_id: String,
+        /// How it was answered.
+        resolution: PermissionResponse,
     },
     /// A turn began.
     #[serde(rename_all = "camelCase")]

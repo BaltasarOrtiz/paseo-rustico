@@ -191,6 +191,9 @@ pub struct StoredAgent {
     /// The turn in progress, kept in memory only.
     #[serde(skip)]
     pub active_turn: Option<ActiveTurn>,
+    /// Permission questions waiting for an answer, kept in memory only.
+    #[serde(skip)]
+    pub pending_permissions: Vec<Value>,
 }
 
 #[cfg(test)]

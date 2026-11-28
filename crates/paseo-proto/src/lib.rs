@@ -18,6 +18,7 @@ pub mod hello;
 pub mod lifecycle;
 pub mod limits;
 pub mod page;
+pub mod permissions;
 pub mod project;
 pub mod providers;
 pub mod rpc;

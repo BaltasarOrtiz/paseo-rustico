@@ -8,11 +8,13 @@ use std::time::SystemTime;
 use paseo_model::agent::StoredAgent;
 use paseo_model::project::Project;
 use paseo_model::workspace::Workspace;
+use paseo_proto::session::SessionMessage;
 use paseo_proto::status::{
     Features, ServerCapabilities, ServerInfo, VoiceCapabilities, VoiceFeature,
 };
 use paseo_proto::timeline::AgentStreamEvent;
 use paseo_store::{DaemonConfig, PaseoHome};
+use serde_json::Value;
 use tokio::sync::{broadcast, RwLock};
 
 /// How many unread agent changes a socket may fall behind before it starts missing some.
@@ -35,6 +37,36 @@ pub struct AgentNotice {
     pub agent_id: String,
     /// What happened.
     pub event: AgentStreamEvent,
+}
+
+/// How a permission question was answered, in the terms Claude Code takes.
+pub enum PermissionDecision {
+    /// Run the tool, with these arguments.
+    Allow {
+        /// The arguments to run with.
+        updated_input: Value,
+        /// Rules to remember, when the app sent any.
+        updated_permissions: Option<Vec<Value>>,
+    },
+    /// Refuse the tool.
+    Deny {
+        /// What to tell the model.
+        message: String,
+        /// Whether to stop the turn.
+        interrupt: bool,
+    },
+}
+
+/// A permission question waiting for the app.
+pub struct PendingPermission {
+    /// The agent that asks.
+    pub agent_id: String,
+    /// Claude Code's own id for the request, which the answer must carry.
+    pub cli_request_id: String,
+    /// The arguments Claude Code asked about.
+    pub input: Value,
+    /// Hands the answer to the task that writes it to Claude Code.
+    pub decide: tokio::sync::oneshot::Sender<PermissionDecision>,
 }
 
 /// A turn in progress.
@@ -78,6 +110,10 @@ pub struct DaemonState {
     pub agent_changes: broadcast::Sender<AgentChanged>,
     /// Announces what an agent did that is not a transcript row.
     pub agent_events: broadcast::Sender<AgentNotice>,
+    /// Messages every connected socket receives, such as permission questions.
+    pub push_events: broadcast::Sender<SessionMessage>,
+    /// Permission questions waiting for an answer, by permission id.
+    pub permissions: Mutex<HashMap<String, PendingPermission>>,
     /// Serializes every change to an agent record, and the store poller with it.
     pub agent_write: tokio::sync::Mutex<()>,
     /// The turns in progress, by agent id.
@@ -125,6 +161,8 @@ impl DaemonState {
             agents: RwLock::new(Vec::new()),
             agent_changes: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
             agent_events: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
+            push_events: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
+            permissions: Mutex::new(HashMap::new()),
             agent_write: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
             message_receipts: Mutex::new(HashSet::new()),

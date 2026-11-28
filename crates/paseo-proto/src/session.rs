@@ -27,6 +27,9 @@ use crate::lifecycle::{
     CancelAgentRequest, CancelAgentResponse, CreateAgentRequest, SendAgentMessageRequest,
     SendAgentMessageResponse,
 };
+use crate::permissions::{
+    AgentPermissionRequestMessage, AgentPermissionResolvedMessage, AgentPermissionResponseMessage,
+};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
@@ -81,6 +84,15 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::GetProvidersSnapshotRequest`].
     #[serde(rename = "get_providers_snapshot_response")]
     GetProvidersSnapshotResponse(Box<GetProvidersSnapshotResponse>),
+    /// A tool permission question for the app.
+    #[serde(rename = "agent_permission_request")]
+    AgentPermissionRequest(Box<AgentPermissionRequestMessage>),
+    /// A permission question was answered or withdrawn.
+    #[serde(rename = "agent_permission_resolved")]
+    AgentPermissionResolved(AgentPermissionResolvedMessage),
+    /// The app's answer to a permission question.
+    #[serde(rename = "agent_permission_response")]
+    AgentPermissionResponse(AgentPermissionResponseMessage),
     /// Create an agent.
     #[serde(rename = "create_agent_request")]
     CreateAgentRequest(Box<CreateAgentRequest>),
@@ -165,6 +177,9 @@ impl KnownMessage {
         "agent.timeline.replacement",
         "get_providers_snapshot_request",
         "get_providers_snapshot_response",
+        "agent_permission_request",
+        "agent_permission_resolved",
+        "agent_permission_response",
         "create_agent_request",
         "send_agent_message_request",
         "send_agent_message_response",
@@ -256,6 +271,9 @@ impl SessionMessage {
                 KnownMessage::TimelineReplacement(_) => "agent.timeline.replacement",
                 KnownMessage::GetProvidersSnapshotRequest(_) => "get_providers_snapshot_request",
                 KnownMessage::GetProvidersSnapshotResponse(_) => "get_providers_snapshot_response",
+                KnownMessage::AgentPermissionRequest(_) => "agent_permission_request",
+                KnownMessage::AgentPermissionResolved(_) => "agent_permission_resolved",
+                KnownMessage::AgentPermissionResponse(_) => "agent_permission_response",
                 KnownMessage::CreateAgentRequest(_) => "create_agent_request",
                 KnownMessage::SendAgentMessageRequest(_) => "send_agent_message_request",
                 KnownMessage::SendAgentMessageResponse(_) => "send_agent_message_response",

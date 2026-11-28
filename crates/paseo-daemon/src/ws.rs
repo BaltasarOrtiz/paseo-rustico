@@ -43,8 +43,9 @@ use paseo_proto::timeline::{
 };
 
 use crate::history::{self, projection::PageRequest};
-use crate::state::AgentNotice;
-use crate::{lifecycle, providers};
+use crate::state::{AgentChanged, AgentNotice};
+use crate::{lifecycle, permissions, providers};
+use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
 const DEFAULT_TIMELINE_LIMIT: u64 = 200;
@@ -187,6 +188,67 @@ async fn wait_for_hello(socket: &mut WebSocket) -> Result<Hello, HandshakeFailur
     }
 }
 
+/// The channels a socket listens to besides its own requests.
+struct Feeds {
+    /// Changes to the agent directory.
+    changes: broadcast::Receiver<AgentChanged>,
+    /// Events of an agent that are not transcript rows.
+    notices: broadcast::Receiver<AgentNotice>,
+    /// Messages every socket receives.
+    pushes: broadcast::Receiver<SessionMessage>,
+}
+
+/// One thing a feed delivered.
+enum Feed {
+    Change(Result<AgentChanged, RecvError>),
+    Notice(Result<AgentNotice, RecvError>),
+    Push(Result<SessionMessage, RecvError>),
+}
+
+impl Feeds {
+    async fn next(&mut self) -> Feed {
+        tokio::select! {
+            change = self.changes.recv() => Feed::Change(change),
+            notice = self.notices.recv() => Feed::Notice(notice),
+            pushed = self.pushes.recv() => Feed::Push(pushed),
+        }
+    }
+}
+
+/// Sends what a feed delivered to the socket, when the socket asked for it. `false` when the
+/// socket can no longer be written or a feed has closed.
+async fn forward_feed(
+    socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
+    subscriptions: &SocketState,
+    feed: Feed,
+) -> bool {
+    let message = match feed {
+        // Everyone hears these: upstream's legacy feed has no subscription.
+        Feed::Push(Ok(message)) => Some(message),
+        // Turn and permission events reach the sockets that watch the agent's timeline.
+        Feed::Notice(Ok(notice)) => turn_message(subscriptions, notice),
+        Feed::Change(Ok(change)) => match &subscriptions.directory {
+            Some(subscription) => agent_update(state, &change, subscription).await,
+            None => None,
+        },
+        Feed::Push(Err(RecvError::Lagged(skipped)))
+        | Feed::Notice(Err(RecvError::Lagged(skipped)))
+        | Feed::Change(Err(RecvError::Lagged(skipped))) => {
+            // The directory refreshes on the next reconnect; a resync needs a change log.
+            tracing::warn!(skipped, "a socket fell behind a feed");
+            None
+        }
+        Feed::Push(Err(RecvError::Closed))
+        | Feed::Notice(Err(RecvError::Closed))
+        | Feed::Change(Err(RecvError::Closed)) => return false,
+    };
+    match message {
+        Some(message) => send(socket, &message.into()).await,
+        None => true,
+    }
+}
+
 async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     // One subscription id per accepted socket, so a subscribe-less fetch can echo a stable id
     // for the socket's lifetime without claiming `ownedSubscriptions`.
@@ -196,8 +258,11 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     let mut misses: u32 = 0;
     // Subscribed before the first request, so a change that lands between a snapshot and the
     // subscription is replayed rather than lost.
-    let mut changes = state.agent_changes.subscribe();
-    let mut notices = state.agent_events.subscribe();
+    let mut feeds = Feeds {
+        changes: state.agent_changes.subscribe(),
+        notices: state.agent_events.subscribe(),
+        pushes: state.push_events.subscribe(),
+    };
     let mut subscriptions = SocketState::default();
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -211,36 +276,11 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
                     break;
                 }
             }
-            notice = notices.recv() => match notice {
-                Ok(notice) => {
-                    // Turn events reach the sockets that watch the agent's timeline.
-                    if let Some(message) = turn_message(&subscriptions, notice) {
-                        if !send(socket, &message.into()).await {
-                            break;
-                        }
-                    }
+            feed = feeds.next() => {
+                if !forward_feed(socket, &state, &subscriptions, feed).await {
+                    break;
                 }
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "a socket fell behind the agent events");
-                }
-                Err(RecvError::Closed) => break,
-            },
-            change = changes.recv() => match change {
-                Ok(change) => {
-                    if let Some(subscription) = &subscriptions.directory {
-                        if let Some(update) = agent_update(&state, &change, subscription).await {
-                            if !send(socket, &update.into()).await {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    // Directory refreshes on the next reconnect; a resync needs a change log.
-                    tracing::warn!(skipped, "a socket fell behind the agent changes");
-                }
-                Err(RecvError::Closed) => break,
-            },
+            }
             _ = ticker.tick() => {
                 if awaiting_pong {
                     misses += 1;
@@ -519,6 +559,11 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
             Some(workspaces_response(state, request, subscription_id).await)
         }
+        SessionMessage::Known(KnownMessage::AgentPermissionResponse(message)) => {
+            // Its `requestId` names the question, so the answer is `agent_permission_resolved`.
+            permissions::answer(state, message).await;
+            None
+        }
         SessionMessage::Known(KnownMessage::CreateAgentRequest(request)) => {
             Some(lifecycle::create_agent(state, request).await)
         }
@@ -528,15 +573,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::CancelAgentRequest(request)) => {
             Some(lifecycle::cancel_agent(state, request).await)
         }
-        SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
-            Some(SessionMessage::Known(
-                KnownMessage::GetProvidersSnapshotResponse(Box::new(providers::snapshot(
-                    request,
-                    state.claude_binary.as_deref(),
-                    crate::state::now_rfc3339(),
-                ))),
-            ))
-        }
+        SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => Some(
+            providers::snapshot_message(request, state.claude_binary.as_deref()),
+        ),
         SessionMessage::Known(KnownMessage::FetchAgentRequest(request)) => {
             Some(agent_response(state, request).await)
         }
@@ -982,6 +1021,7 @@ async fn agents_response(
 /// Projects one stored agent onto the wire snapshot.
 pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
     AgentSnapshot {
+        pending_permissions: agent.pending_permissions.clone(),
         active_turn: agent.active_turn.as_ref().map(|turn| ActiveTurn {
             turn_id: turn.turn_id.clone(),
             started_at: turn.started_at.clone(),
@@ -999,7 +1039,6 @@ pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
         capabilities: AgentCapabilities::stored(),
         current_mode_id: agent.last_mode_id.clone(),
         available_modes: Vec::new(),
-        pending_permissions: Vec::new(),
         persistence: agent
             .persistence
             .as_ref()

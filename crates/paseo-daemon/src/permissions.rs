@@ -1,0 +1,382 @@
+//! Tool permission prompts between Claude Code and the app.
+//!
+//! With `--permission-prompt-tool=stdio` Claude Code stops at a tool that needs permission and
+//! sends a `can_use_tool` control request on stdout. The question is held here, shown to the app,
+//! and the app's answer is written back to Claude Code's stdin as a `control_response`.
+
+use std::sync::Arc;
+
+use paseo_model::agent::AttentionReason;
+use paseo_proto::permissions::{
+    AgentPermissionRequestMessage, AgentPermissionRequestPayload, AgentPermissionResolvedMessage,
+    AgentPermissionResolvedPayload, AgentPermissionResponseMessage, PermissionRequest,
+    PermissionResponse,
+};
+use paseo_proto::session::{KnownMessage, SessionMessage};
+use paseo_proto::timeline::AgentStreamEvent;
+use serde_json::{json, Map, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::process::ChildStdin;
+use tokio::sync::{oneshot, Mutex};
+
+use crate::history::claude::tool_detail;
+use crate::providers::CLAUDE;
+use crate::records::update_agent;
+use crate::state::{now_rfc3339, AgentNotice, DaemonState, PendingPermission, PermissionDecision};
+
+/// A turn's stdin, shared with the tasks that answer questions. `None` once the turn is over.
+pub type StdinHandle = Arc<Mutex<Option<ChildStdin>>>;
+
+/// What the model is told when a question is withdrawn instead of answered.
+const CANCELED: &str = "Permission request canceled";
+
+/// What the model is told when the user refuses without saying why.
+const DENIED_BY_USER: &str = "Denied by user";
+
+/// Tools whose permission is a plan or a question, which need screens this daemon does not serve.
+fn needs_unserved_screen(tool: &str) -> bool {
+    matches!(tool, "ExitPlanMode" | "AskUserQuestion")
+}
+
+/// Builds the question the app sees from Claude Code's `can_use_tool` request.
+fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> PermissionRequest {
+    let description = request
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
+    let suggestions = request
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .filter(|suggestions| !suggestions.is_empty())
+        .cloned();
+    let metadata = request
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(|tool_use_id| {
+            let mut metadata = Map::new();
+            metadata.insert("toolUseId".to_string(), json!(tool_use_id));
+            metadata
+        });
+    PermissionRequest {
+        id: id.to_string(),
+        provider: CLAUDE.to_string(),
+        name: tool.to_string(),
+        kind: "tool".to_string(),
+        description,
+        input: input.as_object().cloned(),
+        detail: Some(tool_detail(tool, input, None)),
+        suggestions,
+        metadata,
+    }
+}
+
+/// Writes one `control_response` line. A turn that already ended has no stdin and is skipped.
+async fn respond(stdin: &StdinHandle, cli_request_id: &str, payload: Value) {
+    let line = format!(
+        "{}\n",
+        json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": cli_request_id, "response": payload }
+        })
+    );
+    if let Some(writer) = stdin.lock().await.as_mut() {
+        if writer.write_all(line.as_bytes()).await.is_ok() {
+            let _ = writer.flush().await;
+        }
+    }
+}
+
+/// Answers a control request this daemon does not serve, so Claude Code does not wait for it.
+pub async fn refuse_control_request(stdin: &StdinHandle, cli_request_id: &str) {
+    let line = format!(
+        "{}\n",
+        json!({
+            "type": "control_response",
+            "response": { "subtype": "error", "request_id": cli_request_id,
+                          "error": "this daemon does not serve that control request" }
+        })
+    );
+    if let Some(writer) = stdin.lock().await.as_mut() {
+        if writer.write_all(line.as_bytes()).await.is_ok() {
+            let _ = writer.flush().await;
+        }
+    }
+}
+
+fn decision_payload(decision: &PermissionDecision) -> Value {
+    match decision {
+        PermissionDecision::Allow {
+            updated_input,
+            updated_permissions,
+        } => {
+            let mut payload = json!({ "behavior": "allow", "updatedInput": updated_input });
+            if let Some(permissions) = updated_permissions {
+                payload["updatedPermissions"] = json!(permissions);
+            }
+            payload
+        }
+        PermissionDecision::Deny { message, interrupt } => {
+            json!({ "behavior": "deny", "message": message, "interrupt": interrupt })
+        }
+    }
+}
+
+fn to_decision(response: &PermissionResponse, original_input: &Value) -> PermissionDecision {
+    match response {
+        PermissionResponse::Allow {
+            updated_input,
+            updated_permissions,
+            ..
+        } => PermissionDecision::Allow {
+            updated_input: updated_input
+                .clone()
+                .map_or_else(|| original_input.clone(), Value::Object),
+            updated_permissions: updated_permissions.clone(),
+        },
+        PermissionResponse::Deny {
+            message, interrupt, ..
+        } => PermissionDecision::Deny {
+            message: message
+                .clone()
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| DENIED_BY_USER.to_string()),
+            interrupt: interrupt.unwrap_or(false),
+        },
+    }
+}
+
+fn announce(state: &DaemonState, message: SessionMessage) {
+    // Nobody connected is fine.
+    let _ = state.push_events.send(message);
+}
+
+/// Claude Code asks for permission to use a tool.
+pub async fn on_can_use_tool(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    stdin: &StdinHandle,
+    cli_request_id: &str,
+    request: &Value,
+) {
+    let tool = request
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let input = request.get("input").cloned().unwrap_or(Value::Null);
+
+    if needs_unserved_screen(tool) {
+        let message = format!("{tool} needs a screen this daemon does not serve yet");
+        respond(
+            stdin,
+            cli_request_id,
+            json!({ "behavior": "deny", "message": message, "interrupt": false }),
+        )
+        .await;
+        return;
+    }
+
+    let id = format!("permission-{}", uuid::Uuid::new_v4());
+    let permission = build_request(&id, tool, &input, request);
+    let (decide, decided) = oneshot::channel();
+    state
+        .permissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            id.clone(),
+            PendingPermission {
+                agent_id: agent_id.to_string(),
+                cli_request_id: cli_request_id.to_string(),
+                input,
+                decide,
+            },
+        );
+
+    // The agent says it is waiting before anyone is told, so a fetch after the question sees it.
+    let entry = serde_json::to_value(&permission).unwrap_or(Value::Null);
+    update_agent(state, agent_id, |agent| {
+        agent.pending_permissions.push(entry);
+        agent.requires_attention = true;
+        agent.attention_reason = Some(AttentionReason::Permission);
+        agent.attention_timestamp = Some(now_rfc3339());
+    })
+    .await;
+
+    announce(
+        state,
+        SessionMessage::Known(KnownMessage::AgentPermissionRequest(Box::new(
+            AgentPermissionRequestMessage {
+                payload: AgentPermissionRequestPayload {
+                    agent_id: agent_id.to_string(),
+                    request: permission.clone(),
+                },
+            },
+        ))),
+    );
+    let _ = state.agent_events.send(AgentNotice {
+        agent_id: agent_id.to_string(),
+        event: AgentStreamEvent::PermissionRequested {
+            provider: CLAUDE.to_string(),
+            request: Box::new(permission),
+        },
+    });
+
+    let stdin = Arc::clone(stdin);
+    let cli_request_id = cli_request_id.to_string();
+    tokio::spawn(async move {
+        if let Ok(decision) = decided.await {
+            respond(&stdin, &cli_request_id, decision_payload(&decision)).await;
+        }
+    });
+}
+
+/// Resolves a pending question. `false` when there is none with that id for that agent, which is
+/// how a second answer to the same question is ignored.
+pub async fn resolve(
+    state: &Arc<DaemonState>,
+    permission_id: &str,
+    agent_id: Option<&str>,
+    response: PermissionResponse,
+) -> bool {
+    let pending = {
+        let mut pending = state
+            .permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let belongs = pending
+            .get(permission_id)
+            .is_some_and(|entry| agent_id.is_none_or(|agent| agent == entry.agent_id));
+        if belongs {
+            pending.remove(permission_id)
+        } else {
+            None
+        }
+    };
+    let Some(pending) = pending else { return false };
+
+    let decision = to_decision(&response, &pending.input);
+    let _ = pending.decide.send(decision);
+
+    update_agent(state, &pending.agent_id, |agent| {
+        agent
+            .pending_permissions
+            .retain(|entry| entry.get("id").and_then(Value::as_str) != Some(permission_id));
+        if agent.pending_permissions.is_empty()
+            && agent.attention_reason == Some(AttentionReason::Permission)
+        {
+            agent.requires_attention = false;
+            agent.attention_reason = None;
+            agent.attention_timestamp = None;
+        }
+    })
+    .await;
+
+    announce(
+        state,
+        SessionMessage::Known(KnownMessage::AgentPermissionResolved(
+            AgentPermissionResolvedMessage {
+                payload: AgentPermissionResolvedPayload {
+                    agent_id: pending.agent_id.clone(),
+                    request_id: permission_id.to_string(),
+                    resolution: response.clone(),
+                },
+            },
+        )),
+    );
+    let _ = state.agent_events.send(AgentNotice {
+        agent_id: pending.agent_id,
+        event: AgentStreamEvent::PermissionResolved {
+            provider: CLAUDE.to_string(),
+            request_id: permission_id.to_string(),
+            resolution: response,
+        },
+    });
+    true
+}
+
+fn withdrawn() -> PermissionResponse {
+    PermissionResponse::Deny {
+        selected_action_id: None,
+        message: Some(CANCELED.to_string()),
+        interrupt: None,
+    }
+}
+
+/// The ids of the agent's pending questions, optionally only the one Claude Code numbered.
+fn pending_ids(state: &DaemonState, agent_id: &str, cli_request_id: Option<&str>) -> Vec<String> {
+    state
+        .permissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, entry)| entry.agent_id == agent_id)
+        .filter(|(_, entry)| cli_request_id.is_none_or(|cli| cli == entry.cli_request_id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Withdraws every question the agent still has pending, because its turn is over.
+pub async fn cancel_all(state: &Arc<DaemonState>, agent_id: &str) {
+    for id in pending_ids(state, agent_id, None) {
+        resolve(state, &id, Some(agent_id), withdrawn()).await;
+    }
+}
+
+/// Withdraws the question Claude Code itself took back (`control_cancel_request`).
+pub async fn cancel_by_cli_id(state: &Arc<DaemonState>, agent_id: &str, cli_request_id: &str) {
+    for id in pending_ids(state, agent_id, Some(cli_request_id)) {
+        resolve(state, &id, Some(agent_id), withdrawn()).await;
+    }
+}
+
+/// The app's answer to a question.
+pub async fn answer(state: &Arc<DaemonState>, message: &AgentPermissionResponseMessage) {
+    let known = resolve(
+        state,
+        &message.request_id,
+        Some(&message.agent_id),
+        message.response.clone(),
+    )
+    .await;
+    if !known {
+        tracing::debug!(request = %message.request_id, "an answer to a question that is not pending");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_and_questions_are_not_shown() {
+        assert!(needs_unserved_screen("ExitPlanMode"));
+        assert!(needs_unserved_screen("AskUserQuestion"));
+        assert!(!needs_unserved_screen("Write"));
+    }
+
+    #[test]
+    fn an_allow_without_input_keeps_the_original_and_a_deny_has_defaults() {
+        let original = json!({ "file_path": "a.txt" });
+        let allow = PermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: None,
+            updated_permissions: None,
+        };
+        assert_eq!(
+            decision_payload(&to_decision(&allow, &original)),
+            json!({ "behavior": "allow", "updatedInput": original })
+        );
+
+        let deny = PermissionResponse::Deny {
+            selected_action_id: None,
+            message: Some(String::new()),
+            interrupt: None,
+        };
+        assert_eq!(
+            decision_payload(&to_decision(&deny, &original)),
+            json!({ "behavior": "deny", "message": "Denied by user", "interrupt": false })
+        );
+    }
+}

@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::permissions::{self, StdinHandle};
 use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE};
 use crate::records::update_agent;
 use crate::state::{AgentNotice, DaemonState, RunningTurn};
@@ -212,7 +213,10 @@ fn claude_args(agent: &StoredAgent) -> Vec<String> {
         format!("--permission-mode={mode}"),
     ];
     if mode == "bypassPermissions" {
+        // Nothing is asked in this mode, so there is nothing to route to the app.
         args.push("--allow-dangerously-skip-permissions".to_string());
+    } else {
+        args.push("--permission-prompt-tool=stdio".to_string());
     }
     if let Some(model) = agent
         .config
@@ -267,7 +271,7 @@ async fn drive(
         Ok(child) => child,
         Err(error) => return Outcome::Failed(format!("could not start claude: {error}")),
     };
-    let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+    let (Some(stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         return Outcome::Failed("could not attach to the claude process".to_string());
@@ -290,11 +294,18 @@ async fn drive(
         .persistence
         .as_ref()
         .map_or(String::new(), |handle| handle.session_id.clone());
+    let stdin: StdinHandle = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
     let line = format!("{}\n", user_line(prompt, &session_id));
-    if let Err(error) = stdin.write_all(line.as_bytes()).await {
-        return Outcome::Failed(format!("could not send the prompt to claude: {error}"));
+    {
+        let mut guard = stdin.lock().await;
+        let Some(writer) = guard.as_mut() else {
+            return Outcome::Failed("could not attach to the claude process".to_string());
+        };
+        if let Err(error) = writer.write_all(line.as_bytes()).await {
+            return Outcome::Failed(format!("could not send the prompt to claude: {error}"));
+        }
+        let _ = writer.flush().await;
     }
-    let _ = stdin.flush().await;
 
     let mut lines = BufReader::new(stdout).lines();
     let outcome = loop {
@@ -305,15 +316,8 @@ async fn drive(
             }
             next = lines.next_line() => match next {
                 Ok(Some(line)) => {
-                    let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-                    match message.get("type").and_then(Value::as_str) {
-                        Some("system") if message.get("subtype").and_then(Value::as_str) == Some("init") => {
-                            if let Some(session) = message.get("session_id").and_then(Value::as_str) {
-                                remember_session(state, &agent.id, session).await;
-                            }
-                        }
-                        Some("result") => break result_outcome(&message),
-                        _ => {}
+                    if let Some(outcome) = on_line(state, &agent.id, &stdin, &line).await {
+                        break outcome;
                     }
                 }
                 Ok(None) => {
@@ -329,7 +333,7 @@ async fn drive(
     };
 
     // The turn is over: closing stdin lets the process exit; a stuck one is killed.
-    drop(stdin);
+    stdin.lock().await.take();
     if tokio::time::timeout(EXIT_GRACE, child.wait())
         .await
         .is_err()
@@ -337,6 +341,43 @@ async fn drive(
         let _ = child.kill().await;
     }
     outcome
+}
+
+/// Reads one stdout line: the session, a permission question, or the result that ends the turn.
+async fn on_line(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    stdin: &StdinHandle,
+    line: &str,
+) -> Option<Outcome> {
+    let message = serde_json::from_str::<Value>(line).ok()?;
+    match message.get("type").and_then(Value::as_str) {
+        Some("system") if message.get("subtype").and_then(Value::as_str) == Some("init") => {
+            if let Some(session) = message.get("session_id").and_then(Value::as_str) {
+                remember_session(state, agent_id, session).await;
+            }
+        }
+        Some("control_request") => {
+            let id = message
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let request = message.get("request").unwrap_or(&Value::Null);
+            if request.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
+                permissions::on_can_use_tool(state, agent_id, stdin, id, request).await;
+            } else {
+                permissions::refuse_control_request(stdin, id).await;
+            }
+        }
+        Some("control_cancel_request") => {
+            if let Some(id) = message.get("request_id").and_then(Value::as_str) {
+                permissions::cancel_by_cli_id(state, agent_id, id).await;
+            }
+        }
+        Some("result") => return Some(result_outcome(&message)),
+        _ => {}
+    }
+    None
 }
 
 /// A `result` line: a success that is not flagged as an error ends the turn well.
@@ -392,6 +433,8 @@ async fn remember_session(state: &Arc<DaemonState>, agent_id: &str, session_id: 
 
 /// Settles the agent after its turn and announces how it ended.
 async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, outcome: Outcome) {
+    // A question still waiting has no turn left to answer it.
+    permissions::cancel_all(state, agent_id).await;
     let now = crate::state::now_rfc3339();
     let (status, attention, error) = match &outcome {
         Outcome::Completed => (AgentStatus::Idle, Some(AttentionReason::Finished), None),

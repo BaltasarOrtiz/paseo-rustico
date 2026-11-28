@@ -461,7 +461,7 @@ fn todo_snapshot(input: &Value) -> Option<TimelineItem> {
 
 /// The `detail` of a tool call. A tool this daemon does not know, or one whose input lacks the
 /// fields its detail requires, falls back to `unknown`, which always validates.
-fn tool_detail(name: &str, input: &Value, output: Option<&str>) -> Value {
+pub(crate) fn tool_detail(name: &str, input: &Value, output: Option<&str>) -> Value {
     let lower = name.to_lowercase();
     let text = |keys: &[&str]| {
         keys.iter()

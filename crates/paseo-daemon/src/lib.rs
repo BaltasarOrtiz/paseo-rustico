@@ -10,6 +10,7 @@
 
 pub mod history;
 pub mod lifecycle;
+pub mod permissions;
 pub mod providers;
 pub mod records;
 pub mod runner;

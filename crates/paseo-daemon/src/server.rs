@@ -217,6 +217,9 @@ async fn refresh_agents(state: &Arc<DaemonState>) {
     for agent in &mut next {
         if let Some(known) = current.iter().find(|known| known.id == agent.id) {
             agent.active_turn.clone_from(&known.active_turn);
+            agent
+                .pending_permissions
+                .clone_from(&known.pending_permissions);
         }
     }
 

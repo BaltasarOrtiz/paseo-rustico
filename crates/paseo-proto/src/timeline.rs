@@ -58,16 +58,20 @@ pub struct SetTimelineSubscriptionPayload {
     pub agent_ids: Vec<String>,
     /// Echo of the request id.
     pub request_id: String,
+    /// The id the host named this subscription, on an owned socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
 }
 
 impl SetTimelineSubscriptionResponse {
     /// Echoes a subscription request.
     #[must_use]
-    pub fn echo(request: &SetTimelineSubscriptionRequest) -> Self {
+    pub fn echo(request: &SetTimelineSubscriptionRequest, subscription_id: Option<String>) -> Self {
         Self {
             payload: SetTimelineSubscriptionPayload {
                 agent_ids: request.agent_ids.clone(),
                 request_id: request.request_id.clone(),
+                subscription_id,
             },
         }
     }
@@ -328,6 +332,9 @@ pub struct AgentStreamPayload {
     /// The timeline epoch the sequence belongs to. Present for timeline events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<String>,
+    /// The owned subscription this belongs to; absent for a legacy socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
 }
 
 /// A live event. Only timeline rows are produced: nothing here runs an agent.
@@ -397,6 +404,13 @@ pub enum AgentStreamEvent {
 }
 
 impl AgentStreamMessage {
+    /// This event, addressed to one owned subscription.
+    #[must_use]
+    pub fn tagged(mut self, subscription_id: Option<&str>) -> Self {
+        self.payload.subscription_id = subscription_id.map(str::to_string);
+        self
+    }
+
     /// A turn event: it carries no sequence or epoch, because it is not a timeline row.
     #[must_use]
     pub fn turn(
@@ -411,6 +425,7 @@ impl AgentStreamMessage {
                 timestamp: timestamp.into(),
                 seq: None,
                 epoch: None,
+                subscription_id: None,
             },
         }
     }
@@ -435,6 +450,7 @@ impl AgentStreamMessage {
                 timestamp: timestamp.into(),
                 seq: Some(seq),
                 epoch: Some(epoch.into()),
+                subscription_id: None,
             },
         }
     }
@@ -455,4 +471,7 @@ pub struct TimelineReplacementPayload {
     pub agent_id: String,
     /// The new epoch; the client fetches the timeline again.
     pub epoch: String,
+    /// The owned subscription this belongs to; absent for a legacy socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
 }

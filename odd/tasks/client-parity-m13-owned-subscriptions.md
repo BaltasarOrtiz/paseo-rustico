@@ -55,7 +55,7 @@ S11. Conventional commits, no `Co-Authored-By`; no push or PR.
 | --- | --- | --- | --- | --- |
 | T18.1 | Owned flag per socket, `subscription.release` for the streams that exist | S4, S5 | inline | done |
 | T18.2 | Agents and workspaces: server-assigned id, tagged `agent_update` | S4, S6 | inline | done |
-| T18.3 | Timeline: one subscription per request, tagged `agent_stream` | S4, S6 | inline | pending |
+| T18.3 | Timeline: one subscription per request, tagged `agent_stream` | S4, S6 | inline | done |
 | T18.4 | Session events and owned-only routing of the broadcasts | S6, S7 | inline | pending |
 | T18.5 | Claim `ownedSubscriptions`, re-run every earlier probe with the real client, record | S3 | inline | pending |
 
@@ -84,6 +84,10 @@ L6 (2026-11-28): slice 2 RED observed: 4 of 6 tests failed (the host did not nam
     the old replace-the-first rule and now passes for the right reason. GREEN: 351 tests. An owned socket keeps
     every directory subscription and pushes one `agent_update` per subscription, each tagged; a legacy socket
     still keeps only the latest, pinned by a control test.
+L7 (2026-11-28): slice 3 RED observed: 4 of 5 owned-timeline tests failed (no id in the answer, no tag on the
+    push); the legacy control passed. GREEN: 356 tests. An owned socket's request replaces nothing: each is its
+    own subscription holding its own agents, an agent held by two is streamed to both (one tagged message each),
+    and the turn events (`agent_stream` turn) and `agent.timeline.replacement` are tagged the same way.
 
 Risk: item 3 (new request/answer pairs and, in the last slice, a flag that changes which mode the real client
 uses) and item 6 for the routing change: a mistake there is silent, since an untagged push is ignored by the

@@ -235,7 +235,7 @@ async fn forward_feed(
         // Everyone hears these: upstream's legacy feed has no subscription.
         Feed::Push(Ok(message)) => vec![message],
         // Turn and permission events reach the sockets that watch the agent's timeline.
-        Feed::Notice(Ok(notice)) => turn_message(subscriptions, notice).into_iter().collect(),
+        Feed::Notice(Ok(notice)) => turn_messages(subscriptions, &notice),
         Feed::Change(Ok(change)) => {
             let mut updates = Vec::new();
             for subscription in &subscriptions.directories {
@@ -299,9 +299,9 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
                     break;
                 }
             }
-            _ = stream_ticker.tick(), if !subscriptions.timelines.is_empty() => {
+            _ = stream_ticker.tick(), if subscriptions.watches_timelines() => {
                 // Claude Code appends to the transcript from outside this daemon.
-                let updates = stream_updates(&state, &mut subscriptions.timelines).await;
+                let updates = timeline_updates(&state, &mut subscriptions).await;
                 if !send_all(socket, updates).await {
                     break;
                 }
@@ -369,6 +369,25 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
     close(socket, CloseCode::Normal, "closing").await;
 }
 
+impl SocketState {
+    /// Whether any timeline is being watched, which is what the poll serves.
+    fn watches_timelines(&self) -> bool {
+        !self.timelines.is_empty() || self.owned_timelines.values().any(|held| !held.is_empty())
+    }
+}
+
+/// What the watched timelines did since the last look, for every subscription the socket holds.
+async fn timeline_updates(
+    state: &Arc<DaemonState>,
+    subscriptions: &mut SocketState,
+) -> Vec<SessionMessage> {
+    let mut updates = stream_updates(state, &mut subscriptions.timelines, None).await;
+    for (id, watched) in &mut subscriptions.owned_timelines {
+        updates.extend(stream_updates(state, watched, Some(id)).await);
+    }
+    updates
+}
+
 /// What one socket asked to be pushed.
 #[derive(Default)]
 struct SocketState {
@@ -379,6 +398,9 @@ struct SocketState {
     directories: Vec<AgentSubscription>,
     /// Set by `agent.timeline.set_subscription.request`, keyed by agent id.
     timelines: HashMap<String, WatchedTimeline>,
+    /// Set by the same request on an owned socket: one entry per subscription, keyed by its id, each
+    /// holding its own agents.
+    owned_timelines: HashMap<String, HashMap<String, WatchedTimeline>>,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
     checkout_diffs: HashMap<String, WatchedDiff>,
     /// Set by `fs.file.subscribe.request`, keyed by subscription id.
@@ -424,13 +446,27 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<SessionMessage>) -> bool
 }
 
 /// The `agent_stream` for a turn event, when the socket watches that agent.
-fn turn_message(subscriptions: &SocketState, notice: AgentNotice) -> Option<SessionMessage> {
-    if !subscriptions.timelines.contains_key(&notice.agent_id) {
-        return None;
+fn turn_messages(subscriptions: &SocketState, notice: &AgentNotice) -> Vec<SessionMessage> {
+    let message = |tag: Option<&str>| {
+        SessionMessage::Known(KnownMessage::AgentStream(Box::new(
+            AgentStreamMessage::turn(
+                notice.agent_id.clone(),
+                notice.event.clone(),
+                crate::state::now_rfc3339(),
+            )
+            .tagged(tag),
+        )))
+    };
+    let mut messages = Vec::new();
+    if subscriptions.timelines.contains_key(&notice.agent_id) {
+        messages.push(message(None));
     }
-    Some(SessionMessage::Known(KnownMessage::AgentStream(Box::new(
-        AgentStreamMessage::turn(notice.agent_id, notice.event, crate::state::now_rfc3339()),
-    ))))
+    for (id, watched) in &subscriptions.owned_timelines {
+        if watched.contains_key(&notice.agent_id) {
+            messages.push(message(Some(id)));
+        }
+    }
+    messages
 }
 
 /// Reads an agent's transcript off the async threads.
@@ -493,6 +529,7 @@ async fn watch_timelines(
 async fn stream_updates(
     state: &Arc<DaemonState>,
     watched: &mut HashMap<String, WatchedTimeline>,
+    tag: Option<&str>,
 ) -> Vec<SessionMessage> {
     let mut messages = Vec::new();
     for (id, position) in watched.iter_mut() {
@@ -512,6 +549,7 @@ async fn stream_updates(
                     payload: TimelineReplacementPayload {
                         agent_id: id.clone(),
                         epoch: snapshot.epoch.clone(),
+                        subscription_id: tag.map(str::to_string),
                     },
                 },
             )));
@@ -528,7 +566,8 @@ async fn stream_updates(
                     row.timestamp.clone(),
                     row.seq,
                     snapshot.epoch.clone(),
-                ),
+                )
+                .tagged(tag),
             ))));
         }
         position.sent_rows = position.sent_rows.max(snapshot.rows.len());
@@ -584,7 +623,17 @@ async fn handle_text(
                     }
                 }
                 SessionMessage::Known(KnownMessage::SetTimelineSubscriptionRequest(request)) => {
-                    watch_timelines(state, &request.agent_ids, &mut subscriptions.timelines).await;
+                    if subscriptions.owned {
+                        // Its own subscription: it replaces nothing, and is released by id.
+                        let mut watched = HashMap::new();
+                        watch_timelines(state, &request.agent_ids, &mut watched).await;
+                        subscriptions
+                            .owned_timelines
+                            .insert(request_subscription.clone(), watched);
+                    } else {
+                        watch_timelines(state, &request.agent_ids, &mut subscriptions.timelines)
+                            .await;
+                    }
                 }
                 _ => {}
             }
@@ -675,7 +724,10 @@ async fn dispatch(
             // unblock the screen that waits on it.
             Some(SessionMessage::Known(
                 KnownMessage::SetTimelineSubscriptionResponse(
-                    SetTimelineSubscriptionResponse::echo(request),
+                    SetTimelineSubscriptionResponse::echo(
+                        request,
+                        subscriptions.owned.then(|| subscription_id.to_string()),
+                    ),
                 ),
             ))
         }
@@ -748,6 +800,7 @@ fn release(
 ) -> SessionMessage {
     let id = &request.subscription_id;
     subscriptions.directories.retain(|held| &held.id != id);
+    subscriptions.owned_timelines.remove(id);
     subscriptions.checkout_diffs.remove(id);
     subscriptions.files.remove(id);
     SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(

@@ -38,6 +38,18 @@ async fn server_info_claims_only_implemented_rpcs() {
         claimed(features, "projectList"),
         "projectList is implemented and must stay claimed; features = {features}"
     );
+    // Without this flag the client never sends `agent.timeline.set_subscription.request` and
+    // waits for the daemon to push every agent's stream, so the stream could never reach it.
+    assert!(
+        claimed(features, "selectiveAgentTimeline"),
+        "the timeline subscription is implemented and must be claimed; features = {features}"
+    );
+    for unimplemented in ["wholeTurnTimeline", "timelineFreshnessCheck"] {
+        assert!(
+            !claimed(features, unimplemented),
+            "{unimplemented} has no implementation behind it; features = {features}"
+        );
+    }
 
     drop(ws);
     drop(harness);

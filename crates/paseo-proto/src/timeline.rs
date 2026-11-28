@@ -298,3 +298,84 @@ pub struct TimelineEntry {
     /// What was folded into it.
     pub collapsed: Vec<Collapsed>,
 }
+
+/// `agent_stream`: one live event of an agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentStreamMessage {
+    /// The event.
+    pub payload: AgentStreamPayload,
+}
+
+/// The body of an `agent_stream`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStreamPayload {
+    /// The agent it belongs to.
+    pub agent_id: String,
+    /// What happened.
+    pub event: AgentStreamEvent,
+    /// When it happened, ISO-8601.
+    pub timestamp: String,
+    /// The row's source sequence. Present for timeline events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// The timeline epoch the sequence belongs to. Present for timeline events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+}
+
+/// A live event. Only timeline rows are produced: nothing here runs an agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentStreamEvent {
+    /// A row was added to the conversation.
+    Timeline {
+        /// The provider that produced it.
+        provider: String,
+        /// The row.
+        item: TimelineItem,
+    },
+}
+
+impl AgentStreamMessage {
+    /// A row appended to an agent's timeline.
+    #[must_use]
+    pub fn timeline(
+        agent_id: impl Into<String>,
+        provider: impl Into<String>,
+        item: TimelineItem,
+        timestamp: impl Into<String>,
+        seq: u64,
+        epoch: impl Into<String>,
+    ) -> Self {
+        Self {
+            payload: AgentStreamPayload {
+                agent_id: agent_id.into(),
+                event: AgentStreamEvent::Timeline {
+                    provider: provider.into(),
+                    item,
+                },
+                timestamp: timestamp.into(),
+                seq: Some(seq),
+                epoch: Some(epoch.into()),
+            },
+        }
+    }
+}
+
+/// `agent.timeline.replacement`: the client's copy of a timeline no longer applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineReplacementMessage {
+    /// The body.
+    pub payload: TimelineReplacementPayload,
+}
+
+/// The body of a replacement notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineReplacementPayload {
+    /// The agent whose timeline was replaced.
+    pub agent_id: String,
+    /// The new epoch; the client fetches the timeline again.
+    pub epoch: String,
+}

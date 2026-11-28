@@ -876,3 +876,29 @@ transcripts copied from this machine (770 KB and 3.4 MB). Every step passed:
 
 Not exercised: the Expo app's own screens (only the client library the app uses), `agent_stream`,
 and a transcript that grows while an agent runs.
+
+### M3.5 agent_stream from transcript growth (`odd/tasks/client-parity-m3-agent-stream.md`)
+
+A socket that subscribed with `agent.timeline.set_subscription.request` receives, about once a
+second, one `agent_stream` timeline event per row Claude Code appended to a watched agent's
+transcript since the socket subscribed (history is fetched, never replayed). `seq` is the row's
+source sequence, the same numbering `fetch_agent_timeline` uses, and `epoch` is the agent's
+timeline epoch. When a transcript stops being an extension of what was read (shorter, or the row at
+the old end changed) the agent gets a new epoch and the socket one `agent.timeline.replacement`.
+
+Finding: the client library sends the subscription request only to a daemon that claims
+`selectiveAgentTimeline` (`packages/client/src/connection/legacy.ts:119-121`); otherwise it sends
+nothing and expects every agent's stream to be pushed. The flag is claimed now and pinned by
+`tests/features.rs` together with the two timeline flags that stay off.
+
+Observed with the real client: four appended rows arrived as `agent_stream` with seq 31-34, in the
+fetch's epoch, and the earlier probes still passed (paging 156 entries, forward catch-up equal).
+
+Advisories:
+
+1. No `turn_started`, `turn_completed`, `permission_*`, `attention_required` or `agent_status`:
+   nothing here runs an agent, so a watched agent's status in the sidebar does not change.
+2. The stream is polled once a second; a deleted transcript keeps the socket's position and does
+   not announce anything.
+3. The client's own live-row rules decide what it shows: a row whose `seq` is not `endSeq + 1`
+   triggers its catch-up fetch, which this daemon answers from the same rows.

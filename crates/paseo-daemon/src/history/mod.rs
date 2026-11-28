@@ -14,15 +14,55 @@ use paseo_proto::timeline::TimelineItem;
 use crate::state::{CachedTimeline, DaemonState};
 use projection::{project, Projection};
 
-/// The conversation of one agent, projected into the entries the app shows.
+/// One item of the flat, ordered conversation, before it is projected into entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceRow {
+    /// 1-based position in the flat list.
+    pub seq: u64,
+    /// When it happened, ISO-8601.
+    pub timestamp: String,
+    /// The row.
+    pub item: TimelineItem,
+}
+
+/// Everything read from one agent's transcript.
+#[derive(Debug)]
+pub struct TimelineSnapshot {
+    /// Identifies this reading. It changes when the transcript stops being an extension of what
+    /// was read before, which tells every client holding a cursor to start again.
+    pub epoch: String,
+    /// The flat conversation, in file order.
+    pub rows: Vec<SourceRow>,
+    /// The rows folded into the entries the app shows.
+    pub projection: Projection,
+}
+
+impl TimelineSnapshot {
+    /// A reading with no rows: an agent that has no transcript to read.
+    #[must_use]
+    pub fn empty(epoch: String, provider: &str) -> Self {
+        Self {
+            epoch,
+            rows: Vec::new(),
+            projection: project(provider, &[]),
+        }
+    }
+}
+
+/// The conversation of one agent.
 ///
 /// Only Claude Code agents have a transcript to read. Every other agent, an agent without a
 /// session, a missing file and an unreadable file all give an empty timeline, never an error:
-/// the agent still opens. A projection is kept until the transcript's size or modification time
+/// the agent still opens. A snapshot is kept until the transcript's size or modification time
 /// changes.
 #[must_use]
-pub fn projection_for(state: &DaemonState, agent: &StoredAgent) -> Arc<Projection> {
-    let empty = || Arc::new(project(&agent.provider, &[]));
+pub fn snapshot_for(state: &DaemonState, agent: &StoredAgent) -> Arc<TimelineSnapshot> {
+    let empty = || {
+        Arc::new(TimelineSnapshot::empty(
+            state.timeline_epoch.clone(),
+            &agent.provider,
+        ))
+    };
     if agent.provider != "claude" {
         return empty();
     }
@@ -46,9 +86,10 @@ pub fn projection_for(state: &DaemonState, agent: &StoredAgent) -> Arc<Projectio
         .timelines
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(cached) = cache.get(&key) {
+    let previous = cache.get(&key);
+    if let Some(cached) = previous {
         if cached.len == len && cached.modified == modified {
-            return Arc::clone(&cached.projection);
+            return Arc::clone(&cached.snapshot);
         }
     }
 
@@ -65,25 +106,33 @@ pub fn projection_for(state: &DaemonState, agent: &StoredAgent) -> Arc<Projectio
             item,
         })
         .collect();
-    let projection = Arc::new(project(&agent.provider, &rows));
+
+    let epoch = match previous {
+        None => state.timeline_epoch.clone(),
+        Some(cached) if extends(&cached.snapshot.rows, &rows) => cached.snapshot.epoch.clone(),
+        Some(_) => uuid::Uuid::new_v4().to_string(),
+    };
+    let snapshot = Arc::new(TimelineSnapshot {
+        epoch,
+        projection: project(&agent.provider, &rows),
+        rows,
+    });
     cache.insert(
         key,
         CachedTimeline {
             len,
             modified,
-            projection: Arc::clone(&projection),
+            snapshot: Arc::clone(&snapshot),
         },
     );
-    projection
+    snapshot
 }
 
-/// One item of the flat, ordered conversation, before it is projected into entries.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SourceRow {
-    /// 1-based position in the flat list.
-    pub seq: u64,
-    /// When it happened, ISO-8601.
-    pub timestamp: String,
-    /// The row.
-    pub item: TimelineItem,
+/// Whether `new` only adds rows to `old`. Comparing the last old row is enough to notice a
+/// rewrite: Claude Code appends, so a changed or missing row means the file was replaced.
+fn extends(old: &[SourceRow], new: &[SourceRow]) -> bool {
+    match old.last() {
+        None => true,
+        Some(last) => new.get(old.len() - 1) == Some(last),
+    }
 }

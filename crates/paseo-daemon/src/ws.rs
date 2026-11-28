@@ -11,6 +11,7 @@
 //! daemon never sends one as a protocol message. A message larger than
 //! [`MAX_WEBSOCKET_MESSAGE_BYTES`] closes the socket with `1009`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,14 +37,18 @@ use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::timeline::{
-    FetchAgentTimelinePayload, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
-    SetTimelineSubscriptionResponse, TimelineCursor, TimelineDirection, TimelineWindow,
+    AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
+    FetchAgentTimelineResponse, SetTimelineSubscriptionResponse, TimelineCursor, TimelineDirection,
+    TimelineReplacementMessage, TimelineReplacementPayload, TimelineWindow,
 };
 
 use crate::history::{self, projection::PageRequest};
 
 /// How many entries a timeline page holds when the request does not say.
 const DEFAULT_TIMELINE_LIMIT: u64 = 200;
+
+/// How often a transcript watched by a socket is checked for new rows.
+const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(1);
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -190,13 +195,29 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     // Subscribed before the first request, so a change that lands between a snapshot and the
     // subscription is replayed rather than lost.
     let mut changes = state.agent_changes.subscribe();
-    let mut agent_subscription: Option<AgentSubscription> = None;
+    let mut subscriptions = SocketState::default();
+    let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
+    stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = stream_ticker.tick(), if !subscriptions.timelines.is_empty() => {
+                // Claude Code appends to the transcript from outside this daemon.
+                let updates = stream_updates(&state, &mut subscriptions.timelines).await;
+                let mut writable = true;
+                for update in updates {
+                    if !send(socket, &update.into()).await {
+                        writable = false;
+                        break;
+                    }
+                }
+                if !writable {
+                    break;
+                }
+            }
             change = changes.recv() => match change {
                 Ok(change) => {
-                    if let Some(subscription) = &agent_subscription {
+                    if let Some(subscription) = &subscriptions.directory {
                         if let Some(update) = agent_update(&state, &change, subscription).await {
                             if !send(socket, &update.into()).await {
                                 break;
@@ -245,7 +266,7 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
                             socket,
                             &state,
                             &subscription_id,
-                            &mut agent_subscription,
+                            &mut subscriptions,
                             text.as_str(),
                         )
                         .await
@@ -268,12 +289,132 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>) {
     close(socket, CloseCode::Normal, "closing").await;
 }
 
+/// What one socket asked to be pushed.
+#[derive(Default)]
+struct SocketState {
+    /// Set by a subscribing `fetch_agents_request`.
+    directory: Option<AgentSubscription>,
+    /// Set by `agent.timeline.set_subscription.request`, keyed by agent id.
+    timelines: HashMap<String, WatchedTimeline>,
+}
+
+/// Where a socket stands in one agent's timeline.
+struct WatchedTimeline {
+    /// The epoch the socket last heard of.
+    epoch: String,
+    /// How many source rows it has been told about, either by subscribing or by the stream.
+    sent_rows: usize,
+}
+
+/// Reads an agent's transcript off the async threads.
+async fn read_snapshot(
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+) -> Arc<history::TimelineSnapshot> {
+    tokio::task::spawn_blocking({
+        let state = Arc::clone(state);
+        let agent = agent.clone();
+        move || history::snapshot_for(&state, &agent)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Arc::new(history::TimelineSnapshot::empty(
+            state.timeline_epoch.clone(),
+            &agent.provider,
+        ))
+    })
+}
+
+/// Replaces the agents a socket watches. An agent kept in the list keeps its position; a new one
+/// starts at the end of its current rows, because history is fetched, never streamed.
+async fn watch_timelines(
+    state: &Arc<DaemonState>,
+    agent_ids: &[String],
+    watched: &mut HashMap<String, WatchedTimeline>,
+) {
+    let mut next = HashMap::new();
+    for id in agent_ids {
+        if next.contains_key(id) {
+            continue;
+        }
+        if let Some(existing) = watched.remove(id) {
+            next.insert(id.clone(), existing);
+            continue;
+        }
+        let agent = state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| &agent.id == id)
+            .cloned();
+        let Some(agent) = agent else { continue };
+        let snapshot = read_snapshot(state, &agent).await;
+        next.insert(
+            id.clone(),
+            WatchedTimeline {
+                epoch: snapshot.epoch.clone(),
+                sent_rows: snapshot.rows.len(),
+            },
+        );
+    }
+    *watched = next;
+}
+
+/// What the watched agents did since the last look: a replacement notice when the transcript was
+/// replaced, else one `agent_stream` per row appended.
+async fn stream_updates(
+    state: &Arc<DaemonState>,
+    watched: &mut HashMap<String, WatchedTimeline>,
+) -> Vec<SessionMessage> {
+    let mut messages = Vec::new();
+    for (id, position) in watched.iter_mut() {
+        let agent = state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| &agent.id == id)
+            .cloned();
+        let Some(agent) = agent else { continue };
+        let snapshot = read_snapshot(state, &agent).await;
+
+        if snapshot.epoch != position.epoch {
+            messages.push(SessionMessage::Known(KnownMessage::TimelineReplacement(
+                TimelineReplacementMessage {
+                    payload: TimelineReplacementPayload {
+                        agent_id: id.clone(),
+                        epoch: snapshot.epoch.clone(),
+                    },
+                },
+            )));
+            position.epoch.clone_from(&snapshot.epoch);
+            position.sent_rows = snapshot.rows.len();
+            continue;
+        }
+        for row in snapshot.rows.iter().skip(position.sent_rows) {
+            messages.push(SessionMessage::Known(KnownMessage::AgentStream(Box::new(
+                AgentStreamMessage::timeline(
+                    id.clone(),
+                    agent.provider.clone(),
+                    row.item.clone(),
+                    row.timestamp.clone(),
+                    row.seq,
+                    snapshot.epoch.clone(),
+                ),
+            ))));
+        }
+        position.sent_rows = position.sent_rows.max(snapshot.rows.len());
+    }
+    messages
+}
+
 /// Handles one text frame. Returns `false` when the socket can no longer be written.
 async fn handle_text(
     socket: &mut WebSocket,
     state: &Arc<DaemonState>,
     subscription_id: &str,
-    agent_subscription: &mut Option<AgentSubscription>,
+    subscriptions: &mut SocketState,
     text: &str,
 ) -> bool {
     let frame = match InboundFrame::from_json(text) {
@@ -294,14 +435,19 @@ async fn handle_text(
             true
         }
         InboundFrame::Session(frame) => {
-            if let SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) = &frame.message
-            {
-                // The latest subscribing fetch decides what this socket is pushed.
-                if let Some(subscription) =
-                    AgentSubscription::from_request(request, subscription_id)
-                {
-                    *agent_subscription = Some(subscription);
+            match &frame.message {
+                SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
+                    // The latest subscribing fetch decides what this socket is pushed.
+                    if let Some(subscription) =
+                        AgentSubscription::from_request(request, subscription_id)
+                    {
+                        subscriptions.directory = Some(subscription);
+                    }
                 }
+                SessionMessage::Known(KnownMessage::SetTimelineSubscriptionRequest(request)) => {
+                    watch_timelines(state, &request.agent_ids, &mut subscriptions.timelines).await;
+                }
+                _ => {}
             }
             match dispatch(state, &frame.message, subscription_id).await {
                 Some(response) => send(socket, &response.into()).await,
@@ -635,15 +781,9 @@ async fn timeline_response(
 
     let payload = match found {
         Some(agent) => {
-            // Reading and converting a transcript is blocking work.
-            let projection = tokio::task::spawn_blocking({
-                let state = Arc::clone(state);
-                let agent = agent.clone();
-                move || history::projection_for(&state, &agent)
-            })
-            .await
-            .unwrap_or_else(|_| Arc::new(history::projection::project(&agent.provider, &[])));
-            let epoch = state.timeline_epoch.clone();
+            let snapshot = read_snapshot(state, &agent).await;
+            let projection = &snapshot.projection;
+            let epoch = snapshot.epoch.clone();
 
             let stale_cursor = request
                 .cursor

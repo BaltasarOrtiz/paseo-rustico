@@ -17,14 +17,14 @@ use tokio::sync::{broadcast, RwLock};
 /// How many unread agent changes a socket may fall behind before it starts missing some.
 const AGENT_CHANGE_BACKLOG: usize = 256;
 
-/// A projection kept until its transcript changes.
+/// A reading of a transcript, kept until the transcript changes.
 pub struct CachedTimeline {
     /// Size of the transcript when it was read.
     pub len: u64,
     /// Modification time of the transcript when it was read.
     pub modified: Option<SystemTime>,
     /// What was built from it.
-    pub projection: Arc<crate::history::projection::Projection>,
+    pub snapshot: Arc<crate::history::TimelineSnapshot>,
 }
 
 /// One agent whose stored record was added, changed or removed.
@@ -129,6 +129,8 @@ impl DaemonState {
         features.claim("projectList");
         features.claim("workspaceMultiplicity");
         features.claim("daemonStatusRpc");
+        // The client sends the timeline subscription only to a daemon that claims this.
+        features.claim("selectiveAgentTimeline");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

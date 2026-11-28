@@ -28,8 +28,8 @@ use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
 use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
 use crate::timeline::{
-    FetchAgentTimelineRequest, FetchAgentTimelineResponse, SetTimelineSubscriptionRequest,
-    SetTimelineSubscriptionResponse,
+    AgentStreamMessage, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
+    SetTimelineSubscriptionRequest, SetTimelineSubscriptionResponse, TimelineReplacementMessage,
 };
 use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
@@ -88,6 +88,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchAgentTimelineRequest`].
     #[serde(rename = "fetch_agent_timeline_response")]
     FetchAgentTimelineResponse(Box<FetchAgentTimelineResponse>),
+    /// A live event of one agent, pushed to sockets subscribed to its timeline.
+    #[serde(rename = "agent_stream")]
+    AgentStream(Box<AgentStreamMessage>),
+    /// The timeline a socket holds for an agent no longer applies.
+    #[serde(rename = "agent.timeline.replacement")]
+    TimelineReplacement(TimelineReplacementMessage),
     /// A live change to the agent directory, pushed to subscribed sockets.
     #[serde(rename = "agent_update")]
     AgentUpdate(AgentUpdateMessage),
@@ -129,6 +135,8 @@ impl KnownMessage {
         "fetch_agents_request",
         "fetch_agents_response",
         "agent_update",
+        "agent_stream",
+        "agent.timeline.replacement",
         "fetch_agent_request",
         "fetch_agent_response",
         "agent.timeline.set_subscription.request",
@@ -211,6 +219,8 @@ impl SessionMessage {
                 KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",
                 KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
                 KnownMessage::AgentUpdate(_) => "agent_update",
+                KnownMessage::AgentStream(_) => "agent_stream",
+                KnownMessage::TimelineReplacement(_) => "agent.timeline.replacement",
                 KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
                 KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
                 KnownMessage::SetTimelineSubscriptionRequest(_) => {

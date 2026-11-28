@@ -16,12 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent_config::{
-    SetAgentModeRequest, SetAgentModeResponse, SetAgentModelRequest, SetAgentModelResponse,
+    AgentConfigApplyRequest, AgentConfigApplyResponse, SetAgentFeatureRequest,
+    SetAgentFeatureResponse, SetAgentModeRequest, SetAgentModeResponse, SetAgentModelRequest,
+    SetAgentModelResponse, SetAgentThinkingRequest, SetAgentThinkingResponse,
 };
 use crate::agents::{
     AgentUpdateMessage, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
     FetchAgentsResponse,
 };
+use crate::attention::AgentAttentionRequiredMessage;
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -123,6 +126,27 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::SetAgentModelRequest`].
     #[serde(rename = "set_agent_model_response")]
     SetAgentModelResponse(SetAgentModelResponse),
+    /// Change an agent's thinking level.
+    #[serde(rename = "set_agent_thinking_request")]
+    SetAgentThinkingRequest(SetAgentThinkingRequest),
+    /// The answer to [`KnownMessage::SetAgentThinkingRequest`].
+    #[serde(rename = "set_agent_thinking_response")]
+    SetAgentThinkingResponse(SetAgentThinkingResponse),
+    /// Toggle one named provider feature.
+    #[serde(rename = "set_agent_feature_request")]
+    SetAgentFeatureRequest(SetAgentFeatureRequest),
+    /// The answer to [`KnownMessage::SetAgentFeatureRequest`].
+    #[serde(rename = "set_agent_feature_response")]
+    SetAgentFeatureResponse(SetAgentFeatureResponse),
+    /// Apply several settings of one agent in a single request.
+    #[serde(rename = "agent.config.apply.request")]
+    AgentConfigApplyRequest(AgentConfigApplyRequest),
+    /// The answer to [`KnownMessage::AgentConfigApplyRequest`].
+    #[serde(rename = "agent.config.apply.response")]
+    AgentConfigApplyResponse(AgentConfigApplyResponse),
+    /// An agent needs the human, announced on the feed every socket receives.
+    #[serde(rename = "agent_attention_required")]
+    AgentAttentionRequired(AgentAttentionRequiredMessage),
     /// Fetch one agent.
     #[serde(rename = "fetch_agent_request")]
     FetchAgentRequest(FetchAgentRequest),
@@ -204,6 +228,13 @@ impl KnownMessage {
         "set_agent_mode_response",
         "set_agent_model_request",
         "set_agent_model_response",
+        "set_agent_thinking_request",
+        "set_agent_thinking_response",
+        "set_agent_feature_request",
+        "set_agent_feature_response",
+        "agent.config.apply.request",
+        "agent.config.apply.response",
+        "agent_attention_required",
         "fetch_agent_request",
         "fetch_agent_response",
         "agent.timeline.set_subscription.request",
@@ -302,6 +333,13 @@ impl SessionMessage {
                 KnownMessage::SetAgentModeResponse(_) => "set_agent_mode_response",
                 KnownMessage::SetAgentModelRequest(_) => "set_agent_model_request",
                 KnownMessage::SetAgentModelResponse(_) => "set_agent_model_response",
+                KnownMessage::SetAgentThinkingRequest(_) => "set_agent_thinking_request",
+                KnownMessage::SetAgentThinkingResponse(_) => "set_agent_thinking_response",
+                KnownMessage::SetAgentFeatureRequest(_) => "set_agent_feature_request",
+                KnownMessage::SetAgentFeatureResponse(_) => "set_agent_feature_response",
+                KnownMessage::AgentConfigApplyRequest(_) => "agent.config.apply.request",
+                KnownMessage::AgentConfigApplyResponse(_) => "agent.config.apply.response",
+                KnownMessage::AgentAttentionRequired(_) => "agent_attention_required",
                 KnownMessage::FetchAgentRequest(_) => "fetch_agent_request",
                 KnownMessage::FetchAgentResponse(_) => "fetch_agent_response",
                 KnownMessage::SetTimelineSubscriptionRequest(_) => {
@@ -374,6 +412,15 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::SetAgentModelRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetAgentThinkingRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetAgentFeatureRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::AgentConfigApplyRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FetchAgentRequest(request)) => {
@@ -600,6 +647,182 @@ mod tests {
             SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(_))
         ));
         assert_eq!(message.request_id(), Some("cfg-1"));
+    }
+
+    /// Parses `input`, asserting it is modelled rather than passed through untouched.
+    fn known(input: &serde_json::Value) -> SessionMessage {
+        let message = SessionMessage::from_value(input.clone()).unwrap();
+        assert!(
+            matches!(message, SessionMessage::Known(_)),
+            "{} is not modelled",
+            input["type"]
+        );
+        message
+    }
+
+    #[test]
+    fn the_attention_message_round_trips_with_and_without_a_notification() {
+        let with_notification = serde_json::json!({
+            "type": "agent_attention_required",
+            "payload": {
+                "agentId": "agt_1",
+                "reason": "permission",
+                "timestamp": "2026-11-28T00:00:00Z",
+                "shouldNotify": true,
+                "notification": {
+                    "title": "Agent needs permission",
+                    "body": "Permission requested.",
+                    "data": {
+                        "serverId": "srv-1",
+                        "workspaceId": "wks_1",
+                        "agentId": "agt_1",
+                        "reason": "permission"
+                    }
+                }
+            }
+        });
+        let message = known(&with_notification);
+        assert_eq!(message.message_type(), "agent_attention_required");
+        assert_eq!(message.request_id(), None);
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), with_notification);
+
+        let bare = serde_json::json!({
+            "type": "agent_attention_required",
+            "payload": {
+                "agentId": "agt_1",
+                "reason": "finished",
+                "timestamp": "2026-11-28T00:00:00Z",
+                "shouldNotify": true
+            }
+        });
+        let message = known(&bare);
+        assert_eq!(serde_json::to_value(&message).unwrap(), bare);
+    }
+
+    #[test]
+    fn the_thinking_messages_round_trip() {
+        let request = serde_json::json!({
+            "type": "set_agent_thinking_request",
+            "requestId": "think-1",
+            "agentId": "agt_1",
+            "thinkingOptionId": "high"
+        });
+        let message = known(&request);
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("think-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let cleared = serde_json::json!({
+            "type": "set_agent_thinking_request",
+            "requestId": "think-2",
+            "agentId": "agt_1",
+            "thinkingOptionId": null
+        });
+        let message = known(&cleared);
+        assert_eq!(serde_json::to_value(&message).unwrap(), cleared);
+
+        let response = serde_json::json!({
+            "type": "set_agent_thinking_response",
+            "payload": {
+                "requestId": "think-1",
+                "agentId": "agt_1",
+                "accepted": true,
+                "error": null,
+                "notice": { "type": "warning", "message": "Thinking level applies next turn" }
+            }
+        });
+        let message = known(&response);
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_feature_messages_round_trip() {
+        let request = serde_json::json!({
+            "type": "set_agent_feature_request",
+            "requestId": "feat-1",
+            "agentId": "agt_1",
+            "featureId": "fast_mode",
+            "value": true
+        });
+        let message = known(&request);
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("feat-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let response = serde_json::json!({
+            "type": "set_agent_feature_response",
+            "payload": {
+                "requestId": "feat-1",
+                "agentId": "agt_1",
+                "accepted": false,
+                "error": "Feature 'fast_mode' is not supported by this daemon"
+            }
+        });
+        let message = known(&response);
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_config_apply_messages_round_trip_and_keep_omitted_apart_from_null() {
+        let request = serde_json::json!({
+            "type": "agent.config.apply.request",
+            "requestId": "apply-1",
+            "agentId": "agt_1",
+            "config": {
+                "modelId": "claude-opus-5-5",
+                "modeId": "plan",
+                "thinkingOptionId": "max",
+                "featureValues": {},
+                "options": {}
+            }
+        });
+        let message = known(&request);
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("apply-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let cleared = serde_json::json!({
+            "type": "agent.config.apply.request",
+            "requestId": "apply-2",
+            "agentId": "agt_1",
+            "config": { "modelId": null, "thinkingOptionId": null }
+        });
+        let message = known(&cleared);
+        assert_eq!(serde_json::to_value(&message).unwrap(), cleared);
+
+        let response = serde_json::json!({
+            "type": "agent.config.apply.response",
+            "payload": {
+                "requestId": "apply-1",
+                "agentId": "agt_1",
+                "accepted": true,
+                "error": null
+            }
+        });
+        let message = known(&response);
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_new_message_types_are_in_the_catalog() {
+        for message_type in [
+            "agent_attention_required",
+            "set_agent_thinking_request",
+            "set_agent_thinking_response",
+            "set_agent_feature_request",
+            "set_agent_feature_response",
+            "agent.config.apply.request",
+            "agent.config.apply.response",
+        ] {
+            assert!(
+                KnownMessage::TYPES.contains(&message_type),
+                "{message_type} is missing from TYPES"
+            );
+        }
     }
 
     #[test]

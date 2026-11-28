@@ -12,6 +12,7 @@
 
 pub mod agent_config;
 pub mod agents;
+pub mod attention;
 pub mod binary;
 pub mod daemon;
 pub mod envelope;

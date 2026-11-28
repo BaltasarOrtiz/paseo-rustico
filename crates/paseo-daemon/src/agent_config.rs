@@ -39,6 +39,7 @@ fn answer(request_id: &str, agent_id: &str, error: Option<String>) -> AgentActio
         agent_id: agent_id.to_string(),
         accepted: error.is_none(),
         error,
+        notice: None,
     }
 }
 

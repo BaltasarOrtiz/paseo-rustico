@@ -1,0 +1,158 @@
+//! Shared helpers for the daemon integration tests.
+//!
+//! Cargo compiles this module into every test target that declares `mod common;`, so a target
+//! that does not use every helper would fail on dead code. Each helper is therefore allowed to
+//! go unused in a given target.
+
+#![allow(dead_code)]
+
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+/// A daemon running on a scratch home, reachable at `addr`.
+pub struct Harness {
+    pub addr: String,
+    pub home: PaseoHome,
+    pub server_id: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Harness {
+    pub async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    pub async fn start_with(password: Option<&str>) -> Self {
+        Self::start_in(Self::scratch_home(), password).await
+    }
+
+    /// A fresh, unused home under the system temp directory. Seed it before
+    /// calling `Harness::start_in` when a test needs an existing registry.
+    pub fn scratch_home() -> PaseoHome {
+        let root = std::env::temp_dir().join(format!("paseo-it-{}", uuid::Uuid::new_v4()));
+        PaseoHome::at(root)
+    }
+
+    /// Starts a daemon on a caller-provided home, so a test can write a registry first.
+    pub async fn start_in(home: PaseoHome, password: Option<&str>) -> Self {
+        let password = password.map(ToOwned::to_owned);
+        let config = DaemonConfig::default();
+
+        let task = tokio::spawn({
+            let home = home.clone();
+            let config = config.clone();
+            async move {
+                let options = paseo_daemon::RunOptions {
+                    home,
+                    config,
+                    listen: Some("127.0.0.1:0".to_string()),
+                    password,
+                };
+                if let Err(error) = paseo_daemon::run(options).await {
+                    eprintln!("daemon exited: {error:#}");
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if Instant::now() > deadline {
+                task.abort();
+                panic!("daemon did not publish a pid record");
+            }
+            if let Ok(Some(record)) = PidRecord::read(&home.pid_path()) {
+                return Self {
+                    addr: record.listen,
+                    home,
+                    server_id: record.server_id,
+                    task,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn connect(&self) -> Ws {
+        let url = format!("ws://{}/ws", self.addr);
+        let (socket, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("ws connect");
+        Ws { socket }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(self.home.root());
+    }
+}
+
+pub struct Ws {
+    pub socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl Ws {
+    pub async fn send(&mut self, value: Value) {
+        self.socket
+            .send(Message::Text(value.to_string().into()))
+            .await
+            .expect("send");
+    }
+
+    pub async fn next_json(&mut self) -> Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+                .await
+                .expect("timed out waiting for a frame")
+                .expect("socket closed")
+                .expect("frame error");
+            match message {
+                Message::Text(text) => return serde_json::from_str(&text).expect("json frame"),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    pub async fn next_raw(&mut self) -> Message {
+        tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("socket closed")
+            .expect("frame error")
+    }
+
+    pub async fn close_code(&mut self) -> Option<u16> {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+                .await
+                .expect("timed out waiting for close")?
+                .expect("frame error");
+            if let Message::Close(frame) = message {
+                return frame.map(|frame| u16::from(frame.code));
+            }
+        }
+    }
+}
+
+pub fn hello(protocol_version: u32) -> Value {
+    json!({
+        "type": "hello",
+        "clientId": "it-client",
+        "clientType": "cli",
+        "protocolVersion": protocol_version
+    })
+}
+
+pub async fn handshake(ws: &mut Ws) {
+    ws.send(hello(1)).await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["payload"]["status"], "server_info");
+}

@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use paseo_model::project::Project;
+use paseo_proto::status::StatusPayload;
 use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
 
 use crate::state::DaemonState;
@@ -129,7 +130,10 @@ async fn status(State(state): State<Arc<DaemonState>>, headers: HeaderMap) -> Re
         )
             .into_response();
     }
-    Json(serde_json::to_value(state.server_info()).unwrap_or_else(
+    // The tagged payload, not the bare struct: the status tag belongs to the enum and must
+    // appear exactly once.
+    let payload = StatusPayload::ServerInfo(Box::new(state.server_info()));
+    Json(serde_json::to_value(payload).unwrap_or_else(
         |_| serde_json::json!({ "status": "server_info", "serverId": state.server_id }),
     ))
     .into_response()

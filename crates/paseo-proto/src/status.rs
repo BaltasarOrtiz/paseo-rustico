@@ -114,12 +114,11 @@ pub struct VoiceFeature {
 }
 
 /// The handshake answer.
+///
+/// It carries no status field: the tag is owned by [`StatusPayload`] and written once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfo {
-    /// Always `"server_info"`; kept so a payload is self-describing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
     /// The negotiated protocol version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
@@ -153,7 +152,6 @@ impl ServerInfo {
     #[must_use]
     pub fn base(server_id: impl Into<String>) -> Self {
         Self {
-            status: Some("server_info".to_string()),
             protocol_version: Some(crate::WS_PROTOCOL_VERSION),
             server_id: server_id.into(),
             hostname: None,

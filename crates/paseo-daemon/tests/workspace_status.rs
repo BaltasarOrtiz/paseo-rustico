@@ -232,6 +232,62 @@ fn scratch_home_with_status_agents() -> PaseoHome {
     home
 }
 
+/// Asks for the workspace directory and returns the entries.
+async fn workspaces_of(home: PaseoHome) -> (Harness, Vec<serde_json::Value>) {
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_workspaces_request",
+            "requestId": "ws-status"
+        }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "fetch_workspaces_response");
+    let entries = frame["message"]["payload"]["entries"]
+        .as_array()
+        .expect("entries must be an array")
+        .clone();
+    (harness, entries)
+}
+
+#[tokio::test]
+async fn a_done_workspace_reports_a_status_time() {
+    let (harness, entries) = workspaces_of(scratch_home_with_status_agents()).await;
+    let done = entries
+        .iter()
+        .find(|entry| entry["id"] == "ws_done")
+        .unwrap_or_else(|| panic!("missing ws_done: {entries:?}"));
+
+    assert_eq!(done["status"], "done");
+    // An idle agent still says when it last did anything; a bucket with nothing to name keeps null.
+    assert_eq!(
+        done["statusEnteredAt"], "2026-11-27T09:00:00Z",
+        "entry = {done:?}"
+    );
+
+    drop(harness);
+}
+
+#[tokio::test]
+async fn a_done_workspace_with_no_contributing_agents_keeps_a_null_status_time() {
+    let (harness, entries) = workspaces_of(scratch_home_with_status_agents()).await;
+    let background = entries
+        .iter()
+        .find(|entry| entry["id"] == "ws_background")
+        .unwrap_or_else(|| panic!("missing ws_background: {entries:?}"));
+
+    assert_eq!(background["status"], "done");
+    assert_eq!(background["statusEnteredAt"], Value::Null);
+
+    drop(harness);
+}
+
 #[tokio::test]
 async fn workspace_status_is_derived_from_agent_buckets() {
     let harness = Harness::start_in(scratch_home_with_status_agents(), None).await;

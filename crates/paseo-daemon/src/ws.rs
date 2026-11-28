@@ -1201,7 +1201,7 @@ fn derive_workspace_status(agents: &[&StoredAgent]) -> (WorkspaceBucket, Option<
         return (WorkspaceBucket::Attention, newest_status_time(&attention));
     }
 
-    (WorkspaceBucket::Done, None)
+    (WorkspaceBucket::Done, newest_status_time(&contributing))
 }
 
 /// The later of the record's update and activity times.

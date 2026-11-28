@@ -56,4 +56,29 @@ async fn project_list_reads_the_upstream_registry_shape() {
         1,
         "expected the upstream project, got {projects:?}"
     );
+
+    // The response carries the wire descriptor, not the persisted record.
+    let project = &projects[0];
+    assert_eq!(project["projectId"], "prj_parity0001");
+    assert_eq!(project["projectDisplayName"], "paseo-rustico");
+    assert_eq!(
+        project["projectRootPath"],
+        "H:/GitHub Projects/paseo-rustico"
+    );
+    assert_eq!(project["projectKind"], "git");
+    assert_eq!(project["projectCustomName"], json!(null));
+    assert_eq!(project["projectCustomIconRevision"], json!(null));
+    for absent in [
+        "projectKey",
+        "projectIconRevision",
+        "syncSeq",
+        "id",
+        "path",
+        "name",
+    ] {
+        assert!(
+            project.get(absent).is_none(),
+            "{absent} must be absent, got {project:?}"
+        );
+    }
 }

@@ -240,7 +240,7 @@ async fn dispatch(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<
             let mut projects = state.projects.read().await.clone();
             projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
             Some(SessionMessage::Known(KnownMessage::ProjectListResponse(
-                ProjectListResponse::new(request.request_id.clone(), projects),
+                ProjectListResponse::new(request.request_id.clone(), &projects),
             )))
         }
         // The legacy session-level ping is answered in kind.

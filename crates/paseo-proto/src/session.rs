@@ -19,6 +19,7 @@ use crate::agents::{FetchAgentsRequest, FetchAgentsResponse};
 use crate::project::{ProjectListRequest, ProjectListResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
+use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
 /// One protocol message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +58,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FetchAgentsRequest`].
     #[serde(rename = "fetch_agents_response")]
     FetchAgentsResponse(FetchAgentsResponse),
+    /// Fetch the workspace directory.
+    #[serde(rename = "fetch_workspaces_request")]
+    FetchWorkspacesRequest(FetchWorkspacesRequest),
+    /// The answer to [`KnownMessage::FetchWorkspacesRequest`].
+    #[serde(rename = "fetch_workspaces_response")]
+    FetchWorkspacesResponse(FetchWorkspacesResponse),
 }
 
 impl KnownMessage {
@@ -70,6 +77,8 @@ impl KnownMessage {
         "pong",
         "fetch_agents_request",
         "fetch_agents_response",
+        "fetch_workspaces_request",
+        "fetch_workspaces_response",
     ];
 }
 
@@ -137,6 +146,8 @@ impl SessionMessage {
                 KnownMessage::Pong(_) => "pong",
                 KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",
                 KnownMessage::FetchAgentsResponse(_) => "fetch_agents_response",
+                KnownMessage::FetchWorkspacesRequest(_) => "fetch_workspaces_request",
+                KnownMessage::FetchWorkspacesResponse(_) => "fetch_workspaces_response",
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -173,6 +184,9 @@ impl SessionMessage {
             }
             Self::Known(KnownMessage::Ping(ping)) => return Some(ping.request_id.as_str()),
             Self::Known(KnownMessage::FetchAgentsRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Unrecognized(value) => value,
@@ -317,6 +331,23 @@ mod tests {
             SessionMessage::Known(KnownMessage::FetchAgentsRequest(_))
         ));
         assert_eq!(message.request_id(), Some("agents-1"));
+    }
+
+    #[test]
+    fn fetch_workspaces_request_is_recognized_and_carries_its_request_id() {
+        let message = SessionMessage::from_value(serde_json::json!({
+            "type": "fetch_workspaces_request",
+            "requestId": "ws-1",
+            "sort": [{ "key": "name", "direction": "asc" }],
+            "page": { "limit": 200 },
+            "subscribe": { "subscriptionId": "legacy:1" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(_))
+        ));
+        assert_eq!(message.request_id(), Some("ws-1"));
     }
 
     #[test]

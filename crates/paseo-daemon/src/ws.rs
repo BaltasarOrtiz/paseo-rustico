@@ -21,9 +21,10 @@ use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
 use paseo_proto::limits::{
     CloseCode, HELLO_TIMEOUT_MS, LIVENESS_MAX_MISSES, LIVENESS_PING_MS, MAX_WEBSOCKET_MESSAGE_BYTES,
 };
-use paseo_proto::project::ProjectListResponse;
+use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PongMessage, PongPayload, SessionMessage};
+use paseo_proto::workspaces::FetchWorkspacesResponse;
 use paseo_proto::WS_PROTOCOL_VERSION;
 
 use crate::state::DaemonState;
@@ -269,6 +270,27 @@ async fn dispatch(
             Some(SessionMessage::Known(KnownMessage::FetchAgentsResponse(
                 FetchAgentsResponse::empty(request.request_id.clone(), reply_subscription),
             )))
+        }
+        SessionMessage::Known(KnownMessage::FetchWorkspacesRequest(request)) => {
+            // Same subscription rule as the agent directory: only when the request subscribes.
+            let reply_subscription = request.subscribe.as_ref().map(|subscribe| {
+                subscribe
+                    .subscription_id
+                    .clone()
+                    .unwrap_or_else(|| subscription_id.to_string())
+            });
+            // Deterministic order, and every project is a project parent with no workspaces.
+            let mut projects = state.projects.read().await.clone();
+            projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
+            let empty_projects: Vec<ProjectDescriptor> =
+                projects.iter().map(ProjectDescriptor::from).collect();
+            Some(SessionMessage::Known(
+                KnownMessage::FetchWorkspacesResponse(FetchWorkspacesResponse::empty(
+                    request.request_id.clone(),
+                    reply_subscription,
+                    empty_projects,
+                )),
+            ))
         }
         // The session-level latency probe is answered with its timings. This is not the
         // envelope `{"type":"ping"}`, which `handle_text` answers with a bare `pong`.

@@ -37,6 +37,7 @@ pub mod status;
 pub mod subscriptions;
 pub mod terminal;
 pub mod timeline;
+pub mod transfer;
 pub mod workspaces;
 
 /// The daemon's WebSocket session protocol version.

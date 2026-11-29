@@ -30,6 +30,12 @@ use crate::checkout::{
     CheckoutStatusResponse, SubscribeCheckoutDiffRequest, SubscribeCheckoutDiffResponse,
     UnsubscribeCheckoutDiffRequest,
 };
+use crate::checkout_history::{
+    BranchSuggestionsRequest, BranchSuggestionsResponse, CheckoutCommitFileDiffRequest,
+    CheckoutCommitFileDiffResponse, CheckoutCommitsListRequest, CheckoutCommitsListResponse,
+    CheckoutWorktreesListRequest, CheckoutWorktreesListResponse, ValidateBranchRequest,
+    ValidateBranchResponse,
+};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -254,6 +260,36 @@ pub enum KnownMessage {
     /// A diff stream's payload changed.
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
+    /// `checkout.commits.list.request`.
+    #[serde(rename = "checkout.commits.list.request")]
+    CheckoutCommitsListRequest(CheckoutCommitsListRequest),
+    /// `checkout.commits.list.response`.
+    #[serde(rename = "checkout.commits.list.response")]
+    CheckoutCommitsListResponse(CheckoutCommitsListResponse),
+    /// `checkout.worktrees.list.request`.
+    #[serde(rename = "checkout.worktrees.list.request")]
+    CheckoutWorktreesListRequest(CheckoutWorktreesListRequest),
+    /// `checkout.worktrees.list.response`.
+    #[serde(rename = "checkout.worktrees.list.response")]
+    CheckoutWorktreesListResponse(CheckoutWorktreesListResponse),
+    /// `checkout.commits.file_diff.request`.
+    #[serde(rename = "checkout.commits.file_diff.request")]
+    CheckoutCommitFileDiffRequest(CheckoutCommitFileDiffRequest),
+    /// `checkout.commits.file_diff.response`.
+    #[serde(rename = "checkout.commits.file_diff.response")]
+    CheckoutCommitFileDiffResponse(Box<CheckoutCommitFileDiffResponse>),
+    /// `validate_branch_request`.
+    #[serde(rename = "validate_branch_request")]
+    ValidateBranchRequest(ValidateBranchRequest),
+    /// `validate_branch_response`.
+    #[serde(rename = "validate_branch_response")]
+    ValidateBranchResponse(ValidateBranchResponse),
+    /// `branch_suggestions_request`.
+    #[serde(rename = "branch_suggestions_request")]
+    BranchSuggestionsRequest(BranchSuggestionsRequest),
+    /// `branch_suggestions_response`.
+    #[serde(rename = "branch_suggestions_response")]
+    BranchSuggestionsResponse(BranchSuggestionsResponse),
     /// `file_explorer_request`.
     #[serde(rename = "file_explorer_request")]
     FileExplorerRequest(FileExplorerRequest),
@@ -395,6 +431,16 @@ impl KnownMessage {
         "subscribe_checkout_diff_response",
         "unsubscribe_checkout_diff_request",
         "checkout_diff_update",
+        "checkout.commits.list.request",
+        "checkout.commits.list.response",
+        "checkout.worktrees.list.request",
+        "checkout.worktrees.list.response",
+        "checkout.commits.file_diff.request",
+        "checkout.commits.file_diff.response",
+        "validate_branch_request",
+        "validate_branch_response",
+        "branch_suggestions_request",
+        "branch_suggestions_response",
         "file_explorer_request",
         "file_explorer_response",
         "fs.file.write.request",
@@ -464,6 +510,16 @@ pub struct PongPayload {
 /// function grows past the lint.
 fn later_type(message: &KnownMessage) -> &'static str {
     match message {
+        KnownMessage::CheckoutCommitsListRequest(_) => "checkout.commits.list.request",
+        KnownMessage::CheckoutCommitsListResponse(_) => "checkout.commits.list.response",
+        KnownMessage::CheckoutWorktreesListRequest(_) => "checkout.worktrees.list.request",
+        KnownMessage::CheckoutWorktreesListResponse(_) => "checkout.worktrees.list.response",
+        KnownMessage::CheckoutCommitFileDiffRequest(_) => "checkout.commits.file_diff.request",
+        KnownMessage::CheckoutCommitFileDiffResponse(_) => "checkout.commits.file_diff.response",
+        KnownMessage::ValidateBranchRequest(_) => "validate_branch_request",
+        KnownMessage::ValidateBranchResponse(_) => "validate_branch_response",
+        KnownMessage::BranchSuggestionsRequest(_) => "branch_suggestions_request",
+        KnownMessage::BranchSuggestionsResponse(_) => "branch_suggestions_response",
         KnownMessage::FileExplorerRequest(_) => "file_explorer_request",
         KnownMessage::FileExplorerResponse(_) => "file_explorer_response",
         KnownMessage::FileWriteRequest(_) => "fs.file.write.request",
@@ -501,6 +557,11 @@ fn later_type(message: &KnownMessage) -> &'static str {
 /// The request id of the later request families, kept apart for the same reason as [`later_type`].
 fn later_request_id(message: &KnownMessage) -> Option<&str> {
     match message {
+        KnownMessage::CheckoutCommitsListRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutWorktreesListRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutCommitFileDiffRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ValidateBranchRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::BranchSuggestionsRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileExplorerRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileWriteRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileEntryCreateRequest(request) => Some(request.request_id.as_str()),

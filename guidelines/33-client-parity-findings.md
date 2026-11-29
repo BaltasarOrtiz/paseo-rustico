@@ -1768,3 +1768,45 @@ Advisories:
 `parity-probe-explorer.mjs` passed against a daemon with the fake `claude`, everything under `target/` so the
 checkout stayed clean: create, the refusal of an existing name, list, read, write, a stale write as a conflict,
 rename, duplicate, the refusal of a delete outside the workspace and of a delete of `.git`, and the cleanup.
+
+### M16 The read-only git the changes panel still needs (`odd/tasks/client-parity-m16-checkout-history.md`)
+
+Commits, worktrees, one file of one commit, branch validation and branch suggestions are served: the panel's
+read side is complete. 422 tests green (406 before). Everything here is read-only git.
+
+- **Commits.** The base is the workspace record's `baseBranch`, else the first of `main` and `master` that
+  resolves. The branch's commits (`<base>..HEAD`, `isOnBase: false`) come first, then up to 20 commits at and
+  before the merge base (`isOnBase: true`). A branch with no base, or that is the base, lists its own last 20
+  commits as base history with `baseRef: null`, which is what upstream does when nothing is compared; only a
+  detached head lists nothing. `isOnRemote` is false for a commit no remote-tracking ref holds
+  (`rev-list HEAD --not --remotes`). Files come from two `git log` passes over the same range, `--numstat`
+  for the counts and `--name-status` for the kind, joined by commit; a rename's new path is read out of
+  numstat's `a => b` and `dir/{a => b}/f` forms.
+- **Worktrees** come from `git worktree list --porcelain`, with the directory's creation time as `createdAt` and
+  `containsCwd` for the one the request's directory is in. The adapter allows `worktree` **only** with `list`:
+  `add`, `remove`, `move`, `prune` and `lock` are refused by the adapter itself, and a test pins it.
+- **One file of a commit** is `git diff <sha>^ <sha> -- <path>`, against the empty tree for a root commit,
+  through the M11 parser. An absolute path, a `..`, and a sha that is empty, starts with a dash, holds
+  whitespace or contains `..` are refused before git runs. A file the commit does not touch is `file: null`.
+- **Branches.** `validate_branch_request` answers local, remote-only (`origin/<name>`, `isRemote: true`) or not
+  found, and an unsafe name is an `error` string. Suggestions merge a local branch and its `origin` twin into one
+  entry, newest tip first, filtered by a case-insensitive substring and cut to the limit (default 20).
+- **Two error families again.** The first three payloads carry the checkout enum (four codes); validate and
+  suggestions carry a plain string, as the schemas say. A directory outside every workspace is `NOT_ALLOWED`.
+- **Real-client finding.** On this repository the probe saw a second worktree, the upstream checkout, which is
+  a worktree of the same repository: `containsCwd` marks only the one the request names.
+- `git` gained `log`, `for-each-ref` and `worktree list`; the allow-list is now nine subcommands.
+
+Advisories:
+
+1. The base is the workspace record's or `main`/`master`. Upstream also probes saved worktree metadata and the
+   remote's default branch and falls back when a saved base was renamed.
+2. `localAhead` and `localBehind` of a branch detail are optional and not produced.
+3. `refMode` of a suggestion request is accepted and ignored.
+4. A worktree's `createdAt` is the directory's creation time, which can differ from when git added it.
+5. The commit list runs two `git log` passes and one `rev-list` per request; a very large history is bounded by the
+   adapter's output cap, not by the count of commits.
+
+#### Probe evidence
+
+`parity-probe-history.mjs` passed against a daemon with the fake `claude`, on this repository.

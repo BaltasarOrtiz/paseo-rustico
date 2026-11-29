@@ -45,8 +45,8 @@ use paseo_proto::timeline::{
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
 use crate::{
-    agent_config, checkout, explorer, files, labels, lifecycle, modern_diff, permissions,
-    providers, removal,
+    agent_config, checkout, checkout_history, explorer, files, labels, lifecycle, modern_diff,
+    permissions, providers, removal,
 };
 use tokio::sync::broadcast;
 
@@ -886,11 +886,22 @@ async fn dispatch_streams(
         SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
             Some(release(request, subscriptions))
         }
-        other => match explorer::serve(state, other).await {
-            Some(answer) => Some(answer),
-            None => unanswered(other),
-        },
+        other => dispatch_reads(state, other).await,
     }
+}
+
+/// The request-and-answer families that read the filesystem or git, then the fallback for the rest.
+async fn dispatch_reads(
+    state: &Arc<DaemonState>,
+    message: &SessionMessage,
+) -> Option<SessionMessage> {
+    if let Some(answer) = explorer::serve(state, message).await {
+        return Some(answer);
+    }
+    if let Some(answer) = checkout_history::serve(state, message).await {
+        return Some(answer);
+    }
+    unanswered(message)
 }
 
 /// Records which broadcast events an owned subscription wants. A legacy socket is answered without an

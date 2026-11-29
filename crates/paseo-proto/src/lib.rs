@@ -15,6 +15,7 @@ pub mod agents;
 pub mod attention;
 pub mod binary;
 pub mod checkout;
+pub mod checkout_history;
 pub mod daemon;
 pub mod diff;
 pub mod diff_frame;

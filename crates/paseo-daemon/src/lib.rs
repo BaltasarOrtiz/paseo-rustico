@@ -11,6 +11,7 @@
 pub mod agent_config;
 pub mod attention;
 pub mod checkout;
+pub mod checkout_history;
 pub mod explorer;
 pub mod files;
 pub mod git;

@@ -39,13 +39,16 @@ const STDERR_LIMIT: usize = 8 * 1024;
 
 /// The subcommands the daemon runs. Anything else is a write, or a question this adapter has no
 /// business asking.
-const ALLOWED: [&str; 6] = [
+const ALLOWED: [&str; 9] = [
     "rev-parse",
     "status",
     "diff",
     "rev-list",
     "remote",
     "merge-base",
+    "log",
+    "for-each-ref",
+    "worktree",
 ];
 
 /// Variables cleared from the inherited environment before git runs.
@@ -227,6 +230,82 @@ impl Git {
             _ => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
         }
         .to_string())
+    }
+
+    /// The commits of `range` (a revision or `a..b`), newest first, with the files each changed.
+    ///
+    /// Two passes over the same range: `--numstat` gives the line counts and `--name-status` the kind of
+    /// change, and the two are joined by commit. The range is built by the caller from ids and refs
+    /// it has already validated.
+    pub async fn log_commits(
+        &self,
+        root: &Path,
+        range: &str,
+        max_count: Option<usize>,
+    ) -> Result<Vec<LoggedCommit>, GitError> {
+        let limit = max_count.map(|count| format!("--max-count={count}"));
+        let pass = |detail: &'static str| {
+            let mut args = vec![
+                "log",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                "--format=%x01%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+                detail,
+            ];
+            if let Some(limit) = &limit {
+                args.push(limit);
+            }
+            args.push(range);
+            args.push("--");
+            args
+        };
+        let numstat = self.run(root, &pass("--numstat")).await?;
+        let statuses = self.run(root, &pass("--name-status")).await?;
+        Ok(join_log(&numstat, &statuses))
+    }
+
+    /// The ids of the commits reachable from `HEAD` that no remote-tracking ref holds.
+    pub async fn unpushed(
+        &self,
+        root: &Path,
+    ) -> Result<std::collections::HashSet<String>, GitError> {
+        let text = self
+            .run(root, &["rev-list", "HEAD", "--not", "--remotes"])
+            .await?;
+        Ok(text.lines().map(|line| line.trim().to_string()).collect())
+    }
+
+    /// `git worktree list --porcelain`: the repository's worktrees.
+    pub async fn worktrees(&self, root: &Path) -> Result<Vec<ListedWorktree>, GitError> {
+        let text = self.run(root, &["worktree", "list", "--porcelain"]).await?;
+        Ok(parse_worktrees(&text))
+    }
+
+    /// Every local branch and remote-tracking branch with the unix time of its tip.
+    pub async fn branch_refs(&self, root: &Path) -> Result<Vec<BranchRef>, GitError> {
+        let text = self
+            .run(
+                root,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%09%(committerdate:unix)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            )
+            .await?;
+        Ok(text
+            .lines()
+            .filter_map(|line| {
+                let (name, date) = line.split_once('\t')?;
+                Some(BranchRef {
+                    refname: name.to_string(),
+                    committer_date: date.trim().parse().unwrap_or(0),
+                })
+            })
+            .collect())
     }
 
     /// `git status --porcelain`: empty when the working tree is clean.
@@ -412,6 +491,12 @@ pub fn argv(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
             subcommand: subcommand.to_string(),
         });
     }
+    // `worktree` also adds, moves and removes worktrees, so only its read verb is allowed.
+    if subcommand == "worktree" && args.get(1).copied() != Some("list") {
+        return Err(GitError::Forbidden {
+            subcommand: format!("worktree {}", args.get(1).copied().unwrap_or_default()),
+        });
+    }
     let mut full = Vec::with_capacity(args.len() + 2);
     full.push(OsString::from("-C"));
     full.push(root.as_os_str().to_os_string());
@@ -440,6 +525,154 @@ where
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
+}
+
+/// One commit read from `git log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedCommit {
+    /// The full commit id.
+    pub sha: String,
+    /// The abbreviated id.
+    pub short_sha: String,
+    /// The author's name.
+    pub author_name: String,
+    /// The author date, ISO 8601.
+    pub author_date: String,
+    /// The first line of the message.
+    pub subject: String,
+    /// The files it changed: path, added, removed and `added`/`modified`/`deleted`/`renamed`.
+    pub files: Vec<(String, u64, u64, &'static str)>,
+}
+
+/// One worktree from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedWorktree {
+    /// Where it lives.
+    pub path: String,
+    /// The checked-out commit.
+    pub head: Option<String>,
+    /// The branch name, `None` when the head is detached.
+    pub branch: Option<String>,
+}
+
+/// One ref from `git for-each-ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    /// The full ref name, such as `refs/heads/main` or `refs/remotes/origin/main`.
+    pub refname: String,
+    /// The tip's committer date, unix seconds.
+    pub committer_date: i64,
+}
+
+/// The new path a `--numstat` row names: `a => b` and `dir/{a => b}/f` both name where a rename ended.
+fn numstat_path(path: &str) -> String {
+    if let (Some(open), Some(close)) = (path.find('{'), path.find('}')) {
+        let inside = &path[open + 1..close];
+        if let Some((_, new)) = inside.split_once(" => ") {
+            let joined = format!("{}{}{}", &path[..open], new, &path[close + 1..]);
+            return joined.replace("//", "/");
+        }
+    }
+    match path.split_once(" => ") {
+        Some((_, new)) => new.to_string(),
+        None => path.to_string(),
+    }
+}
+
+/// Joins a `--numstat` log and a `--name-status` log of the same range, commit by commit.
+fn join_log(numstat: &str, statuses: &str) -> Vec<LoggedCommit> {
+    fn blocks(text: &str) -> Vec<(Vec<&str>, Vec<&str>)> {
+        text.split('\u{1}')
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| {
+                let mut lines = block.lines();
+                let header: Vec<&str> = lines.next().unwrap_or_default().split('\u{1f}').collect();
+                (
+                    header,
+                    lines.filter(|line| !line.trim().is_empty()).collect(),
+                )
+            })
+            .collect()
+    }
+    let counts = blocks(numstat);
+    let kinds = blocks(statuses);
+    counts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (header, _))| header.len() >= 5)
+        .map(|(index, (header, rows))| {
+            let status_rows = kinds
+                .get(index)
+                .map(|(_, rows)| rows.as_slice())
+                .unwrap_or_default();
+            let files = rows
+                .iter()
+                .filter_map(|row| {
+                    let mut parts = row.splitn(3, '\t');
+                    let added = parts.next()?;
+                    let removed = parts.next()?;
+                    let path = numstat_path(parts.next()?);
+                    // A binary file counts as `-`.
+                    let additions = added.parse().unwrap_or(0);
+                    let deletions = removed.parse().unwrap_or(0);
+                    let status = status_rows
+                        .iter()
+                        .find_map(|status_row| {
+                            let columns: Vec<&str> = status_row.split('\t').collect();
+                            let kind = columns.first()?.chars().next()?;
+                            let last = *columns.last()?;
+                            (last == path).then_some(match kind {
+                                'A' => "added",
+                                'D' => "deleted",
+                                'R' => "renamed",
+                                _ => "modified",
+                            })
+                        })
+                        .unwrap_or("modified");
+                    Some((path, additions, deletions, status))
+                })
+                .collect();
+            LoggedCommit {
+                sha: header[0].to_string(),
+                short_sha: header[1].to_string(),
+                author_name: header[2].to_string(),
+                author_date: header[3].to_string(),
+                subject: header[4].to_string(),
+                files,
+            }
+        })
+        .collect()
+}
+
+/// Parses `git worktree list --porcelain`: blank-line separated blocks of `key value` lines.
+fn parse_worktrees(text: &str) -> Vec<ListedWorktree> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let mut path = None;
+            let mut head = None;
+            let mut branch = None;
+            for line in block.lines() {
+                let line = line.trim_end_matches('\r');
+                if let Some(value) = line.strip_prefix("worktree ") {
+                    path = Some(value.to_string());
+                } else if let Some(value) = line.strip_prefix("HEAD ") {
+                    head = Some(value.to_string());
+                } else if let Some(value) = line.strip_prefix("branch ") {
+                    branch = Some(
+                        value
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(value)
+                            .to_string(),
+                    );
+                }
+            }
+            Some(ListedWorktree {
+                path: path?,
+                head,
+                branch,
+            })
+        })
+        .collect()
 }
 
 /// A requested `cwd` proven to be a registered workspace directory.
@@ -600,9 +833,22 @@ mod tests {
             "rev-list",
             "remote",
             "merge-base",
+            "log",
+            "for-each-ref",
         ] {
             assert!(argv(Path::new("H:/ws"), &[allowed]).is_ok(), "{allowed}");
         }
+        assert!(argv(Path::new("H:/ws"), &["worktree", "list", "--porcelain"]).is_ok());
+        for verb in ["add", "remove", "move", "prune", "lock", ""] {
+            assert!(
+                matches!(
+                    argv(Path::new("H:/ws"), &["worktree", verb]),
+                    Err(GitError::Forbidden { .. })
+                ),
+                "worktree {verb} must not be runnable"
+            );
+        }
+        assert!(argv(Path::new("H:/ws"), &["worktree"]).is_err());
 
         for forbidden in [
             "checkout",
@@ -657,6 +903,47 @@ mod tests {
             !root.join(".git").join("index.lock").exists(),
             "the read must not leave an index lock behind"
         );
+    }
+
+    #[test]
+    fn a_numstat_rename_names_where_the_file_ended() {
+        use super::numstat_path;
+        assert_eq!(numstat_path("src/lib.rs"), "src/lib.rs");
+        assert_eq!(numstat_path("old.txt => new.txt"), "new.txt");
+        assert_eq!(numstat_path("dir/{old => new}/f.txt"), "dir/new/f.txt");
+        assert_eq!(numstat_path("dir/{ => sub}/f.txt"), "dir/sub/f.txt");
+    }
+
+    #[test]
+    fn a_log_joins_its_line_counts_and_its_statuses_by_commit() {
+        use super::join_log;
+        let header = "\u{1}aaa\u{1f}aa\u{1f}Ann\u{1f}2026-11-28T00:00:00Z\u{1f}two files\n\n";
+        let numstat =
+            format!("{header}1\t0\tadded.txt\n2\t1\tsrc/{{old => new}}.rs\n-\t-\tlogo.png\n");
+        let statuses = format!("{header}A\tadded.txt\nR090\tsrc/old.rs\tsrc/new.rs\nM\tlogo.png\n");
+        let commits = join_log(&numstat, &statuses);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].sha, "aaa");
+        assert_eq!(commits[0].subject, "two files");
+        assert_eq!(
+            commits[0].files,
+            vec![
+                ("added.txt".to_string(), 1, 0, "added"),
+                ("src/new.rs".to_string(), 2, 1, "renamed"),
+                ("logo.png".to_string(), 0, 0, "modified"),
+            ]
+        );
+    }
+
+    #[test]
+    fn worktrees_are_read_from_the_porcelain_blocks() {
+        use super::parse_worktrees;
+        let text = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /repo-wt\nHEAD def\ndetached\n";
+        let listed = parse_worktrees(text);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].branch.as_deref(), Some("main"));
+        assert_eq!(listed[1].branch, None);
+        assert_eq!(listed[1].head.as_deref(), Some("def"));
     }
 
     #[tokio::test]

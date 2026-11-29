@@ -316,6 +316,28 @@ impl Git {
         Ok(parse_worktrees(&text))
     }
 
+    /// The directory that has `branch` checked out, `None` when no checkout holds it.
+    ///
+    /// Read from `for-each-ref` like [`Git::tracking`], so no config file is parsed and the branch
+    /// name never reaches git as an option.
+    pub async fn worktree_path_for_branch(
+        &self,
+        root: &Path,
+        branch: &str,
+    ) -> Result<Option<PathBuf>, GitError> {
+        if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_whitespace) {
+            return Err(GitError::Forbidden {
+                subcommand: format!("for-each-ref refs/heads/{branch}"),
+            });
+        }
+        let reference = format!("refs/heads/{branch}");
+        let format = "--format=%(refname)%00%(worktreepath)";
+        let text = self
+            .run(root, &["for-each-ref", format, &reference])
+            .await?;
+        Ok(parse_worktree_path(&text))
+    }
+
     /// `git worktree add -b <branch> <path> <base>`: cuts a new branch in a new worktree.
     pub async fn worktree_add(
         &self,
@@ -366,6 +388,47 @@ impl Git {
     /// `git status --porcelain`: empty when the working tree is clean.
     pub async fn status_porcelain(&self, root: &Path) -> Result<String, GitError> {
         self.run(root, &["status", "--porcelain"]).await
+    }
+
+    /// `git diff --name-only --diff-filter=U`: the paths a merge left unmerged.
+    pub async fn unmerged(&self, root: &Path) -> Result<String, GitError> {
+        self.run(root, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+    }
+
+    /// `git rev-list --left-right --count <left>...<right>`: how many commits each side holds.
+    ///
+    /// The caller hands over refs it has already validated for the same reasons as
+    /// [`Git::tracking`]: the range is built from them, so an empty name, an option-shaped name or
+    /// one carrying whitespace is refused here instead of reaching git as a different question.
+    pub async fn count_left_right(
+        &self,
+        root: &Path,
+        left: &str,
+        right: &str,
+    ) -> Result<(usize, usize), GitError> {
+        for value in [left, right] {
+            if value.is_empty() || value.starts_with('-') || value.chars().any(char::is_whitespace)
+            {
+                return Err(GitError::Forbidden {
+                    subcommand: format!("rev-list --left-right --count {left}...{right}"),
+                });
+            }
+        }
+        let range = format!("{left}...{right}");
+        let text = self
+            .run(root, &["rev-list", "--left-right", "--count", &range])
+            .await?;
+        let mut counts = text.split_whitespace();
+        let parsed = counts
+            .next()
+            .and_then(|count| count.parse().ok())
+            .zip(counts.next().and_then(|count| count.parse().ok()));
+        parsed.ok_or_else(|| GitError::Failed {
+            subcommand: "rev-list --left-right --count".to_string(),
+            status: None,
+            stderr: format!("git printed no two counts: {}", text.trim()),
+        })
     }
 
     /// `git remote get-url <remote>`, `None` when there is no such remote.
@@ -1060,6 +1123,16 @@ fn parse_worktrees(text: &str) -> Vec<ListedWorktree> {
             })
         })
         .collect()
+}
+
+/// The worktree path from the first `for-each-ref` line, `None` when no checkout holds it.
+///
+/// The line is `<refname>\0<worktreepath>`, and git writes an empty second field for a branch no
+/// worktree has checked out.
+fn parse_worktree_path(text: &str) -> Option<PathBuf> {
+    // The refname is the first field; the path is whatever follows its NUL.
+    let (_, path) = text.lines().next()?.split_once('\0')?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// Splits the first `for-each-ref` line into the two tracking fields, in format order.

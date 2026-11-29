@@ -1,12 +1,12 @@
-//! The git writes that change the checked-out tree: commit, switch branch, discard changes, pull
-//! and push.
+//! The git writes that change the checked-out tree: commit, switch branch, discard changes, pull,
+//! push and the two merges.
 //!
 //! Each request is anchored to a registered workspace first ([`crate::git::anchor`]), then its git
 //! command runs under [`DaemonState::git_write`], so two tree writes never race on one work tree.
 //! Worktree creation and archiving keep their own lock. A refusal or a failed git travels in the
 //! payload's own `error`, never as an `rpc_error`.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use paseo_model::workspace::Workspace;
@@ -14,10 +14,12 @@ use paseo_proto::checkout::{CheckoutError, CheckoutErrorCode};
 use paseo_proto::checkout_write::{
     BranchSource, CheckoutCommitRequest, CheckoutCommitResponse, CheckoutCommitResponsePayload,
     CheckoutDiscardChangesRequest, CheckoutDiscardChangesResponse,
-    CheckoutDiscardChangesResponsePayload, CheckoutPullRequest, CheckoutPullResponse,
+    CheckoutDiscardChangesResponsePayload, CheckoutMergeFromBaseRequest,
+    CheckoutMergeFromBaseResponse, CheckoutMergeFromBaseResponsePayload, CheckoutMergeRequest,
+    CheckoutMergeResponse, CheckoutMergeResponsePayload, CheckoutPullRequest, CheckoutPullResponse,
     CheckoutPullResponsePayload, CheckoutPushRequest, CheckoutPushResponse,
     CheckoutPushResponsePayload, CheckoutSwitchBranchRequest, CheckoutSwitchBranchResponse,
-    CheckoutSwitchBranchResponsePayload,
+    CheckoutSwitchBranchResponsePayload, MergeStrategy,
 };
 use paseo_proto::project::ProjectDescriptor;
 use paseo_proto::session::{KnownMessage, SessionMessage};
@@ -43,6 +45,16 @@ const PULL_NO_BRANCH: &str = "Unable to determine current branch for pull";
 const PUSH_NO_BRANCH: &str = "Unable to determine current branch for push";
 /// Why a push has nowhere to go.
 const NO_ORIGIN: &str = "Remote 'origin' is not configured.";
+/// Why a merge cannot name the branch it acts on.
+const MERGE_NO_BRANCH: &str = "Unable to determine current branch for merge";
+/// Why a merge has no base to aim at.
+const MERGE_NO_BASE: &str = "Base branch is required for merge";
+/// Why a branch cannot be merged into itself.
+const MERGE_SELF: &str = "Cannot merge a branch into itself";
+/// Why a merge is refused before it starts.
+const MERGE_DIRTY: &str = "Working directory has uncommitted changes.";
+/// Why a merge into a checkout outside the registry is refused.
+const MERGE_OUTSIDE: &str = "The base branch is checked out outside every registered workspace";
 
 /// What a git write answered, and the notices it earned.
 pub struct Outcome {
@@ -52,7 +64,7 @@ pub struct Outcome {
     pub notices: Vec<SessionMessage>,
 }
 
-/// Answers the five tree writes this module serves, or `None` when the message is not one.
+/// Answers the seven tree writes this module serves, or `None` when the message is not one.
 pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<Outcome> {
     match message {
         SessionMessage::Known(KnownMessage::CheckoutCommitRequest(request)) => {
@@ -69,6 +81,12 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
         }
         SessionMessage::Known(KnownMessage::CheckoutPushRequest(request)) => {
             Some(push(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::CheckoutMergeRequest(request)) => {
+            Some(merge(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::CheckoutMergeFromBaseRequest(request)) => {
+            Some(merge_from_base(state, request).await)
         }
         _ => None,
     }
@@ -569,4 +587,334 @@ async fn branch_of(git: &Git, root: &Path, missing: &str) -> Result<String, Chec
         Some(branch) if branch != "HEAD" => Ok(branch),
         _ => Err(unknown(missing)),
     }
+}
+
+// ------------------------------------------------------------------ merge
+
+/// Answers one `checkout_merge_request`.
+async fn merge(state: &DaemonState, request: &CheckoutMergeRequest) -> Outcome {
+    let outcome = merge_to_base(state, request).await;
+    let payload = CheckoutMergeResponsePayload {
+        cwd: request.cwd.clone(),
+        success: outcome.is_ok(),
+        error: outcome.err(),
+        request_id: request.request_id.clone(),
+    };
+    Outcome {
+        answer: SessionMessage::Known(KnownMessage::CheckoutMergeResponse(CheckoutMergeResponse {
+            payload,
+        })),
+        notices: Vec::new(),
+    }
+}
+
+/// Answers one `checkout_merge_from_base_request`.
+async fn merge_from_base(state: &DaemonState, request: &CheckoutMergeFromBaseRequest) -> Outcome {
+    let outcome = merge_base_into_current(state, request).await;
+    let payload = CheckoutMergeFromBaseResponsePayload {
+        cwd: request.cwd.clone(),
+        success: outcome.is_ok(),
+        error: outcome.err(),
+        request_id: request.request_id.clone(),
+    };
+    Outcome {
+        answer: SessionMessage::Known(KnownMessage::CheckoutMergeFromBaseResponse(
+            CheckoutMergeFromBaseResponse { payload },
+        )),
+        notices: Vec::new(),
+    }
+}
+
+/// Merges the request's branch into its base, in whichever checkout holds that base.
+async fn merge_to_base(
+    state: &DaemonState,
+    request: &CheckoutMergeRequest,
+) -> Result<(), CheckoutError> {
+    let anchor = anchored(state, &request.cwd).await?;
+    let git = Git::new();
+    let root = anchor.cwd.clone();
+    let checkout = checkout_root(&git, &root, &request.cwd).await?;
+    let current = branch_of(&git, &root, MERGE_NO_BRANCH).await?;
+    let base = local_name(&base_of(request.base_ref.as_deref(), &anchor)?)?;
+    if base == current {
+        return Err(unknown(MERGE_SELF));
+    }
+    if request.require_clean_target == Some(true) {
+        ensure_clean(&git, &root).await?;
+    }
+    let operation = merge_worktree(state, &git, &root, &checkout, &base).await?;
+    // The branch goes back only when the merge ran in the checkout the request named.
+    let restore = same_path(&operation, &root).then_some(current.as_str());
+    let serial = state.git_write.lock().await;
+    let outcome =
+        run_merge_to_base(&git, &operation, &base, &current, request.strategy, restore).await;
+    drop(serial);
+    outcome
+}
+
+/// Merges the base into the request's branch, in the request's own checkout.
+async fn merge_base_into_current(
+    state: &DaemonState,
+    request: &CheckoutMergeFromBaseRequest,
+) -> Result<(), CheckoutError> {
+    let anchor = anchored(state, &request.cwd).await?;
+    let git = Git::new();
+    let root = anchor.cwd.clone();
+    let current = branch_of(&git, &root, MERGE_NO_BRANCH).await?;
+    let base = base_of(request.base_ref.as_deref(), &anchor)?;
+    if request.require_clean_target.unwrap_or(true) {
+        ensure_clean(&git, &root).await?;
+    }
+    let best = furthest_ahead(&git, &root, &base).await?;
+    if best == current {
+        return Ok(());
+    }
+    let serial = state.git_write.lock().await;
+    let outcome = merge_into(&git, &root, &current, &best).await;
+    drop(serial);
+    outcome
+}
+
+/// Checks the base out, merges into it, and puts the original branch back in a same-checkout run.
+async fn run_merge_to_base(
+    git: &Git,
+    root: &Path,
+    base: &str,
+    current: &str,
+    strategy: Option<MergeStrategy>,
+    restore: Option<&str>,
+) -> Result<(), CheckoutError> {
+    let outcome = checkout_and_merge(git, root, base, current, strategy).await;
+    if let Some(branch) = restore {
+        // The tree goes back to where the request found it; that failure is not the answer.
+        let _ = git.checkout(root, branch).await;
+    }
+    outcome
+}
+
+/// Checks the base out and lands the merge or the one squashed commit on it.
+async fn checkout_and_merge(
+    git: &Git,
+    root: &Path,
+    base: &str,
+    current: &str,
+    strategy: Option<MergeStrategy>,
+) -> Result<(), CheckoutError> {
+    tried(git, root, Box::pin(git.checkout(root, base))).await?;
+    let squash = strategy == Some(MergeStrategy::Squash);
+    let merged = if squash {
+        git.merge_squash(root, current).await
+    } else {
+        git.merge(root, current).await
+    };
+    if let Err(error) = merged {
+        let message = format!("Merge conflict while merging {current} into {base}");
+        return Err(as_conflict(git, root, error, &message).await);
+    }
+    if !squash {
+        return Ok(());
+    }
+    let message = format!("Squash merge {current} into {base}");
+    tried(git, root, Box::pin(git.commit(root, &message))).await
+}
+
+/// Merges `best` into `current` in the anchored root; a conflict is aborted and named.
+async fn merge_into(
+    git: &Git,
+    root: &Path,
+    current: &str,
+    best: &str,
+) -> Result<(), CheckoutError> {
+    match git.merge(root, best).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = format!(
+                "Merge conflict while merging {best} into {current}. Please merge manually."
+            );
+            Err(as_conflict(git, root, error, &message).await)
+        }
+    }
+}
+
+/// The checkout that holds `base`, or the anchored root when no other checkout does.
+async fn merge_worktree(
+    state: &DaemonState,
+    git: &Git,
+    root: &Path,
+    checkout: &Path,
+    base: &str,
+) -> Result<PathBuf, CheckoutError> {
+    let found = tried(
+        git,
+        root,
+        Box::pin(git.worktree_path_for_branch(root, base)),
+    )
+    .await?;
+    let Some(path) = found.filter(|path| !same_path(path, checkout)) else {
+        return Ok(root.to_path_buf());
+    };
+    // The base's own checkout is only written through when the registry already covers it.
+    let workspaces = state.workspaces.read().await.clone();
+    match anchor(&workspaces, &path.to_string_lossy()) {
+        Ok(found) => Ok(found.cwd),
+        Err(_) => Err(CheckoutError {
+            code: CheckoutErrorCode::NotAllowed,
+            message: MERGE_OUTSIDE.to_string(),
+        }),
+    }
+}
+
+/// The base ref the request names, falling back to the workspace's recorded one.
+fn base_of(requested: Option<&str>, anchor: &Anchor) -> Result<String, CheckoutError> {
+    let named = requested.map(str::trim).filter(|value| !value.is_empty());
+    let recorded = anchor
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    named
+        .or(recorded)
+        .map(ToString::to_string)
+        .ok_or_else(|| unknown(MERGE_NO_BASE))
+}
+
+/// The local branch a base ref names, refusing a remote that is not `origin`.
+fn local_name(base: &str) -> Result<String, CheckoutError> {
+    if let Some(rest) = base.strip_prefix("refs/remotes/") {
+        return rest
+            .strip_prefix("origin/")
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                unknown(format!(
+                    "No local merge target is recorded for base ref {base}"
+                ))
+            });
+    }
+    Ok(base
+        .strip_prefix("refs/heads/")
+        .or_else(|| base.strip_prefix("origin/"))
+        .unwrap_or(base)
+        .to_string())
+}
+
+/// The base ref that is furthest ahead: a qualified one as it is, or the best local or origin ref.
+async fn furthest_ahead(git: &Git, root: &Path, base: &str) -> Result<String, CheckoutError> {
+    if base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
+        return if tried(git, root, Box::pin(git.ref_resolves(root, base))).await? {
+            Ok(base.to_string())
+        } else {
+            Err(unknown(base_missing(base)))
+        };
+    }
+    let local = format!("refs/heads/{base}");
+    let origin = format!("refs/remotes/origin/{base}");
+    let has_local = tried(git, root, Box::pin(git.ref_resolves(root, &local))).await?;
+    let has_origin = tried(git, root, Box::pin(git.ref_resolves(root, &origin))).await?;
+    match (has_local, has_origin) {
+        (true, false) => Ok(base.to_string()),
+        (false, true) => Ok(format!("origin/{base}")),
+        (true, true) => further(git, root, base).await,
+        (false, false) => {
+            if tried(git, root, Box::pin(git.ref_resolves(root, base))).await? {
+                Ok(base.to_string())
+            } else {
+                Err(unknown(base_missing(base)))
+            }
+        }
+    }
+}
+
+/// The local branch, unless `origin/` is the side with more commits.
+async fn further(git: &Git, root: &Path, base: &str) -> Result<String, CheckoutError> {
+    let origin = format!("origin/{base}");
+    let (local, remote) = tried(
+        git,
+        root,
+        Box::pin(git.count_left_right(root, base, &origin)),
+    )
+    .await?;
+    if remote > local {
+        Ok(origin)
+    } else {
+        Ok(base.to_string())
+    }
+}
+
+/// The message a base name that resolves nowhere is answered with.
+fn base_missing(base: &str) -> String {
+    format!("Base ref not found: {base}")
+}
+
+/// The repository root behind the anchored directory, or the answer for one that has none.
+async fn checkout_root(git: &Git, root: &Path, cwd: &str) -> Result<PathBuf, CheckoutError> {
+    match git.rev_parse_toplevel(root).await {
+        Ok(toplevel) => Ok(PathBuf::from(toplevel)),
+        // Upstream's merge answers this case as a plain unknown, not as `NOT_GIT_REPO`.
+        Err(GitError::Failed { .. }) => Err(unknown(format!("Not a git repository: {cwd}"))),
+        Err(error) => Err(failed(git, root, error).await),
+    }
+}
+
+/// Refuses a tree with uncommitted changes.
+async fn ensure_clean(git: &Git, root: &Path) -> Result<(), CheckoutError> {
+    let status = tried(git, root, Box::pin(git.status_porcelain(root))).await?;
+    if status.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(unknown(MERGE_DIRTY))
+    }
+}
+
+/// Whether two paths name the same directory.
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Whether a failed merge left conflicts behind rather than failing for another reason.
+async fn conflicted(git: &Git, root: &Path, error: &GitError) -> bool {
+    if says_conflict(error) {
+        return true;
+    }
+    if let Ok(unmerged) = git.unmerged(root).await {
+        if !unmerged.trim().is_empty() {
+            return true;
+        }
+    }
+    match git.status_porcelain(root).await {
+        Ok(status) => status.lines().any(unmerged_state),
+        Err(_) => false,
+    }
+}
+
+/// Whether one porcelain record is an unmerged one.
+fn unmerged_state(line: &str) -> bool {
+    matches!(
+        line.get(..3).unwrap_or_default(),
+        "UU " | "AA " | "DD " | "AU " | "UA " | "UD " | "DU "
+    )
+}
+
+/// Whether git's own text already named the conflict.
+fn says_conflict(error: &GitError) -> bool {
+    let GitError::Failed { stderr, .. } = error else {
+        return false;
+    };
+    let text = stderr.to_lowercase();
+    text.contains("conflict") || text.contains("automatic merge failed")
+}
+
+/// A failed merge as the answer: abort it when it conflicted, and report it as a conflict.
+async fn as_conflict(git: &Git, root: &Path, error: GitError, message: &str) -> CheckoutError {
+    if conflicted(git, root, &error).await {
+        // Nothing half applied may survive the answer; the abort's own failure is not the answer.
+        let _ = git.merge_abort(root).await;
+        return CheckoutError {
+            code: CheckoutErrorCode::MergeConflict,
+            message: message.to_string(),
+        };
+    }
+    failed(git, root, error).await
 }

@@ -162,6 +162,7 @@ T7. Close items. S4, S9. Route: delegated (writer), sequential after T1.
 
 T8. Directory sync metadata and the feature claim. S8, S9. Route: delegated (writer), sequential after T7
     (shares ws.rs).
+    Status: done (`T8_COMMIT`).
     Files: crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/src/state.rs, crates/paseo-daemon/tests/directory.rs.
 
 T9. Docs, probe and review. Route: inline (parent). guidelines/33 section P5.2b, a probe under

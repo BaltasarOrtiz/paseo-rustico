@@ -170,6 +170,9 @@ pub struct DaemonState {
     /// Identifies this process's timelines. A cursor from another epoch is stale; upstream
     /// draws a fresh one on every load.
     pub timeline_epoch: String,
+    /// The directory replica generation this process serves. A client cursor from another
+    /// generation cannot be resumed, so the answer is a snapshot.
+    pub directory_generation: String,
     /// Where Claude Code keeps its sessions, `None` when no home directory is known.
     pub claude_config_dir: Option<PathBuf>,
     /// The `claude` executable to launch, or `None` to look for one on `PATH` when needed.
@@ -220,6 +223,7 @@ impl DaemonState {
             sent_messages: Mutex::new(HashMap::new()),
             message_receipts: Mutex::new(HashSet::new()),
             timeline_epoch: uuid::Uuid::new_v4().to_string(),
+            directory_generation: uuid::Uuid::new_v4().to_string(),
             claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
             claude_binary,
             timelines: Mutex::new(HashMap::new()),
@@ -260,6 +264,9 @@ impl DaemonState {
         features.claim(OWNED_SUBSCRIPTIONS);
         // The modern diff protocol: the client prefers it to the legacy checkout stream once this is set.
         features.claim("diffSubscription");
+        // The directory carries a `sync` cursor, but this daemon answers snapshots only: no delta
+        // log, so a client replaces its replica from each snapshot.
+        features.claim("directorySync");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

@@ -27,12 +27,15 @@ use paseo_proto::daemon::{
     GetDaemonConfigRequest, GetDaemonConfigResponse, McpPayload, MetadataGenerationPayload,
     RelayPayload,
 };
+use paseo_proto::directory::{
+    DirectorySyncMetadata, DirectorySyncMode, DirectorySyncReason, DirectorySyncRequest,
+};
 use paseo_proto::envelope::{InboundFrame, OutboundFrame};
 use paseo_proto::hello::{Hello, HelloRejected, RejectReason};
 use paseo_proto::limits::{
     CloseCode, HELLO_TIMEOUT_MS, LIVENESS_MAX_MISSES, LIVENESS_PING_MS, MAX_WEBSOCKET_MESSAGE_BYTES,
 };
-use paseo_proto::project::{ProjectDescriptor, ProjectListResponse};
+use paseo_proto::project::{ProjectDescriptor, ProjectListRequest, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::terminal::ListTerminalsResponse;
@@ -758,7 +761,10 @@ async fn handle_text(
 }
 
 /// The registered projects, archived ones left out as upstream does though the registry keeps them.
-async fn project_list_response(state: &DaemonState, request_id: &str) -> SessionMessage {
+async fn project_list_response(
+    state: &DaemonState,
+    request: &ProjectListRequest,
+) -> SessionMessage {
     let mut projects = state
         .projects
         .read()
@@ -768,10 +774,35 @@ async fn project_list_response(state: &DaemonState, request_id: &str) -> Session
         .cloned()
         .collect::<Vec<_>>();
     projects.sort_by_cached_key(|project| project.display_name.to_lowercase());
-    SessionMessage::Known(KnownMessage::ProjectListResponse(ProjectListResponse::new(
-        request_id.to_string(),
-        &projects,
-    )))
+    let mut response = ProjectListResponse::new(request.request_id.clone(), &projects);
+    response.payload.sync = sync_metadata(state, request.sync.as_ref());
+    SessionMessage::Known(KnownMessage::ProjectListResponse(response))
+}
+
+/// The directory sync metadata one answer carries: this daemon always answers a whole snapshot.
+///
+/// It keeps no delta log, so a cursor can never be resumed: an absent generation is `no_cursor`,
+/// one from another process is `generation_changed`, and this process's own generation is
+/// `cursor_expired`. Every case snaps with `headSeq: 0` and no removals.
+fn sync_metadata(
+    state: &DaemonState,
+    request: Option<&DirectorySyncRequest>,
+) -> Option<DirectorySyncMetadata> {
+    let request = request?;
+    let reason = match request.generation.as_deref() {
+        None => DirectorySyncReason::NoCursor,
+        Some(generation) if generation == state.directory_generation.as_str() => {
+            DirectorySyncReason::CursorExpired
+        }
+        Some(_) => DirectorySyncReason::GenerationChanged,
+    };
+    Some(DirectorySyncMetadata {
+        generation: state.directory_generation.clone(),
+        head_seq: 0,
+        mode: DirectorySyncMode::Snapshot,
+        reason: Some(reason),
+        removals: Vec::new(),
+    })
 }
 
 async fn dispatch(
@@ -782,7 +813,7 @@ async fn dispatch(
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
-            Some(project_list_response(state, &request.request_id).await)
+            Some(project_list_response(state, request).await)
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
             Some(agents_response(state, request, subscription_id, subscriptions.owned).await)
@@ -1454,12 +1485,14 @@ async fn agents_response(
     let has_more = entries.len() > limit;
     entries.truncate(limit);
 
-    SessionMessage::Known(KnownMessage::FetchAgentsResponse(FetchAgentsResponse::new(
+    let mut response = FetchAgentsResponse::new(
         request.request_id.clone(),
         reply_subscription,
         entries,
         has_more,
-    )))
+    );
+    response.payload.sync = sync_metadata(state, request.sync.as_ref());
+    SessionMessage::Known(KnownMessage::FetchAgentsResponse(response))
 }
 
 /// Projects one stored agent onto the wire snapshot.
@@ -1690,14 +1723,14 @@ async fn workspaces_response(
         .collect();
     empty_projects.sort_by_cached_key(|project| project.project_display_name.to_lowercase());
 
-    SessionMessage::Known(KnownMessage::FetchWorkspacesResponse(
-        FetchWorkspacesResponse::new(
-            request.request_id.clone(),
-            reply_subscription,
-            entries,
-            empty_projects,
-        ),
-    ))
+    let mut response = FetchWorkspacesResponse::new(
+        request.request_id.clone(),
+        reply_subscription,
+        entries,
+        empty_projects,
+    );
+    response.payload.sync = sync_metadata(state, request.sync.as_ref());
+    SessionMessage::Known(KnownMessage::FetchWorkspacesResponse(response))
 }
 
 /// Milliseconds since the Unix epoch, for latency timings.

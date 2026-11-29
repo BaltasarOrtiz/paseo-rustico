@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 
 use paseo_store::PaseoHome;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use common::{handshake, hello, Harness, Ws};
 
@@ -547,8 +547,172 @@ async fn a_workspaces_request_without_subscribe_gets_no_subscription_id() {
     );
 }
 
+/// A sync cursor as the app sends it: nothing, or a generation with the last sequence it saw.
+fn sync_cursor(generation: Option<&str>) -> Value {
+    match generation {
+        None => json!({}),
+        Some(generation) => json!({ "generation": generation, "afterSeq": 7 }),
+    }
+}
+
+/// Asks a directory RPC with a sync cursor and returns the `sync` its answer carried.
+async fn sync_answer(
+    ws: &mut Ws,
+    message_type: &str,
+    request_id: &str,
+    generation: Option<&str>,
+) -> Value {
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": message_type,
+            "requestId": request_id,
+            "sync": sync_cursor(generation)
+        }
+    }))
+    .await;
+    let frame = ws.next_json().await;
+    let payload = frame["message"]
+        .get("payload")
+        .unwrap_or_else(|| panic!("{message_type} must be answered, frame = {frame}"));
+    assert_eq!(payload["requestId"], request_id, "frame = {frame}");
+    payload["sync"].clone()
+}
+
+/// The snapshot metadata S8 promises, returning the generation the answer named.
+fn assert_snapshot(sync: &Value, reason: &str) -> String {
+    assert_eq!(sync["mode"], "snapshot", "sync = {sync}");
+    assert_eq!(sync["reason"], reason, "sync = {sync}");
+    assert_eq!(sync["headSeq"], 0, "sync = {sync}");
+    assert_eq!(sync["removals"], json!([]), "sync = {sync}");
+    let generation = sync["generation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("sync must name a generation: {sync}"))
+        .to_string();
+    assert!(!generation.is_empty(), "sync = {sync}");
+    generation
+}
+
+/// The three reasons a snapshot-only daemon answers, for one directory RPC.
+async fn assert_sync_reasons(ws: &mut Ws, message_type: &str) {
+    let first = sync_answer(ws, message_type, "sync-1", None).await;
+    let generation = assert_snapshot(&first, "no_cursor");
+
+    let echoed = sync_answer(ws, message_type, "sync-2", Some(&generation)).await;
+    assert_snapshot(&echoed, "cursor_expired");
+    assert_eq!(echoed["generation"], json!(generation), "sync = {echoed}");
+
+    let changed = sync_answer(ws, message_type, "sync-3", Some("gen-from-another-process")).await;
+    assert_snapshot(&changed, "generation_changed");
+    assert_eq!(
+        changed["generation"],
+        json!(generation),
+        "the answer must name this daemon's own generation: {changed}"
+    );
+}
+
 #[tokio::test]
-async fn server_info_claims_workspace_multiplicity_only() {
+async fn fetch_agents_request_answers_a_directory_snapshot() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    assert_sync_reasons(&mut ws, "fetch_agents_request").await;
+}
+
+#[tokio::test]
+async fn fetch_workspaces_request_answers_a_directory_snapshot() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    assert_sync_reasons(&mut ws, "fetch_workspaces_request").await;
+}
+
+#[tokio::test]
+async fn project_list_request_answers_a_directory_snapshot() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    assert_sync_reasons(&mut ws, "project.list.request").await;
+}
+
+#[tokio::test]
+async fn a_directory_request_without_sync_gets_no_sync_metadata() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    for (message_type, request_id) in [
+        ("fetch_agents_request", "plain-agents"),
+        ("fetch_workspaces_request", "plain-workspaces"),
+        ("project.list.request", "plain-projects"),
+    ] {
+        ws.send(json!({
+            "type": "session",
+            "message": { "type": message_type, "requestId": request_id }
+        }))
+        .await;
+        let frame = ws.next_json().await;
+        let payload = &frame["message"]["payload"];
+        assert_eq!(payload["requestId"], request_id, "frame = {frame}");
+        assert!(
+            payload.get("sync").is_none(),
+            "{message_type} without sync must carry no sync key: {frame}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_live_agent_update_carries_no_directory_generation_or_sequence() {
+    let home = scratch_home_with_agents(&[("agt_before", "2026-11-27T10:00:00Z")]);
+    let dir = home.agents_path().join("paseo-rustico-agents");
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "fetch_agents_request",
+            "requestId": "live-sync",
+            "subscribe": { "subscriptionId": "sub-live-sync" }
+        }
+    }))
+    .await;
+    let frame = ws.next_json().await;
+    assert_eq!(
+        frame["message"]["type"], "fetch_agents_response",
+        "frame = {frame}"
+    );
+
+    let record = json!({
+        "id": "agt_live",
+        "provider": "claude",
+        "cwd": "H:/GitHub Projects/paseo-rustico",
+        "workspaceId": "ws_active",
+        "createdAt": "2026-11-27T09:00:00Z",
+        "updatedAt": "2026-11-27T12:00:00Z",
+        "title": "agt_live",
+        "lastStatus": "idle",
+        "config": {}
+    });
+    fs::write(dir.join("agt_live.json"), record.to_string()).expect("write an agent record");
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "agent_update", "frame = {frame}");
+    let payload = &frame["message"]["payload"];
+    for absent in ["generation", "seq"] {
+        assert!(
+            payload.get(absent).is_none(),
+            "a live agent_update must not carry {absent}: {frame}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_info_claims_the_directory_sync_it_answers() {
     let harness = Harness::start().await;
     let mut ws = harness.connect().await;
     ws.send(hello(1)).await;
@@ -556,13 +720,16 @@ async fn server_info_claims_workspace_multiplicity_only() {
     let frame = ws.next_json().await;
     let features = &frame["message"]["payload"]["features"];
     assert_eq!(features["workspaceMultiplicity"], json!(true));
-    // `ownedSubscriptions` is claimed since M13; `tests/features.rs` pins it.
-    for unclaimed in ["directorySync", "explicitEventSubscriptions"] {
-        assert!(
-            features.get(unclaimed).is_none(),
-            "{unclaimed} must not be claimed: {features}"
-        );
-    }
+    // The three directory RPCs answer a snapshot whenever one carries `sync`.
+    assert_eq!(
+        features["directorySync"],
+        json!(true),
+        "directorySync is answered, so it must be claimed: {features}"
+    );
+    assert!(
+        features.get("explicitEventSubscriptions").is_none(),
+        "explicitEventSubscriptions has no implementation behind it: {features}"
+    );
 }
 
 async fn request_subscription_id(ws: &mut Ws, request_id: &str) -> String {

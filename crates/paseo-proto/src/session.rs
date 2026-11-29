@@ -24,7 +24,9 @@ use crate::agents::{
     AgentUpdateMessage, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
     FetchAgentsResponse,
 };
-use crate::attention::AgentAttentionRequiredMessage;
+use crate::attention::{
+    AgentAttentionRequiredMessage, ClearAgentAttentionRequest, ClearAgentAttentionResponse,
+};
 use crate::checkout::{
     CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutDiffUpdate, CheckoutPrStatusRequest,
     CheckoutPrStatusResponse, CheckoutStatusRequest, CheckoutStatusResponse,
@@ -43,6 +45,7 @@ use crate::checkout_write::{
     CheckoutPushRequest, CheckoutPushResponse, CheckoutSwitchBranchRequest,
     CheckoutSwitchBranchResponse,
 };
+use crate::close_items::{CloseItemsRequest, CloseItemsResponse};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -68,7 +71,10 @@ use crate::lifecycle::{
 use crate::permissions::{
     AgentPermissionRequestMessage, AgentPermissionResolvedMessage, AgentPermissionResponseMessage,
 };
-use crate::project::{ProjectListRequest, ProjectListResponse};
+use crate::project::{
+    ProjectIconGetRequest, ProjectIconGetResponse, ProjectIconSetRequest, ProjectIconSetResponse,
+    ProjectListRequest, ProjectListResponse,
+};
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
@@ -470,6 +476,30 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::SubscriptionReleaseRequest`].
     #[serde(rename = "subscription.release.response")]
     SubscriptionReleaseResponse(SubscriptionReleaseResponse),
+    /// Forget the attention state of one agent or several.
+    #[serde(rename = "clear_agent_attention")]
+    ClearAgentAttention(ClearAgentAttentionRequest),
+    /// The answer to [`KnownMessage::ClearAgentAttention`].
+    #[serde(rename = "clear_agent_attention_response")]
+    ClearAgentAttentionResponse(ClearAgentAttentionResponse),
+    /// Archive agents and close terminals in one call.
+    #[serde(rename = "close_items_request")]
+    CloseItemsRequest(CloseItemsRequest),
+    /// The answer to [`KnownMessage::CloseItemsRequest`].
+    #[serde(rename = "close_items_response")]
+    CloseItemsResponse(CloseItemsResponse),
+    /// Store or clear a project's custom icon.
+    #[serde(rename = "project.icon.set.request")]
+    ProjectIconSetRequest(ProjectIconSetRequest),
+    /// The answer to [`KnownMessage::ProjectIconSetRequest`].
+    #[serde(rename = "project.icon.set.response")]
+    ProjectIconSetResponse(ProjectIconSetResponse),
+    /// Read a project's custom icon.
+    #[serde(rename = "project.icon.get.request")]
+    ProjectIconGetRequest(ProjectIconGetRequest),
+    /// The answer to [`KnownMessage::ProjectIconGetRequest`].
+    #[serde(rename = "project.icon.get.response")]
+    ProjectIconGetResponse(ProjectIconGetResponse),
 }
 
 impl KnownMessage {
@@ -598,6 +628,14 @@ impl KnownMessage {
         "checkout_switch_branch_response",
         "checkout.discard_changes.request",
         "checkout.discard_changes.response",
+        "clear_agent_attention",
+        "clear_agent_attention_response",
+        "close_items_request",
+        "close_items_response",
+        "project.icon.set.request",
+        "project.icon.set.response",
+        "project.icon.get.request",
+        "project.icon.get.response",
     ];
 }
 
@@ -710,6 +748,14 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::CheckoutDiscardChangesResponse(_) => "checkout.discard_changes.response",
         KnownMessage::CheckoutPrStatusRequest(_) => "checkout_pr_status_request",
         KnownMessage::CheckoutPrStatusResponse(_) => "checkout_pr_status_response",
+        KnownMessage::ClearAgentAttention(_) => "clear_agent_attention",
+        KnownMessage::ClearAgentAttentionResponse(_) => "clear_agent_attention_response",
+        KnownMessage::CloseItemsRequest(_) => "close_items_request",
+        KnownMessage::CloseItemsResponse(_) => "close_items_response",
+        KnownMessage::ProjectIconSetRequest(_) => "project.icon.set.request",
+        KnownMessage::ProjectIconSetResponse(_) => "project.icon.set.response",
+        KnownMessage::ProjectIconGetRequest(_) => "project.icon.get.request",
+        KnownMessage::ProjectIconGetResponse(_) => "project.icon.get.response",
         _ => "unknown",
     }
 }
@@ -750,6 +796,10 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::CheckoutSwitchBranchRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::CheckoutDiscardChangesRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::CheckoutPrStatusRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ClearAgentAttention(request) => request.request_id.as_deref(),
+        KnownMessage::CloseItemsRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ProjectIconSetRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ProjectIconGetRequest(request) => Some(request.request_id.as_str()),
         _ => None,
     }
 }
@@ -1659,5 +1709,174 @@ mod pr_status_tests {
         assert!(!message.is_request());
         assert_eq!(message.request_id(), None);
         assert_eq!(serde_json::to_value(&message).unwrap(), response_message());
+    }
+}
+
+#[cfg(test)]
+mod p52_family_tests {
+    use serde_json::json;
+
+    use super::{KnownMessage, SessionMessage};
+
+    /// Parses `input`, asserting it is modelled rather than passed through untouched.
+    fn known(input: &serde_json::Value) -> SessionMessage {
+        let message = SessionMessage::from_value(input.clone()).unwrap();
+        assert!(
+            matches!(message, SessionMessage::Known(_)),
+            "{} is not modelled",
+            input["type"]
+        );
+        message
+    }
+
+    #[test]
+    fn the_new_families_are_in_the_catalog() {
+        for message_type in [
+            "clear_agent_attention",
+            "clear_agent_attention_response",
+            "close_items_request",
+            "close_items_response",
+            "project.icon.set.request",
+            "project.icon.set.response",
+            "project.icon.get.request",
+            "project.icon.get.response",
+        ] {
+            assert!(
+                KnownMessage::TYPES.contains(&message_type),
+                "{message_type} is missing from TYPES"
+            );
+        }
+    }
+
+    #[test]
+    fn the_clear_attention_messages_round_trip_and_carry_their_id() {
+        let request = json!({
+            "type": "clear_agent_attention",
+            "agentId": ["agt_1", "agt_2"],
+            "requestId": "clear-1"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "clear_agent_attention");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("clear-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let silent = json!({ "type": "clear_agent_attention", "agentId": "agt_1" });
+        let message = known(&silent);
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), silent);
+
+        let response = json!({
+            "type": "clear_agent_attention_response",
+            "payload": {
+                "requestId": "clear-1",
+                "agentId": ["agt_1", "agt_2"],
+                "agents": []
+            }
+        });
+        let message = known(&response);
+        assert_eq!(message.message_type(), "clear_agent_attention_response");
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_close_items_messages_round_trip_and_carry_their_id() {
+        let request = json!({
+            "type": "close_items_request",
+            "agentIds": ["agt_1"],
+            "terminalIds": ["term_1"],
+            "requestId": "close-1"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "close_items_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("close-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let response = json!({
+            "type": "close_items_response",
+            "payload": {
+                "agents": [{ "agentId": "agt_1", "archivedAt": "2026-11-29T00:00:00Z" }],
+                "terminals": [{ "terminalId": "term_1", "success": false }],
+                "requestId": "close-1"
+            }
+        });
+        let message = known(&response);
+        assert_eq!(message.message_type(), "close_items_response");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_icon_set_messages_round_trip_and_carry_their_ids() {
+        let request = json!({
+            "type": "project.icon.set.request",
+            "projectId": "prj_1",
+            "source": { "type": "upload", "data": "aGVsbG8=" },
+            "requestId": "icon-1"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "project.icon.set.request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("icon-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let response = json!({
+            "type": "project.icon.set.response",
+            "payload": {
+                "requestId": "icon-1",
+                "projectId": "prj_1",
+                "accepted": false,
+                "error": "Unsupported or invalid icon file"
+            }
+        });
+        let message = known(&response);
+        assert_eq!(message.message_type(), "project.icon.set.response");
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+    }
+
+    #[test]
+    fn the_icon_get_messages_round_trip_and_write_their_nulls() {
+        let request = json!({
+            "type": "project.icon.get.request",
+            "projectId": "prj_1",
+            "requestId": "icon-2"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "project.icon.get.request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("icon-2"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let stored = json!({
+            "type": "project.icon.get.response",
+            "payload": {
+                "projectId": "prj_1",
+                "icon": { "data": "aGVsbG8=", "mimeType": "image/png" },
+                "error": null,
+                "requestId": "icon-2"
+            }
+        });
+        let message = known(&stored);
+        assert_eq!(message.message_type(), "project.icon.get.response");
+        assert_eq!(serde_json::to_value(&message).unwrap(), stored);
+
+        let absent = json!({
+            "type": "project.icon.get.response",
+            "payload": {
+                "projectId": "prj_1",
+                "icon": null,
+                "error": null,
+                "requestId": "icon-3"
+            }
+        });
+        let message = known(&absent);
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["payload"]["icon"], json!(null));
+        assert_eq!(json["payload"]["error"], json!(null));
+        assert_eq!(json, absent);
     }
 }

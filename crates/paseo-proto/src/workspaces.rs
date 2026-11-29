@@ -10,13 +10,14 @@ use paseo_model::workspace::{
 use serde::{Deserialize, Serialize};
 
 use crate::agents::Subscribe;
+use crate::directory::{DirectorySyncMetadata, DirectorySyncRequest};
 use crate::page::PageInfo;
 use crate::project::{ProjectDescriptor, WireProjectKind};
 
 /// `fetch_workspaces_request`.
 ///
-/// Only `requestId` and `subscribe` are used. `includeBackground`, `filter`, `sort`, `page`
-/// and `sync` are tolerated and ignored.
+/// `requestId`, `subscribe` and the `sync` cursor are modelled. `includeBackground`, `filter`,
+/// `sort` and `page` are tolerated and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchWorkspacesRequest {
@@ -28,6 +29,9 @@ pub struct FetchWorkspacesRequest {
     /// Subscription request, when the client asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<Subscribe>,
+    /// The replica cursor of a directory sync request, when the client sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncRequest>,
 }
 
 /// The kind of a workspace entry on the wire.
@@ -207,6 +211,9 @@ pub struct FetchWorkspacesPayload {
     pub empty_projects: Vec<ProjectDescriptor>,
     /// Cursor state for the page.
     pub page_info: PageInfo,
+    /// Directory sync metadata, when the request carried a cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncMetadata>,
 }
 
 impl FetchWorkspacesResponse {
@@ -225,6 +232,7 @@ impl FetchWorkspacesResponse {
                 entries,
                 empty_projects,
                 page_info: PageInfo::empty(),
+                sync: None,
             },
         }
     }
@@ -409,5 +417,51 @@ mod tests {
         let value = serde_json::to_value(&derived).unwrap();
         assert_eq!(value["title"], json!(null));
         assert_eq!(value["projectCustomName"], json!(null));
+    }
+
+    #[test]
+    fn the_directory_sync_cursor_round_trips_on_the_workspaces_rpcs() {
+        let bare = FetchWorkspacesRequest {
+            request_id: "ws-3".to_string(),
+            ..FetchWorkspacesRequest::default()
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(
+            json.get("sync").is_none(),
+            "sync must be absent, got {json}"
+        );
+
+        let raw = json!({
+            "requestId": "ws-4",
+            "sync": { "generation": "gen-1", "afterSeq": 3 }
+        });
+        let request: FetchWorkspacesRequest = serde_json::from_value(raw.clone()).unwrap();
+        let sync = request.sync.as_ref().expect("sync");
+        assert_eq!(sync.generation.as_deref(), Some("gen-1"));
+        assert_eq!(sync.after_seq, Some(3));
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_workspaces_response_carries_sync_metadata_only_when_present() {
+        let plain = FetchWorkspacesResponse::empty("ws-5", None, Vec::new());
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json["payload"].get("sync").is_none());
+
+        let raw = json!({
+            "payload": {
+                "requestId": "ws-5",
+                "entries": [],
+                "emptyProjects": [],
+                "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false },
+                "sync": { "generation": "gen-1", "headSeq": 0, "mode": "snapshot", "removals": [] }
+            }
+        });
+        let response: FetchWorkspacesResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            response.payload.sync.as_ref().map(|sync| sync.head_seq),
+            Some(0)
+        );
+        assert_eq!(serde_json::to_value(&response).unwrap(), raw);
     }
 }

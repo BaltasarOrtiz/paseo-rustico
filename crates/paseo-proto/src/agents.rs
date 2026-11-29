@@ -9,6 +9,7 @@ use paseo_model::agent::{AgentStatus, AttentionReason};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::directory::{DirectorySyncMetadata, DirectorySyncRequest};
 use crate::page::PageInfo;
 
 /// The `subscribe` object of a `fetch_agents_request`.
@@ -31,8 +32,8 @@ pub struct PageRequest {
 
 /// `fetch_agents_request`.
 ///
-/// `requestId`, `subscribe`, `includeBackground` and `page.limit` are used. `scope`,
-/// `includeBackground` inside `filter`, `sort` and `sync` are tolerated and ignored.
+/// `requestId`, `subscribe`, `includeBackground`, `page.limit` and the `sync` cursor are
+/// modelled. `scope`, `includeBackground` inside `filter` and `sort` are tolerated and ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchAgentsRequest {
@@ -47,6 +48,9 @@ pub struct FetchAgentsRequest {
     /// Subscription request, when the client asks for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<Subscribe>,
+    /// The replica cursor of a directory sync request, when the client sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncRequest>,
 }
 
 /// The capability flags a stored agent reports.
@@ -374,6 +378,9 @@ pub struct FetchAgentsPayload {
     pub entries: Vec<AgentDirectoryEntry>,
     /// Cursor state for the page.
     pub page_info: PageInfo,
+    /// Directory sync metadata, when the request carried a cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncMetadata>,
 }
 
 impl FetchAgentsResponse {
@@ -395,6 +402,7 @@ impl FetchAgentsResponse {
                     prev_cursor: None,
                     has_more,
                 },
+                sync: None,
             },
         }
     }
@@ -453,5 +461,60 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn the_directory_sync_cursor_round_trips_on_the_agents_rpcs() {
+        let bare = FetchAgentsRequest {
+            request_id: "agents-2".to_string(),
+            ..FetchAgentsRequest::default()
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(
+            json.get("sync").is_none(),
+            "sync must be absent, got {json}"
+        );
+
+        let raw = json!({
+            "requestId": "agents-3",
+            "sync": { "generation": "gen-1", "afterSeq": 7 }
+        });
+        let request: FetchAgentsRequest = serde_json::from_value(raw.clone()).unwrap();
+        let sync = request.sync.as_ref().expect("sync");
+        assert_eq!(sync.generation.as_deref(), Some("gen-1"));
+        assert_eq!(sync.after_seq, Some(7));
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+    }
+
+    #[test]
+    fn an_agents_response_carries_sync_metadata_only_when_present() {
+        let plain = FetchAgentsResponse::empty("agents-4", None);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json["payload"].get("sync").is_none());
+
+        let raw = json!({
+            "payload": {
+                "requestId": "agents-4",
+                "entries": [],
+                "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false },
+                "sync": {
+                    "generation": "gen-1",
+                    "headSeq": 0,
+                    "mode": "snapshot",
+                    "reason": "no_cursor",
+                    "removals": []
+                }
+            }
+        });
+        let response: FetchAgentsResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            response
+                .payload
+                .sync
+                .as_ref()
+                .map(|sync| sync.generation.as_str()),
+            Some("gen-1")
+        );
+        assert_eq!(serde_json::to_value(&response).unwrap(), raw);
     }
 }

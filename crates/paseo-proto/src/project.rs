@@ -12,6 +12,8 @@
 use paseo_model::project::{PersistedProjectKind, Project};
 use serde::{Deserialize, Serialize};
 
+use crate::directory::{DirectorySyncMetadata, DirectorySyncRequest};
+
 /// `project.list.request`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +26,9 @@ pub struct ProjectListRequest {
     /// Whether to include per-project workspace counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_counts: Option<bool>,
+    /// The replica cursor of a directory sync request, when the client sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncRequest>,
 }
 
 /// The kind of a project entry on the wire.
@@ -121,6 +126,9 @@ pub struct ProjectListPayload {
     /// The projects, sorted by name.
     #[serde(default)]
     pub projects: Vec<ProjectDescriptor>,
+    /// Directory sync metadata, when the request carried a cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<DirectorySyncMetadata>,
 }
 
 impl ProjectListResponse {
@@ -131,9 +139,108 @@ impl ProjectListResponse {
             payload: ProjectListPayload {
                 request_id: request_id.into(),
                 projects: projects.iter().map(ProjectDescriptor::from).collect(),
+                sync: None,
             },
         }
     }
+}
+
+/// The source of a `project.icon.set.request`.
+///
+/// `automatic` clears the stored icon; `upload` carries the new file as base64 bytes only, with no
+/// data URL prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProjectIconSource {
+    /// Drop the custom icon and go back to the derived one.
+    Automatic,
+    /// Store these base64 bytes as the custom icon.
+    Upload {
+        /// The image bytes, base64 encoded.
+        data: String,
+    },
+}
+
+/// `project.icon.set.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconSetRequest {
+    /// The project the icon belongs to.
+    pub project_id: String,
+    /// Where the icon comes from.
+    pub source: ProjectIconSource,
+    /// Correlates the answer.
+    pub request_id: String,
+}
+
+/// `project.icon.set.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIconSetResponse {
+    /// The response body.
+    pub payload: ProjectIconSetPayload,
+}
+
+/// The body of a `project.icon.set.response`.
+///
+/// `error` is always written, `null` on success: the schema wants the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconSetPayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// Echo of the project id.
+    pub project_id: String,
+    /// Whether the icon was stored or cleared.
+    pub accepted: bool,
+    /// Why it was refused, or `null`.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `project.icon.get.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconGetRequest {
+    /// The project whose icon is asked for.
+    pub project_id: String,
+    /// Correlates the answer.
+    pub request_id: String,
+}
+
+/// `project.icon.get.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIconGetResponse {
+    /// The response body.
+    pub payload: ProjectIconGetPayload,
+}
+
+/// The body of a `project.icon.get.response`.
+///
+/// `icon` and `error` are always written, `null` when absent: the app falls back to the legacy
+/// `project_icon_request` only for a null icon without an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconGetPayload {
+    /// Echo of the project id.
+    pub project_id: String,
+    /// The stored custom icon, or `null` when the project has none.
+    #[serde(default)]
+    pub icon: Option<ProjectIconAsset>,
+    /// Why the read failed, or `null`.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Echo of the request id.
+    pub request_id: String,
+}
+
+/// A custom project icon on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconAsset {
+    /// The image bytes, base64 encoded.
+    pub data: String,
+    /// The image's media type.
+    pub mime_type: String,
 }
 
 #[cfg(test)]
@@ -192,5 +299,180 @@ mod tests {
 
         assert_eq!(entry["projectDisplayName"], "derived-name");
         assert_eq!(entry["projectCustomName"], serde_json::json!(null));
+    }
+
+    #[test]
+    fn an_icon_set_request_pins_both_sources() {
+        let automatic = ProjectIconSetRequest {
+            project_id: "prj_1".to_string(),
+            source: ProjectIconSource::Automatic,
+            request_id: "icon-1".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&automatic).unwrap(),
+            serde_json::json!({
+                "projectId": "prj_1",
+                "source": { "type": "automatic" },
+                "requestId": "icon-1"
+            })
+        );
+
+        let upload = ProjectIconSetRequest {
+            project_id: "prj_1".to_string(),
+            source: ProjectIconSource::Upload {
+                data: "aGVsbG8=".to_string(),
+            },
+            request_id: "icon-2".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&upload).unwrap(),
+            serde_json::json!({
+                "projectId": "prj_1",
+                "source": { "type": "upload", "data": "aGVsbG8=" },
+                "requestId": "icon-2"
+            })
+        );
+    }
+
+    #[test]
+    fn a_set_response_writes_its_error_even_when_null() {
+        let accepted = ProjectIconSetResponse {
+            payload: ProjectIconSetPayload {
+                request_id: "icon-1".to_string(),
+                project_id: "prj_1".to_string(),
+                accepted: true,
+                error: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&accepted).unwrap(),
+            serde_json::json!({
+                "payload": {
+                    "requestId": "icon-1",
+                    "projectId": "prj_1",
+                    "accepted": true,
+                    "error": null
+                }
+            })
+        );
+
+        let refused = serde_json::json!({
+            "payload": {
+                "requestId": "icon-2",
+                "projectId": "prj_1",
+                "accepted": false,
+                "error": "Project not found"
+            }
+        });
+        let parsed: ProjectIconSetResponse = serde_json::from_value(refused.clone()).unwrap();
+        assert_eq!(parsed.payload.error.as_deref(), Some("Project not found"));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), refused);
+    }
+
+    #[test]
+    fn an_icon_get_request_round_trips() {
+        let raw = serde_json::json!({ "projectId": "prj_1", "requestId": "icon-3" });
+        let request: ProjectIconGetRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.project_id, "prj_1");
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_get_response_writes_an_icon_or_an_explicit_null() {
+        let stored = serde_json::json!({
+            "payload": {
+                "projectId": "prj_1",
+                "icon": { "data": "aGVsbG8=", "mimeType": "image/png" },
+                "error": null,
+                "requestId": "icon-3"
+            }
+        });
+        let parsed: ProjectIconGetResponse = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            parsed
+                .payload
+                .icon
+                .as_ref()
+                .map(|icon| icon.mime_type.as_str()),
+            Some("image/png")
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), stored);
+
+        let absent = ProjectIconGetResponse {
+            payload: ProjectIconGetPayload {
+                project_id: "prj_1".to_string(),
+                icon: None,
+                error: None,
+                request_id: "icon-4".to_string(),
+            },
+        };
+        let json = serde_json::to_value(&absent).unwrap();
+        assert_eq!(json["payload"]["icon"], serde_json::json!(null));
+        assert_eq!(json["payload"]["error"], serde_json::json!(null));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "payload": {
+                    "projectId": "prj_1",
+                    "icon": null,
+                    "error": null,
+                    "requestId": "icon-4"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn the_list_request_carries_sync_only_when_asked() {
+        let bare = ProjectListRequest {
+            request_id: "r8".to_string(),
+            ..ProjectListRequest::default()
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(
+            json.get("sync").is_none(),
+            "sync must be absent, got {json}"
+        );
+
+        let raw = serde_json::json!({
+            "requestId": "r9",
+            "sync": { "generation": "gen-1", "afterSeq": 12 }
+        });
+        let request: ProjectListRequest = serde_json::from_value(raw.clone()).unwrap();
+        let sync = request.sync.as_ref().expect("sync");
+        assert_eq!(sync.generation.as_deref(), Some("gen-1"));
+        assert_eq!(sync.after_seq, Some(12));
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+    }
+
+    #[test]
+    fn the_list_response_carries_sync_metadata_only_when_present() {
+        let plain = ProjectListResponse::new("r9", &[]);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json["payload"].get("sync").is_none());
+
+        let synced = ProjectListResponse {
+            payload: ProjectListPayload {
+                request_id: "r9".to_string(),
+                projects: Vec::new(),
+                sync: Some(DirectorySyncMetadata {
+                    generation: "gen-1".to_string(),
+                    head_seq: 0,
+                    mode: crate::directory::DirectorySyncMode::Snapshot,
+                    reason: Some(crate::directory::DirectorySyncReason::NoCursor),
+                    removals: Vec::new(),
+                }),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&synced).unwrap()["payload"]["sync"],
+            serde_json::json!({
+                "generation": "gen-1",
+                "headSeq": 0,
+                "mode": "snapshot",
+                "reason": "no_cursor",
+                "removals": []
+            })
+        );
     }
 }

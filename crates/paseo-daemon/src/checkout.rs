@@ -78,6 +78,8 @@ async fn status_payload(
         behind_of_origin: ahead_behind.map(|counts| counts.behind),
         has_remote: remote_url.is_some(),
         remote_url,
+        // The forge web link is filled by the PR metadata unit; a plain status read has no forge.
+        forge_web: None,
     }))
 }
 

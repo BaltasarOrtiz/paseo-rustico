@@ -209,6 +209,34 @@ async fn a_squash_merge_leaves_one_commit_titled_after_both_branches() {
 }
 
 #[tokio::test]
+async fn a_conflicted_squash_merge_is_reset_and_the_branch_restored() {
+    let repo = Repo::new("cw-merge-squash-conflict");
+    repo.write("a.txt", "one\n");
+    repo.commit("init");
+    repo.create_branch("feature");
+    repo.write_and_commit("a.txt", "feature\n", "feature change");
+    repo.checkout_branch("main");
+    repo.write_and_commit("a.txt", "main\n", "main change");
+    repo.checkout_branch("feature");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let answer = merge(&mut ws, repo.root(), Some("main"), Some("squash"), None).await;
+    assert_refused(
+        &answer,
+        repo.root(),
+        "merge-1",
+        "MERGE_CONFLICT",
+        CONFLICT_TO_BASE,
+    );
+    // A squash merge records no MERGE_HEAD, so merge --abort cannot clear it: the index must be
+    // reset instead, and the branch the request started on comes back to a clean tree.
+    assert_nothing_half_applied(&repo);
+    assert_eq!(current_branch(&repo), "feature");
+    assert_eq!(repo.git(&["status", "--porcelain"]).trim(), "");
+    assert_eq!(read(&repo.root().join("a.txt")).trim(), "feature");
+}
+
+#[tokio::test]
 async fn a_conflicted_merge_into_the_base_is_aborted_and_named() {
     let repo = Repo::new("cw-merge-conflict");
     repo.write("a.txt", "one\n");

@@ -907,10 +907,16 @@ fn says_conflict(error: &GitError) -> bool {
 }
 
 /// A failed merge as the answer: abort it when it conflicted, and report it as a conflict.
+///
+/// A squash merge records no `MERGE_HEAD`, so `merge --abort` refuses it. Upstream only runs that
+/// abort and leaves the unmerged index and the checked-out base behind; this daemon also resets the
+/// index to `HEAD` so the request's branch can be restored over a clean tree.
 async fn as_conflict(git: &Git, root: &Path, error: GitError, message: &str) -> CheckoutError {
     if conflicted(git, root, &error).await {
-        // Nothing half applied may survive the answer; the abort's own failure is not the answer.
-        let _ = git.merge_abort(root).await;
+        // Nothing half applied may survive the answer; neither cleanup's failure is the answer.
+        if git.merge_abort(root).await.is_err() {
+            let _ = git.reset_merge(root).await;
+        }
         return CheckoutError {
             code: CheckoutErrorCode::MergeConflict,
             message: message.to_string(),

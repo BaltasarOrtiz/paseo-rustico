@@ -595,6 +595,17 @@ impl Git {
             .map(|_| ())
     }
 
+    /// `git reset --merge`: clear an unmerged index that has no `MERGE_HEAD` to abort.
+    ///
+    /// A squash merge leaves conflicts behind without recording a merge, so `merge --abort` refuses
+    /// it. `reset --merge` keeps HEAD and the rest of the tree and only settles the conflicting
+    /// paths, which is what makes restoring the original branch possible.
+    pub async fn reset_merge(&self, root: &Path) -> Result<(), GitError> {
+        self.run_write(root, &["reset", "--merge"])
+            .await
+            .map(|_| ())
+    }
+
     /// `git pull`: fetch and integrate the current branch's upstream.
     pub async fn pull(&self, root: &Path) -> Result<(), GitError> {
         self.run_write(root, &["pull"]).await.map(|_| ())
@@ -845,7 +856,7 @@ pub fn argv_write(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError>
 /// the list cannot be widened by accident.
 fn write_allowed(args: &[&str]) -> bool {
     match args {
-        ["add", "-A"] | ["merge" | "rebase", "--abort"] | ["pull"] => true,
+        ["add", "-A"] | ["merge" | "rebase", "--abort"] | ["pull"] | ["reset", "--merge"] => true,
         ["commit", "-m", message] => commit_message(message),
         ["checkout" | "merge", reference] | ["merge", "--squash", reference] => ref_name(reference),
         ["checkout", "-b", branch, "--track", remote_ref] => {
@@ -1657,6 +1668,7 @@ mod tests {
                 vec!["merge", "--squash", "main"],
             ),
             (vec!["merge", "--abort"], vec!["merge", "--abort"]),
+            (vec!["reset", "--merge"], vec!["reset", "--merge"]),
             (vec!["rebase", "--abort"], vec!["rebase", "--abort"]),
             (vec!["pull"], vec!["pull"]),
             (

@@ -1810,3 +1810,71 @@ Advisories:
 #### Probe evidence
 
 `parity-probe-history.mjs` passed against a daemon with the fake `claude`, on this repository.
+
+### M17 Downloads, uploads, binary file transfer and the project icon (`odd/tasks/client-parity-m17-file-transfer.md`)
+
+The file surface is complete: a file can be downloaded over HTTP, uploaded through the socket, read as binary
+frames instead of inline base64, and the workspace's own icon is served. 470 tests green (422 before). Five
+commits, one per slice.
+
+- **Download token.** `file_download_token_request` confines the path exactly as M12/M15 do (an anchored `cwd`,
+  no absolute or climbing path, a canonical target inside the workspace), refuses anything that is not an
+  existing regular file, and answers `{cwd, path, token, fileName, mimeType, size}`. A blank `cwd` is
+  `cwd is required`; every refusal is the payload's own `error`, never an `rpc_error`.
+- **The HTTP route.** `GET /api/files/download?token=...` on the daemon's own listener. Missing or blank token is
+  `400 {"error":"Missing download token"}`; unknown, expired or already spent is `403 {"error":"Invalid or
+  expired token"}` â€” the token is **removed before its expiry is checked**, so a replay never works even when
+  the first spend was late. A target that is gone or is no longer a file is `404 {"error":"File not found"}`.
+  Success streams the file with `Content-Type` from the token, an RFC 6266 `Content-Disposition: attachment`
+  (`filename*=UTF-8''...` whenever the name is not plain ASCII or holds a percent escape, so a browser cannot be
+  fed a header-splitting name or decode an escape), and `Content-Length` from a stat at request time. Lifetime
+  60 s. The token is the only credential on this route, which is upstream's model too: it is exempt from bearer
+  auth there, and this daemon's HTTP surface has no bearer middleware to exempt.
+- **Binary reads.** `file_explorer_request` with `mode: "file"` and `acceptBinary: true` sends **no JSON message
+  at all**: Begin `0x10` with `{mime, size, encoding, modifiedAt, revision}`, Chunks `0x11` of up to 256 KiB,
+  End `0x12`, all keyed by the request's id. The client synthesizes its own answer when it assembles the End,
+  which is why an answer here would break it. Every refusal (confinement, a non-file, `maxBytes` overshoot) is
+  still a JSON `file_explorer_response` with the verbatim error, because a stream that never starts cannot
+  report anything else. A read is capped at 64 MiB: the whole transfer is buffered before the socket writes it,
+  and a bigger file is refused with the inline `File is too large to display`.
+- **Uploads.** `file.upload.request` is answered **when the transfer ends**, not when it starts: the request
+  registers a pending upload for that socket, Begin creates
+  `PASEO_HOME/uploads/upload_<uuid>/<sanitized name>`, Chunks append, and End answers. Verbatim errors:
+  `Upload chunks arrived before file begin.`, `Upload exceeded declared size: expected N, received M.`,
+  `Upload size mismatch: expected N, received M.`. A failed or abandoned transfer removes its directory, and
+  so does a disconnect, because the pending record deletes what it wrote on the way out. A name is reduced to
+  its last path component first (so `../x` and `C:\y` are `x` and `y`), then control and reserved characters
+  become `_`, then it is cut to 255 bytes keeping its extension. A successful answer carries the absolute path.
+- **The project icon.** `project_icon_request` searches upstream's pattern list in its order â€” the priority
+  directories (`public`, `static`, `priv/static`, `assets`, `images`, `img`), then `packages/*`/`apps/*`
+  packages, then the root â€” skipping upstream's ignored directories, and answers base64 `{data, mimeType}` or
+  `null`. Over 32 KiB is `null`; an image that is not square is `null` (PNG, JPEG, GIF and WEBP are measured,
+  ICO and SVG are trusted as upstream does). The mime comes from the magic bytes first, the extension second,
+  and an ICO's largest PNG frame is served as `image/png`. Two tightenings: the `cwd` must anchor to a
+  registered workspace, and the scan never follows a symbolic link, so an icon outside the workspace is not read.
+- **Codec.** `paseo-proto/src/transfer_frame.rs` holds the three opcodes and their exact layout; the JSON family
+  is `paseo-proto/src/transfer.rs` (the naming mirrors `diff.rs`/`diff_frame.rs`). A frame that does not decode
+  is dropped, never an error, as the client's demux does.
+
+Advisories:
+
+1. `project.icon.get.request` and `project.icon.set.request` are not served: there is no custom-icon store, and
+   without `iconRevision` the app keeps using the legacy `project_icon_request`, which is what this unit serves.
+2. An upload is bounded only by the size the client declares (the app caps itself at 50 MB); the daemon enforces
+   no absolute ceiling.
+3. A binary read is buffered whole, capped at 64 MiB, instead of being streamed frame by frame as upstream does.
+4. Inbound frames carry no `workspace.write` permission check: this daemon has no per-workspace write permission,
+   and a socket is already trusted after its hello. Files land only under `PASEO_HOME/uploads`.
+5. A stale upload is swept on the liveness tick (every 10 s) and on disconnect; upstream's timer is exact.
+6. The icon search sorts directory entries, so a tie between two files matching the same pattern is
+   deterministic; upstream takes readdir order.
+7. `downloadTokenTtlMs` is the constant 60 s; the configuration knob upstream reads is not exposed.
+8. A mid-stream read failure truncates the response instead of ending it cleanly: the headers are already sent.
+
+#### Probe evidence
+
+`parity-probe-transfer.mjs` passed against a daemon with the fake `claude`: a token naming its file, the
+bytes over HTTP with their media type and disposition, the token spent on a replay (`403`) and a missing one
+refused (`400`), a 600 KiB read arriving through the real client's `readFile` as bytes, a read over
+`maxBytes` refused, a 13-byte upload stored and its path readable, and the workspace's `public/favicon.svg`
+served as `image/svg+xml`.

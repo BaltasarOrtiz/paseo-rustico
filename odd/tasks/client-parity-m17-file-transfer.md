@@ -135,6 +135,10 @@ L8 (2026-11-28): T22.5 RED observed: all 6 tests answered `unsupported_request`.
     serves an ICO's largest PNG frame as PNG, and refuses an icon over 32 KiB or one that is not square. The
     scan sorts directory entries so the answer does not depend on readdir order, and it never follows a link.
     Full suite at this point: 470 passed, 0 failed.
+L9 (2026-11-29): `parity-probe-transfer.mjs` against the real client with the fake `claude`: all 12 checks
+    passed — token metadata, the HTTP body with its disposition and media type, a spent token (403), a missing
+    token (400), a 600 KiB binary read, a read over `maxBytes` refused, an upload stored and readable, and the
+    workspace icon. No `fake-claude` survived. §M17 was added to guideline 33.
 Risk: item 2 (a token-bearing HTTP route and an unauthenticated-by-bearer file read; an upload path that writes
 client bytes to disk), item 3 (twelve new messages and the binary frame family are contract) and item 5 (one new
 dependency, `tokio-util`, for a streamed response body).

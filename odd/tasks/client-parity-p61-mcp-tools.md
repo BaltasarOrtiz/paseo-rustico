@@ -171,7 +171,15 @@ S10. Deliberate divergences, each with the upstream evidence and the reason.
      8. The tool set is resolved per run from the two config toggles. Upstream resolves it per agent from
         `providerSettings[providerId].paseoTools` (`paseo-tool-policy.ts:14-25`); a per-agent policy is out of
         scope here, so the run-wide set is the whole catalog.
-     9. The persisted key is `mcp.enabled` / `mcp.injectIntoAgents` at the top level of this daemon's config
+     9. A successful `tools/call` carries no `isError` key. Upstream's server adds it only when a
+        handler sets it (`agent/mcp-server.ts:16-28`) and its wire codec never fills it in
+        (`server/dist/src-*.mjs:2387-2398`), so an explicit `false` would be a field no upstream
+        client ever sees. The unit test pins the absence rather than a value.
+    10. The `202` for a notification carries no `Content-Type`, because upstream answers it with a
+        bodyless `Response` (`server/dist/index.mjs:561`).
+    11. `callerAgentId` is validated against the agent registry: a name that no agent holds refuses
+        every call with `Invalid params`. Upstream forwards the value unchecked.
+    9b. The persisted key is `mcp.enabled` / `mcp.injectIntoAgents` at the top level of this daemon's config
         file. Upstream persists the same pair under `daemon.mcp.injectIntoAgents`
         (`packages/server/src/server/persisted-config.ts:280`, `config.ts:555`); this daemon's config file has
         always been flat (`listen`, `hostnames`, `relay`, ...), so nesting only `mcp` would be worse. The wire
@@ -180,7 +188,7 @@ S10. Deliberate divergences, each with the upstream evidence and the reason.
 ## Tasks
 
 T1. MCP transport: the `/mcp/agents` route, the capability token and the tool interface.
-    S2, S3, S8. Route: delegated (writer). Status: pending.
+    S2, S3, S8. Route: delegated (writer). Status: done (this commit).
     Files: crates/paseo-daemon/src/mcp.rs (new), crates/paseo-daemon/src/lib.rs,
     crates/paseo-daemon/src/server.rs, crates/paseo-daemon/src/state.rs.
 
@@ -188,8 +196,11 @@ T2. Config persistence and the daemon-config response. S6, S8. Route: delegated 
     Status: done (this commit).
     Files: crates/paseo-store/src/config.rs, crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/tests/daemon_config.rs.
 
-T3. The core tool catalog. S4, S8. Route: delegated (writer), sequential after T1. Status: pending.
-    Files: crates/paseo-daemon/src/tools.rs (new), crates/paseo-daemon/src/lib.rs.
+T3. The core tool catalog. S4, S8. Route: delegated (two writers, disjoint family files), sequential after T1.
+    Status: in progress (the scaffolding is committed; the four families are being written).
+    Files: crates/paseo-daemon/src/tools.rs (the seam), crates/paseo-daemon/src/tools/workspace.rs,
+    crates/paseo-daemon/src/tools/agents.rs, crates/paseo-daemon/src/tools/permissions.rs,
+    crates/paseo-daemon/src/tools/providers.rs.
 
 T4. Claude injection. S5, S8. Route: delegated (writer), sequential after T1 (needs the token). Status: pending.
     Files: crates/paseo-daemon/src/runner.rs, crates/paseo-daemon/tests/fixtures/fake_claude.rs,
@@ -240,6 +251,14 @@ The RED evidence included a behavioural one: re-hardcoding the pair in `ws.rs` m
 `left: false` / `right: true`, proving the test pins the projection and not just the struct.
 `Harness::start_with_config` was added in `tests/common/mod.rs` and `start_full` now shares its body through a
 private `start_configured`.
+
+L6 (user decision, asked once because it is a trust choice, not a detail): the injection ships with no
+preapproval. Question put verbatim: "Upstream no preaprueba nada cuando el agente no trae `toolPolicy` (y
+este daemon todavía no la persiste). ¿Qué hago con el preapproval de las tools de Paseo en el turno de
+Claude?"; answer: "Nada, como upstream". So a Paseo tool the agent calls reaches the user through the
+existing permission broker, and `archive_workspace`, `archive_agent` and `cancel_agent` keep requiring an
+approval. The mechanism that renders `mcp__<server>__<tool>` is still written so a future tool policy can
+feed it.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

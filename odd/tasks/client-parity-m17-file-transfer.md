@@ -95,7 +95,7 @@ S12. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | T22.2 | Download token, the store and the HTTP route | S2, S4, S5 | inline | done |
 | T22.3 | Binary file reads through `acceptBinary` | S6 | inline | done |
 | T22.4 | Uploads: the deferred answer and inbound frames | S7 | inline | done |
-| T22.5 | The project icon | S8 | inline | pending |
+| T22.5 | The project icon | S8 | inline | done |
 
 Route declaration: five slices, each one module plus its wiring and its tests, all inline. No writer trigger
 holds: the slices are sequential (each builds on the codec and on the socket the previous one touched), so there
@@ -130,6 +130,11 @@ L7 (2026-11-28): T22.4 RED observed: the request answered `unsupported_request` 
     and dropping a pending upload removes its directory, so a disconnect leaves nothing. Two probes found real
     defects in the tests, not the code: a name is split on \\ before sanitizing (a Windows path and a backslash
     are separators), so `a\tb.txt` becomes `tb.txt` by design.
+L8 (2026-11-28): T22.5 RED observed: all 6 tests answered `unsupported_request`. GREEN: the search keeps
+    upstream's order (priority directories, mono repo packages, root), reads magic bytes before the extension,
+    serves an ICO's largest PNG frame as PNG, and refuses an icon over 32 KiB or one that is not square. The
+    scan sorts directory entries so the answer does not depend on readdir order, and it never follows a link.
+    Full suite at this point: 470 passed, 0 failed.
 Risk: item 2 (a token-bearing HTTP route and an unauthenticated-by-bearer file read; an upload path that writes
 client bytes to disk), item 3 (twelve new messages and the binary frame family are contract) and item 5 (one new
 dependency, `tokio-util`, for a streamed response body).

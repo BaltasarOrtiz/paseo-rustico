@@ -73,6 +73,7 @@ use crate::timeline::{
 };
 use crate::transfer::{
     FileDownloadTokenRequest, FileDownloadTokenResponse, FileUploadRequest, FileUploadResponse,
+    ProjectIconRequest, ProjectIconResponse,
 };
 use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
@@ -341,6 +342,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FileUploadRequest`], sent when the transfer ends.
     #[serde(rename = "file.upload.response")]
     FileUploadResponse(Box<FileUploadResponse>),
+    /// `project_icon_request`: the icon a workspace already carries.
+    #[serde(rename = "project_icon_request")]
+    ProjectIconRequest(ProjectIconRequest),
+    /// The answer to [`KnownMessage::ProjectIconRequest`].
+    #[serde(rename = "project_icon_response")]
+    ProjectIconResponse(Box<ProjectIconResponse>),
     /// Watch a comparison in the modern protocol: the patch follows as binary frames.
     #[serde(rename = "diff.subscribe.request")]
     DiffSubscribeRequest(DiffSubscribeRequest),
@@ -472,6 +479,8 @@ impl KnownMessage {
         "file_download_token_response",
         "file.upload.request",
         "file.upload.response",
+        "project_icon_request",
+        "project_icon_response",
         "diff.subscribe.request",
         "diff.subscribe.response",
         "diff.unsubscribe.request",
@@ -555,6 +564,8 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::FileDownloadTokenResponse(_) => "file_download_token_response",
         KnownMessage::FileUploadRequest(_) => "file.upload.request",
         KnownMessage::FileUploadResponse(_) => "file.upload.response",
+        KnownMessage::ProjectIconRequest(_) => "project_icon_request",
+        KnownMessage::ProjectIconResponse(_) => "project_icon_response",
         KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
         KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
         KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
@@ -593,6 +604,7 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::FileEntryDeleteRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileDownloadTokenRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileUploadRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ProjectIconRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::DiffSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileUnsubscribeRequest(request) => Some(request.request_id.as_str()),

@@ -52,6 +52,46 @@ pub struct FileDownloadTokenPayload {
     pub request_id: String,
 }
 
+/// `project_icon_request`: the icon a workspace already carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconRequest {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// The workspace directory to search.
+    pub cwd: String,
+}
+
+/// `project_icon_response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIconResponse {
+    /// The response body.
+    pub payload: ProjectIconPayload,
+}
+
+/// The body of a `project_icon_response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIconPayload {
+    /// The workspace, trimmed.
+    pub cwd: String,
+    /// The icon, or none when the workspace has no usable one.
+    pub icon: Option<ProjectIcon>,
+    /// Why the search could not run.
+    pub error: Option<String>,
+    /// Echo of the request id.
+    pub request_id: String,
+}
+
+/// One icon, inline as base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIcon {
+    /// The bytes, base64.
+    pub data: String,
+    /// Their media type.
+    pub mime_type: String,
+}
 /// `file.upload.request`: names a transfer whose bytes follow as the binary frames of
 /// [`crate::transfer_frame`]. The answer waits for the end of those frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

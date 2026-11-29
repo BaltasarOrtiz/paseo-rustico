@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod modern_diff;
 pub mod patch;
 pub mod permissions;
+pub mod project_icon;
 pub mod providers;
 pub mod records;
 pub mod removal;

@@ -62,8 +62,9 @@ S6. Switch branch. Validate `branch` before git runs: it must match `^[A-Za-z0-9
     tree is `UNKNOWN` `Working directory has uncommitted changes. Commit or stash before switching branches.`.
     Local: `git checkout <branch>`, and no command runs when it is already current. Remote-only:
     `git checkout -b <branch> --track <remote>/<branch>`; the answer's `source` is `"local"` or `"remote"`.
-    On success the asking socket also receives a `workspace_update` upsert whose descriptor carries the new
-    branch, queued in `notices` so it follows the answer.
+    On success the asking socket also receives a `workspace_update` upsert queued in `notices` so it follows
+    the answer; the descriptor has no branch field (upstream's has none either), so the client learns the new
+    branch from `checkout_status`.
 
 S7. Pull and push. Pull: the current branch must be known and not `HEAD` (else `UNKNOWN`
     `Unable to determine current branch for pull`), then exactly `git pull`. Push: the current branch must be
@@ -187,7 +188,8 @@ L5 (deliberate divergences):
  1. No LLM commit-message generation: always `"Update files"`, upstream's own fallback.
  2. Push target is resolved from `for-each-ref` atoms, not `git config`; the no-origin, differently-named
     upstream case is refused with upstream's message.
- 3. `workspace_update` after a switch is a caller-only notice delivered after the answer (upstream emits before).
+ 3. `workspace_update` after a switch is a caller-only notice delivered after the answer (upstream emits before),
+    and its descriptor carries no branch: the client reads the branch from `checkout_status`.
  4. Diff refresh is the next `push_diffs` tick, not an immediate scheduled refresh.
  5. Merge-to-base refuses `NOT_ALLOWED` when the base's worktree is not a registered workspace.
 

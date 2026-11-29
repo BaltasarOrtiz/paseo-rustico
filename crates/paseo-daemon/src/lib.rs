@@ -17,6 +17,7 @@ pub mod history;
 pub mod instant;
 pub mod labels;
 pub mod lifecycle;
+pub mod modern_diff;
 pub mod patch;
 pub mod permissions;
 pub mod providers;

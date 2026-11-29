@@ -245,6 +245,8 @@ impl DaemonState {
         features.claim("providersSnapshot");
         // Every subscription kind this daemon serves is named by the host and released by id.
         features.claim(OWNED_SUBSCRIPTIONS);
+        // The modern diff protocol: the client prefers it to the legacy checkout stream once this is set.
+        features.claim("diffSubscription");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

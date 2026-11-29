@@ -44,7 +44,9 @@ use paseo_proto::timeline::{
 
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
-use crate::{agent_config, checkout, files, labels, lifecycle, permissions, providers, removal};
+use crate::{
+    agent_config, checkout, files, labels, lifecycle, modern_diff, permissions, providers, removal,
+};
 use tokio::sync::broadcast;
 
 /// How many entries a timeline page holds when the request does not say.
@@ -291,11 +293,10 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
                     break;
                 }
             }
-            _ = diff_ticker.tick(), if !subscriptions.checkout_diffs.is_empty() => {
+            _ = diff_ticker.tick(), if subscriptions.watches_diffs() => {
                 // git's state lives outside this daemon, so a watched comparison is recomputed
                 // rather than watched on disk.
-                let updates = diff_updates(&state, &mut subscriptions.checkout_diffs).await;
-                if !send_all(socket, updates).await {
+                if !push_diffs(socket, &state, &mut subscriptions).await {
                     break;
                 }
             }
@@ -403,6 +404,11 @@ fn tagged(message: &SessionMessage, id: &str) -> SessionMessage {
 }
 
 impl SocketState {
+    /// Whether any diff is being watched, in either protocol.
+    fn watches_diffs(&self) -> bool {
+        !self.checkout_diffs.is_empty() || !self.modern_diffs.is_empty()
+    }
+
     /// Whether any timeline is being watched, which is what the poll serves.
     fn watches_timelines(&self) -> bool {
         !self.timelines.is_empty() || self.owned_timelines.values().any(|held| !held.is_empty())
@@ -441,6 +447,25 @@ struct SocketState {
     checkout_diffs: HashMap<String, WatchedDiff>,
     /// Set by `fs.file.subscribe.request`, keyed by subscription id.
     files: HashMap<String, WatchedFile>,
+    /// Set by `diff.subscribe.request`, keyed by subscription id.
+    modern_diffs: HashMap<String, WatchedModernDiff>,
+    /// Binary frames a request earned, sent right after its answer: the client learns a stream's slot from
+    /// the answer, so a frame that arrived before it would be dropped.
+    outbox: Vec<Vec<u8>>,
+}
+
+/// One modern diff stream a socket watches.
+struct WatchedModernDiff {
+    /// The slot its frames carry.
+    slot: u8,
+    /// The directory the app asked about.
+    cwd: String,
+    /// What it compares.
+    spec: modern_diff::Spec,
+    /// The revision last sent.
+    revision: u64,
+    /// What that revision said, so an unchanged comparison sends nothing.
+    last: Result<modern_diff::Computed, paseo_proto::diff::DiffError>,
 }
 
 /// One file stream a socket watches, and the version it was last told.
@@ -469,6 +494,30 @@ struct WatchedTimeline {
     epoch: String,
     /// How many source rows it has been told about, either by subscribing or by the stream.
     sent_rows: usize,
+}
+
+/// Pushes what the watched diffs earned since the last poll, in both protocols.
+async fn push_diffs(
+    socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
+    subscriptions: &mut SocketState,
+) -> bool {
+    let updates = diff_updates(state, &mut subscriptions.checkout_diffs).await;
+    if !send_all(socket, updates).await {
+        return false;
+    }
+    let frames = modern_diff_updates(state, &mut subscriptions.modern_diffs).await;
+    send_binary_all(socket, frames).await
+}
+
+/// Sends binary frames in order. `false` when the socket can no longer be written.
+async fn send_binary_all(socket: &mut WebSocket, frames: Vec<Vec<u8>>) -> bool {
+    for frame in frames {
+        if socket.send(Message::Binary(frame.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sends messages in order. `false` when the socket can no longer be written.
@@ -673,10 +722,12 @@ async fn handle_text(
                 }
                 _ => {}
             }
-            match dispatch(state, &frame.message, &request_subscription, subscriptions).await {
-                Some(response) => send(socket, &response.into()).await,
-                None => true,
-            }
+            let answered =
+                match dispatch(state, &frame.message, &request_subscription, subscriptions).await {
+                    Some(response) => send(socket, &response.into()).await,
+                    None => true,
+                };
+            answered && send_binary_all(socket, std::mem::take(&mut subscriptions.outbox)).await
         }
     }
 }
@@ -811,6 +862,14 @@ async fn dispatch_streams(
                 .remove(&request.subscription_id);
             None
         }
+        SessionMessage::Known(KnownMessage::DiffSubscribeRequest(request)) => {
+            Some(subscribe_modern_diff(state, request, subscriptions).await)
+        }
+        SessionMessage::Known(KnownMessage::DiffUnsubscribeRequest(request)) => {
+            // It carries no id, so nothing answers it, and an unknown stream is not an error.
+            subscriptions.modern_diffs.remove(&request.subscription_id);
+            None
+        }
         SessionMessage::Known(KnownMessage::FileSubscribeRequest(request)) => {
             Some(subscribe_file(state, request, subscriptions).await)
         }
@@ -867,6 +926,7 @@ fn release(
     subscriptions.event_subscriptions.remove(id);
     subscriptions.checkout_diffs.remove(id);
     subscriptions.files.remove(id);
+    subscriptions.modern_diffs.remove(id);
     SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(
         paseo_proto::subscriptions::SubscriptionReleaseResponse::to(request),
     ))
@@ -1753,6 +1813,89 @@ async fn file_updates(
         ))));
     }
     messages
+}
+
+/// Starts a modern diff stream: reads the comparison once, and answers with the slot it will use.
+///
+/// The first revision is queued behind the answer. A comparison that cannot be read is refused with its
+/// code and starts nothing.
+async fn subscribe_modern_diff(
+    state: &Arc<DaemonState>,
+    request: &paseo_proto::diff::DiffSubscribeRequest,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    use paseo_proto::diff::DiffSubscribeResponse;
+    use paseo_proto::diff_frame::DiffErrorCode;
+
+    let Some(slot) =
+        modern_diff::free_slot(subscriptions.modern_diffs.values().map(|held| held.slot))
+    else {
+        return diff_response(DiffSubscribeResponse::refused(
+            &request.request_id,
+            DiffErrorCode::TooManySubscriptions,
+            "Too many diff subscriptions",
+        ));
+    };
+    let spec = modern_diff::Spec {
+        base: request.base.clone(),
+        head: request.head.clone(),
+        merge_base: request.merge_base == Some(true),
+        ignore_whitespace: request.ignore_whitespace == Some(true),
+    };
+    let first = modern_diff::compute(state, &request.cwd, &spec).await;
+    if let Err(error) = &first {
+        return diff_response(DiffSubscribeResponse::refused(
+            &request.request_id,
+            error.code,
+            error.message.clone(),
+        ));
+    }
+    // The host names the subscription: a client that wants its own id has the owned mode for that.
+    let subscription_id = format!("diff-{}", uuid::Uuid::new_v4());
+    subscriptions
+        .outbox
+        .extend(modern_diff::revision_frames(slot, 1, &first));
+    subscriptions.modern_diffs.insert(
+        subscription_id.clone(),
+        WatchedModernDiff {
+            slot,
+            cwd: request.cwd.clone(),
+            spec,
+            revision: 1,
+            last: first,
+        },
+    );
+    diff_response(DiffSubscribeResponse::started(
+        &request.request_id,
+        subscription_id,
+        slot,
+    ))
+}
+
+fn diff_response(response: paseo_proto::diff::DiffSubscribeResponse) -> SessionMessage {
+    SessionMessage::Known(KnownMessage::DiffSubscribeResponse(response))
+}
+
+/// The frames a tick earns: a new revision for every stream whose comparison changed since it was sent.
+async fn modern_diff_updates(
+    state: &Arc<DaemonState>,
+    watched: &mut HashMap<String, WatchedModernDiff>,
+) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    for stream in watched.values_mut() {
+        let now = modern_diff::compute(state, &stream.cwd, &stream.spec).await;
+        if now == stream.last {
+            continue;
+        }
+        stream.revision += 1;
+        frames.extend(modern_diff::revision_frames(
+            stream.slot,
+            stream.revision,
+            &now,
+        ));
+        stream.last = now;
+    }
+    frames
 }
 
 /// What a payload says about the comparison, with the request id left out: two payloads with the same

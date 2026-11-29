@@ -1674,3 +1674,51 @@ Advisories:
 subscriptions named by the host and distinct, the upsert and the stream tagged with their own ids, both
 released, then a file stream and a label list released, with the connection never dropped. `changes`,
 `advisories`, `lifecycle`, `run`, `plan-question`, `files` and `attention` pass in owned mode too.
+
+### M14 The modern diff protocol (`odd/tasks/client-parity-m14-modern-diff.md`)
+
+`diff.subscribe.request` is served and `features.diffSubscription` is claimed, so the app's changes panel uses
+the protocol it prefers. 387 tests green (362 before): `cf7b4ea61`, `e51a30b03` and the unit's last commit.
+
+- **The answer carries no files.** `diff.subscribe.response` is `{requestId, subscriptionId, slot, error}`. The
+  patch follows as **binary frames** addressed by slot: Begin `0x40`, Bodies `0x41`, End `0x42`
+  (`paseo-proto/src/diff_frame.rs`). The codec reproduces the bytes upstream pins for an empty Begin and a
+  one-line body; every truncated prefix, an unknown version or opcode, a trailing byte and an oversized count
+  are refused.
+- **One whole revision each time.** `baseRevision` is `0`, every text entry has a body, a binary entry has none, and
+  a file whose patch exceeded the cap has none and is listed in `omitted`. A new revision is sent only when the
+  comparison changed (the stream is polled once a second, like the others). Bodies are cut near 256 KiB per
+  frame so none approaches the transport's message limit. Delta revisions and highlight runs are not produced;
+  `highlight` is accepted and ignored.
+- **Endpoints.** `(rev, worktree)`, `(rev, index)`, `(rev, rev)`, `(index, worktree)` and `(empty, any of those
+  heads)` map to read-only `git diff`; every other pair is `INVALID_COMPARE`. Revisions resolve to commit ids
+  first, so an unknown ref (or one that starts with a dash) is `REF_NOT_FOUND` before git is asked for a
+  patch. `mergeBase` replaces the base with `git merge-base`, a head that is not a revision standing for `HEAD`;
+  no common ancestor is `INVALID_COMPARE`. `baseSha`, `headSha` and `mergeBaseSha` carry the resolved ids.
+- **Errors use the diff family's own enum.** `NOT_GIT_REPO`, `REF_NOT_FOUND`, `INVALID_COMPARE`,
+  `TOO_MANY_SUBSCRIPTIONS`, `UNKNOWN`: the other half of the M11 trap, and this time the right one. A request
+  that cannot start is answered with `subscriptionId: ""`, slot `0` and the code, and registers nothing. A
+  failure after the stream started is the End frame of a new revision (preceded by an empty Begin, which the
+  client needs before it accepts an End).
+- **Slots** are per socket, the lowest free of 0 to 255, and are free again on release. The first revision is queued behind
+  the answer, because the client learns the slot from the answer and drops a frame that arrives before it.
+- **Release** works both ways: `diff.unsubscribe.request` (no answer) and the owned `subscription.release.request`.
+- **Git** gained one read-only subcommand, `merge-base`, and the adapter gained `rev_sha`, `merge_base`,
+  `empty_tree` (from `--show-object-format`, no extra subcommand) and `diff_args`, which the legacy `diff` now
+  calls.
+
+Advisories:
+
+1. Untracked files are still not in a comparison against the working tree, as in the legacy stream.
+2. Every revision is sent whole: a large comparison pays its full size again on each change.
+3. A poll per subscription per second, each running `git diff` (and, for `mergeBase`, `merge-base` and `rev-parse`).
+4. `TOO_MANY_SUBSCRIPTIONS` is covered by a unit test of the slot table, not by 257 live streams.
+5. A directory outside every workspace is `UNKNOWN`: the diff enum has no code for "not allowed".
+6. `highlight` is ignored, so the app shows the patch without syntax colours on this daemon.
+
+#### Probe evidence
+
+`parity-probe-diff.mjs` passed against a daemon with the fake `claude`: the working tree against `HEAD` and the
+branch against its merge base with `main` reached `ready` through the real client's `observeDiff`, with resolved
+commit ids and a host-named id; an unknown ref arrived as an error state with `REF_NOT_FOUND`; releasing every
+subscription left the connection intact. The earlier probes still pass.

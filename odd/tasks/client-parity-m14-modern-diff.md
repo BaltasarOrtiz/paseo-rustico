@@ -71,7 +71,7 @@ S14. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | --- | --- | --- | --- | --- |
 | T19.1 | Wire types and the binary frame codec | S2, S3, S13 | inline | done |
 | T19.2 | Git: endpoints, merge-base, resolved shas | S7, S8, S12 | inline | done |
-| T19.3 | Daemon: slots, binary send, the stream, release, the flag | S4-S6, S9-S11 | inline | pending |
+| T19.3 | Daemon: slots, binary send, the stream, release, the flag | S4-S6, S9-S11 | inline | done |
 
 Route declaration: three slices that share `ws.rs` and `git.rs`; each is under about 400 lines with its tests, so
 they run inline, one commit each.
@@ -90,6 +90,16 @@ L5 (2026-11-28): slice B RED observed as a compile failure on the four missing a
     subcommand. GREEN: `rev_sha`, `merge_base` (status 1 is git's "no common ancestor"), `empty_tree` (from
     `--show-object-format`, no extra subcommand) and `diff_args`, which `diff` now calls, so M11 is unchanged.
     `merge-base` is the only subcommand added to the allow-list.
+L6 (2026-11-28): slice C RED observed: all 8 integration tests answered `unsupported_request`. GREEN: 387 tests in the
+    workspace (362 + 6 codec + 4 wire + 4 adapter + 3 slot/frame unit + 8 integration), fmt clean, clippy 0
+    warnings. Two test-side mistakes found while going green, neither in the daemon: a transport ping can arrive
+    where a test expected the pong, and `ready` on the client's diff observation resolves on the first state
+    (the loading one), not on a committed revision.
+L7 (2026-11-28): `parity-probe-diff.mjs` against the real client with the fake provider: the uncommitted view
+    and the merge-base view reach `ready` through the modern protocol, with the resolved shas and a host-named
+    `diff-<uuid>` id, an unknown ref arrives as an error state carrying `REF_NOT_FOUND`, and releasing costs no
+    connection. `changes`, `owned`, `files`, `attention`, `plan-question`, `lifecycle` and `advisories` still
+    pass with the flag claimed. The legacy stream is untouched and still pinned by its own tests.
 
 Risk: item 3 (new messages, a new binary family and a feature flag that changes which diff protocol the real
 client uses) and item 5 (a polled stream runs `git diff` once per subscription per second, and `git` gains

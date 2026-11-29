@@ -50,10 +50,10 @@ async fn server_info_claims_only_implemented_rpcs() {
         claimed(features, "ownedSubscriptions"),
         "owned subscriptions are implemented for every kind served; features = {features}"
     );
-    // `diffSubscription` makes the client prefer the modern diff protocol, which is not served yet.
+    // `diffSubscription` makes the client prefer the modern diff protocol, served since M14.
     assert!(
-        !claimed(features, "diffSubscription"),
-        "the modern diff protocol is not implemented; features = {features}"
+        claimed(features, "diffSubscription"),
+        "the modern diff protocol is implemented; features = {features}"
     );
     for unimplemented in ["wholeTurnTimeline", "timelineFreshnessCheck"] {
         assert!(

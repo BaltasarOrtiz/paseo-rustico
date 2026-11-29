@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -98,6 +99,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/status", get(status))
+        .route("/api/files/download", get(download))
         .route(paseo_proto::WS_PATH, get(ws_upgrade))
         .with_state(state.clone());
 
@@ -382,6 +384,64 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .eq_ignore_ascii_case("bearer")
         .then(|| token.trim())
         .filter(|token| !token.is_empty())
+}
+
+/// The query string of the download route.
+#[derive(serde::Deserialize)]
+struct DownloadQuery {
+    /// The single-use token a `file_download_token_request` earned.
+    token: Option<String>,
+}
+
+/// `/api/files/download`: the only route that hands a file's bytes to something that is not a socket.
+///
+/// The token is the whole credential, as upstream exempts this route from bearer auth: it is a fresh UUID,
+/// single-use, and short-lived. The body is streamed, so no size is ever held in memory here.
+async fn download(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
+    let token = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(token) = token else {
+        return download_error(StatusCode::BAD_REQUEST, "Missing download token");
+    };
+    let Some(entry) = state.downloads.consume(token) else {
+        return download_error(StatusCode::FORBIDDEN, "Invalid or expired token");
+    };
+    let Ok(file) = tokio::fs::File::open(&entry.path).await else {
+        return download_error(StatusCode::NOT_FOUND, "File not found");
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return download_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file");
+    };
+    if !metadata.is_file() {
+        return download_error(StatusCode::NOT_FOUND, "File not found");
+    }
+
+    let headers = [
+        (header::CONTENT_TYPE, entry.mime_type.clone()),
+        (
+            header::CONTENT_DISPOSITION,
+            crate::transfer::content_disposition(&entry.file_name),
+        ),
+        (header::CONTENT_LENGTH, metadata.len().to_string()),
+    ];
+    let mut response = Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response();
+    for (name, value) in headers {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response
+}
+
+/// The plain-text JSON body every download failure carries.
+fn download_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 async fn ws_upgrade(

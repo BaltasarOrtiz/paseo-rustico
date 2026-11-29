@@ -38,6 +38,7 @@ pub mod subscriptions;
 pub mod terminal;
 pub mod timeline;
 pub mod transfer;
+pub mod transfer_frame;
 pub mod workspaces;
 
 /// The daemon's WebSocket session protocol version.

@@ -91,8 +91,8 @@ S12. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 
 | ID | Task | Specs | Route | Status |
 | --- | --- | --- | --- | --- |
-| T22.1 | The file-transfer codec in `paseo-proto` | S3 | inline | pending |
-| T22.2 | Download token, the store and the HTTP route | S2, S4, S5 | inline | pending |
+| T22.1 | The file-transfer codec in `paseo-proto` | S3 | inline | done (`a4de7dca1`) |
+| T22.2 | Download token, the store and the HTTP route | S2, S4, S5 | inline | done |
 | T22.3 | Binary file reads through `acceptBinary` | S6 | inline | pending |
 | T22.4 | Uploads: the deferred answer and inbound frames | S7 | inline | pending |
 | T22.5 | The project icon | S8 | inline | pending |
@@ -114,6 +114,12 @@ L3 (2026-11-28): upstream mapped. The binary read sends no `file_explorer_respon
     (`file-upload/index.ts:100-160`). Downloads are plain HTTP, stat at request time, token single-use before the
     expiry check (`bootstrap.ts:863-920`). Icons are inline base64 with a 32 KiB and square-image rule
     (`utils/project-icon.ts`).
+L4 (2026-11-28): T22.1 GREEN. The codec lives in `paseo-proto/src/transfer_frame.rs` (the JSON family took
+    `transfer.rs`); its layout is pinned byte for byte and every truncation is dropped. One test was wrong, not the
+    code: corrupting a JSON document's closing brace with the same brace left it valid.
+L5 (2026-11-28): T22.2 RED observed: all 8 integration tests answered `unsupported_request`. GREEN: the token
+    store keeps 60 s, removes before the expiry check, and the route streams with `tokio-util`'s `ReaderStream`.
+    `files::display` moved out of the explorer so the answer's path and a listing's share one implementation.
 Risk: item 2 (a token-bearing HTTP route and an unauthenticated-by-bearer file read; an upload path that writes
 client bytes to disk), item 3 (twelve new messages and the binary frame family are contract) and item 5 (one new
 dependency, `tokio-util`, for a streamed response body).

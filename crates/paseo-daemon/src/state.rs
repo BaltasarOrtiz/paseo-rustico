@@ -172,6 +172,8 @@ pub struct DaemonState {
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
+    /// Unspent download tokens. A token is the only credential the download route takes.
+    pub downloads: crate::transfer::DownloadTokens,
 }
 
 impl DaemonState {
@@ -212,6 +214,7 @@ impl DaemonState {
             claude_binary,
             timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
+            downloads: crate::transfer::DownloadTokens::new(),
         })
     }
 

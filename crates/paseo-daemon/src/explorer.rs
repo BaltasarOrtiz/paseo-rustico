@@ -24,7 +24,7 @@ use paseo_proto::explorer::{
 use paseo_proto::files::{FileKind, FileVersion};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
-use crate::files::{confine, image_mime, stamp, text_mime, Confined};
+use crate::files::{confine, display, image_mime, stamp, text_mime, Confined, MISSING};
 use crate::state::DaemonState;
 
 /// A file larger than this is not read inline.
@@ -33,7 +33,6 @@ const MAX_INLINE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
 /// What every change inside `.git` is answered with.
 const GIT_GUARD: &str = "The .git directory cannot be changed from the file explorer";
-const GONE: &str = "File or folder no longer exists";
 
 /// Answers one explorer request, or `None` when the message is not one.
 pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<SessionMessage> {
@@ -74,23 +73,6 @@ fn answer(workspaces: &[Workspace], known: &KnownMessage) -> Option<SessionMessa
 }
 
 // ------------------------------------------------------------------ shared
-
-/// The path relative to the workspace root, `/`-separated, `.` for the root itself.
-fn display(root: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let parts: Vec<String> = relative
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join("/")
-    }
-}
 
 /// Whether a path has a `.git` component, which nothing that changes the filesystem may touch.
 fn inside_git(root: &Path, path: &Path) -> bool {
@@ -152,7 +134,7 @@ fn explore(workspaces: &[Workspace], request: &FileExplorerRequest) -> FileExplo
 
 fn list(workspaces: &[Workspace], cwd: &str, path: &str) -> Result<ExplorerDirectory, String> {
     let confined = confine(workspaces, cwd, path)?;
-    let real = confined.real.clone().ok_or_else(|| GONE.to_string())?;
+    let real = confined.real.clone().ok_or_else(|| MISSING.to_string())?;
     if !real.is_dir() {
         return Err("Requested path is not a directory".to_string());
     }
@@ -205,7 +187,7 @@ fn read(
     max_bytes: Option<u64>,
 ) -> Result<ExplorerFile, String> {
     let confined = confine(workspaces, cwd, path)?;
-    let real = confined.real.clone().ok_or_else(|| GONE.to_string())?;
+    let real = confined.real.clone().ok_or_else(|| MISSING.to_string())?;
     let metadata = std::fs::metadata(&real).map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err("Requested path is not a file".to_string());
@@ -420,7 +402,7 @@ fn already_exists(name: &str) -> String {
 
 fn io_message(error: &std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => GONE.to_string(),
+        std::io::ErrorKind::NotFound => MISSING.to_string(),
         _ => error.to_string(),
     }
 }
@@ -445,7 +427,7 @@ fn create_entry(
 ) -> Result<String, String> {
     let name = valid_name(&request.name)?;
     let parent = confine_for_change(workspaces, &request.cwd, &request.parent_path)?;
-    let real = parent.real.clone().ok_or_else(|| GONE.to_string())?;
+    let real = parent.real.clone().ok_or_else(|| MISSING.to_string())?;
     if !real.is_dir() {
         return Err("Parent path is not a directory".to_string());
     }
@@ -490,7 +472,7 @@ fn entry_of(confined: &Confined, verb: &str) -> Result<(PathBuf, PathBuf), Strin
     let parent = confined
         .lexical
         .parent()
-        .ok_or_else(|| GONE.to_string())?
+        .ok_or_else(|| MISSING.to_string())?
         .to_path_buf();
     Ok((confined.lexical.clone(), parent))
 }
@@ -545,7 +527,7 @@ fn duplicate_entry(
     let name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .ok_or_else(|| GONE.to_string())?;
+        .ok_or_else(|| MISSING.to_string())?;
     let (stem, extension) = if metadata.is_dir() {
         (name.clone(), String::new())
     } else {

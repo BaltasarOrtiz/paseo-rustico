@@ -23,6 +23,25 @@ use crate::git::{anchor, AnchorError};
 const OUTSIDE: &str = "Access outside of workspace is not allowed";
 /// How much of a file is read to tell text from binary.
 const SNIFF_BYTES: u64 = 8192;
+/// What a request is answered with when the entry it names is gone.
+pub(crate) const MISSING: &str = "File or folder no longer exists";
+
+/// The path relative to the workspace root, `/`-separated, `.` for the root itself.
+pub(crate) fn display(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
 
 /// The version of `path` under `cwd`, never an error: a path that cannot be answered is a
 /// [`FileVersion::Error`] so the panel can say why.
@@ -152,6 +171,11 @@ pub(crate) fn image_mime(extension: &str) -> Option<&'static str> {
         "ico" => Some("image/x-icon"),
         _ => None,
     }
+}
+
+/// The media type a confinement-proven file carries.
+pub(crate) fn media_type(target: &Path) -> String {
+    classify(target).1
 }
 
 /// How a client should open the file: the extension decides pictures, the first bytes decide the rest.

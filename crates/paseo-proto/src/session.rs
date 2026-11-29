@@ -34,6 +34,7 @@ use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
 };
+use crate::diff::{DiffSubscribeRequest, DiffSubscribeResponse, DiffUnsubscribeRequest};
 use crate::events::{SessionEventsSetSubscriptionRequest, SessionEventsSetSubscriptionResponse};
 use crate::files::{
     FileSubscribeRequest, FileSubscribeResponse, FileUnsubscribeRequest, FileUnsubscribeResponse,
@@ -247,6 +248,15 @@ pub enum KnownMessage {
     /// A diff stream's payload changed.
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
+    /// Watch a comparison in the modern protocol: the patch follows as binary frames.
+    #[serde(rename = "diff.subscribe.request")]
+    DiffSubscribeRequest(DiffSubscribeRequest),
+    /// The answer to [`KnownMessage::DiffSubscribeRequest`]; the patch follows as binary frames.
+    #[serde(rename = "diff.subscribe.response")]
+    DiffSubscribeResponse(DiffSubscribeResponse),
+    /// Release a modern diff stream. It carries no request id, so nothing answers it.
+    #[serde(rename = "diff.unsubscribe.request")]
+    DiffUnsubscribeRequest(DiffUnsubscribeRequest),
     /// Watch one workspace file's version.
     #[serde(rename = "fs.file.subscribe.request")]
     FileSubscribeRequest(FileSubscribeRequest),
@@ -343,6 +353,9 @@ impl KnownMessage {
         "subscribe_checkout_diff_response",
         "unsubscribe_checkout_diff_request",
         "checkout_diff_update",
+        "diff.subscribe.request",
+        "diff.subscribe.response",
+        "diff.unsubscribe.request",
         "fs.file.subscribe.request",
         "fs.file.subscribe.response",
         "fs.file.unsubscribe.request",
@@ -479,6 +492,9 @@ impl SessionMessage {
                     "unsubscribe_checkout_diff_request"
                 }
                 KnownMessage::CheckoutDiffUpdate(_) => "checkout_diff_update",
+                KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
+                KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
+                KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
                 KnownMessage::FileSubscribeRequest(_) => "fs.file.subscribe.request",
                 KnownMessage::FileSubscribeResponse(_) => "fs.file.subscribe.response",
                 KnownMessage::FileUnsubscribeRequest(_) => "fs.file.unsubscribe.request",
@@ -593,6 +609,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::DiffSubscribeRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::FileSubscribeRequest(request)) => {

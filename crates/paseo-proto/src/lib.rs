@@ -16,6 +16,8 @@ pub mod attention;
 pub mod binary;
 pub mod checkout;
 pub mod daemon;
+pub mod diff;
+pub mod diff_frame;
 pub mod envelope;
 pub mod events;
 pub mod files;

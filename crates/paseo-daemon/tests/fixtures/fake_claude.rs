@@ -20,6 +20,11 @@
 //!
 //! A permission report also lists every other `control_request` the fake received before the
 //! answer, as `control_request=<subtype>[:<mode>]`, so a test can see a live mode change.
+//!
+//! When the daemon passes `--mcp-config <file>`, the fake copies that file to
+//! `<CLAUDE_CONFIG_DIR>/paseo-mcp-copy.json` before doing anything else: the daemon deletes the
+//! original at the end of the turn, so the copy is the only way a test can read what was injected.
+//! Only the file is copied; nothing about its contents reaches the transcript.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -191,8 +196,28 @@ fn write_transcript(session_id: &str, prompt: &str, answer: &str) {
     }
 }
 
+/// Keeps the injected MCP config the daemon is about to delete, for the test to read afterwards.
+fn copy_mcp_config(args: &[String]) {
+    let path = args
+        .iter()
+        .position(|arg| arg == "--mcp-config")
+        .and_then(|index| args.get(index + 1));
+    let Some(path) = path else { return };
+    let Ok(contents) = std::fs::read(path) else {
+        return;
+    };
+    let Some(config) = std::env::var_os("CLAUDE_CONFIG_DIR") else {
+        return;
+    };
+    let _ = std::fs::write(
+        std::path::Path::new(&config).join("paseo-mcp-copy.json"),
+        contents,
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    copy_mcp_config(&args);
     let flag = |name: &str| {
         args.iter()
             .find_map(|arg| arg.strip_prefix(&format!("{name}=")).map(str::to_string))

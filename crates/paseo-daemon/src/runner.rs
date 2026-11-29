@@ -8,7 +8,8 @@
 //! Tools that need permission are denied by Claude Code in this mode and the model sees the
 //! denial; no permission prompt reaches the app yet.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -199,7 +200,10 @@ fn notify(state: &DaemonState, agent_id: &str, event: AgentStreamEvent) {
 
 /// The command line of one turn. `--allow-dangerously-skip-permissions` is passed only for the
 /// mode that asks for every permission check to be lifted.
-fn claude_args(agent: &StoredAgent) -> Vec<String> {
+///
+/// `mcp_config` is this turn's injected server file, if any. It is a path, never inline JSON: the
+/// file holds the daemon's capability token, and argv is readable in the process table.
+fn claude_args(agent: &StoredAgent, mcp_config: Option<&Path>) -> Vec<String> {
     let mode = agent
         .config
         .mode_id
@@ -239,7 +243,165 @@ fn claude_args(agent: &StoredAgent) -> Vec<String> {
     if let Some(persistence) = &agent.persistence {
         args.push(format!("--resume={}", persistence.session_id));
     }
+    if let Some(config) = mcp_config {
+        // No `--strict-mcp-config`: upstream passes it only for model discovery, and on a launch
+        // it would cut the CLI off from the user's own servers. No `--allowedTools` either: this
+        // daemon has no per-agent tool policy, so a Paseo tool call asks through the broker.
+        args.push("--mcp-config".to_string());
+        args.push(config.to_string_lossy().into_owned());
+    }
     args
+}
+
+/// The MCP endpoint of this daemon, as a provider subprocess on the same machine must dial it.
+///
+/// `None` when the listen target is not an address. A wildcard bind is unreachable from a
+/// subprocess, so it becomes the loopback of its own family.
+fn mcp_base_url(listen: &str) -> Option<String> {
+    let bound: std::net::SocketAddr = listen.parse().ok()?;
+    let ip = if bound.ip().is_unspecified() {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        bound.ip()
+    };
+    Some(format!(
+        "http://{}/mcp/agents",
+        std::net::SocketAddr::new(ip, bound.port())
+    ))
+}
+
+/// This turn's MCP server entry, in the shape upstream's `runtime-mcp-config.ts` builds.
+fn runtime_mcp_config(agent_id: &str, base: &str, token: &str) -> Value {
+    json!({
+        "mcpServers": {
+            "paseo": {
+                "type": "http",
+                "url": format!("{base}?callerAgentId={agent_id}"),
+                "headers": { "Authorization": format!("Bearer {token}") }
+            }
+        }
+    })
+}
+
+/// The MCP config file of one turn.
+///
+/// The file carries the capability token, so it lives exactly as long as the turn: dropping this
+/// removes it on a clean turn, a failed one, a cancelled one and any early return out of
+/// [`drive`]. A leftover file is a token left on disk.
+struct InjectedMcpConfig {
+    /// The file the CLI was pointed at.
+    path: PathBuf,
+}
+
+impl Drop for InjectedMcpConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = self.path.parent() {
+            // Succeeds only when nothing else is in it, which is what "remove it when it becomes
+            // empty" means. The shared `paseo` root stays: another agent's directory lives there.
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// A directory only its owner may read, as far as the platform has the notion. On Windows the
+/// directory takes the default ACL of the config tree.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+/// A directory only its owner may read, as far as the platform has the notion. On Windows the
+/// directory takes the default ACL of the config tree.
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// A new file only its owner may read, as far as the platform has the notion.
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// A new file only its owner may read, as far as the platform has the notion.
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Writes this turn's MCP config file, or answers nothing when this turn is not injected.
+fn mcp_injection_file(
+    state: &DaemonState,
+    agent_id: &str,
+) -> std::io::Result<Option<InjectedMcpConfig>> {
+    if !(state.config.mcp.enabled && state.config.mcp.inject_into_agents) {
+        return Ok(None);
+    }
+    // `DaemonState::new` always resolves this from `CLAUDE_CONFIG_DIR` or the home directory.
+    // Without it there is no private place for the token, and a guessed path would leave a file
+    // nobody removes, so the turn runs without the server instead.
+    let Some(root) = state.claude_config_dir.as_deref() else {
+        tracing::warn!(
+            agent = agent_id,
+            "no Claude config directory; launching without the paseo MCP server"
+        );
+        return Ok(None);
+    };
+    let Some(base) = mcp_base_url(&state.listen) else {
+        tracing::warn!(
+            listen = %state.listen,
+            "the listen target is not an address; launching without the paseo MCP server"
+        );
+        return Ok(None);
+    };
+
+    let dir = root.join("paseo").join(agent_id);
+    create_private_dir(&dir)?;
+    // Built before the file exists, so even a half-written file is removed on the way out.
+    let config = InjectedMcpConfig {
+        path: dir.join(format!("{}.json", uuid::Uuid::new_v4())),
+    };
+    let body = serde_json::to_vec(&runtime_mcp_config(agent_id, &base, state.mcp_token()))
+        .map_err(std::io::Error::other)?;
+    create_private_file(&config.path)?.write_all(&body)?;
+    Ok(Some(config))
+}
+
+/// The command of one turn, with the Claude state directory and the injected server if any.
+fn turn_command(
+    state: &DaemonState,
+    agent: &StoredAgent,
+    binary: &Path,
+    mcp_config: Option<&Path>,
+) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(claude_args(agent, mcp_config))
+        .current_dir(&agent.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    if let Some(dir) = &state.claude_config_dir {
+        command.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
 }
 
 /// The one stdin line that carries the prompt.
@@ -262,21 +424,20 @@ async fn drive(
     prompt: &str,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Outcome {
-    let mut command = Command::new(binary);
-    command
-        .args(claude_args(agent))
-        .current_dir(&agent.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
-    if let Some(dir) = &state.claude_config_dir {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // Held for the rest of the turn: dropping it is what removes the file, on every return below.
+    let mcp_config = match mcp_injection_file(state, &agent.id) {
+        Ok(config) => config,
+        Err(error) => {
+            return Outcome::Failed(format!("could not write the MCP configuration: {error}"))
+        }
+    };
 
+    let mut command = turn_command(
+        state,
+        agent,
+        binary,
+        mcp_config.as_ref().map(|config| config.path.as_path()),
+    );
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return Outcome::Failed(format!("could not start claude: {error}")),

@@ -7,10 +7,10 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use paseo_store::PaseoHome;
+use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
 use serde_json::{json, Value};
 
 use common::{handshake, Harness, Ws};
@@ -48,13 +48,31 @@ fn workspaces(cwd: &str) -> String {
 }
 
 struct Fixture {
-    harness: Harness,
+    /// Where the daemon's WebSocket listens.
+    addr: String,
     home: PaseoHome,
     /// A real directory the agents run in.
     cwd: String,
+    /// The daemon's Claude Code state, which also receives the fixture's copy of the injected MCP
+    /// config.
+    claude: PathBuf,
+    task: tokio::task::JoinHandle<()>,
 }
 
-async fn start_with(binary: PathBuf) -> Fixture {
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = fs::remove_dir_all(self.home.root());
+    }
+}
+
+/// Starts a daemon on a seeded scratch home, with the executable, Claude directory and
+/// configuration the test chose.
+///
+/// The start path is spelled out here rather than taken from `common::Harness` because these tests
+/// need a caller-supplied configuration next to a chosen executable and Claude directory, and the
+/// harness has no constructor that carries all three.
+async fn start_with(binary: PathBuf, config: DaemonConfig) -> Fixture {
     let home = Harness::scratch_home();
     let cwd = std::env::temp_dir().join(format!("paseo-agent-cwd-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&cwd).expect("create the agent directory");
@@ -69,18 +87,127 @@ async fn start_with(binary: PathBuf) -> Fixture {
     let claude = std::env::temp_dir().join(format!("paseo-claude-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&claude).expect("create the claude directory");
 
-    let harness = Harness::start_full(home.clone(), None, Some(claude), Some(binary)).await;
-    Fixture { harness, home, cwd }
+    let (addr, task) = launch(&home, &claude, &binary, config).await;
+    Fixture {
+        addr,
+        home,
+        cwd,
+        claude,
+        task,
+    }
+}
+
+/// Spawns the daemon and waits for the pid record that publishes its address.
+async fn launch(
+    home: &PaseoHome,
+    claude: &Path,
+    binary: &Path,
+    config: DaemonConfig,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let task = tokio::spawn({
+        let home = home.clone();
+        let claude = claude.to_path_buf();
+        let binary = binary.to_path_buf();
+        async move {
+            let options = paseo_daemon::RunOptions {
+                home,
+                config,
+                listen: Some("127.0.0.1:0".to_string()),
+                password: None,
+                claude_config_dir: Some(claude),
+                claude_binary: Some(binary),
+            };
+            if let Err(error) = paseo_daemon::run(options).await {
+                eprintln!("daemon exited: {error:#}");
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() > deadline {
+            task.abort();
+            panic!("daemon did not publish a pid record");
+        }
+        if let Ok(Some(record)) = paseo_store::PidRecord::read(&home.pid_path()) {
+            return (record.listen, task);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn start() -> Fixture {
-    start_with(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))).await
+    start_with(
+        PathBuf::from(env!("CARGO_BIN_EXE_fake-claude")),
+        DaemonConfig::default(),
+    )
+    .await
+}
+
+/// A fixture whose daemon was started with `config`.
+async fn start_configured(config: DaemonConfig) -> Fixture {
+    start_with(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude")), config).await
 }
 
 async fn connect(fixture: &Fixture) -> Ws {
-    let mut ws = fixture.harness.connect().await;
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", fixture.addr))
+        .await
+        .expect("ws connect");
+    let mut ws = Ws { socket };
     handshake(&mut ws).await;
     ws
+}
+
+/// A configuration that turns the MCP server and its injection on or off.
+fn mcp_config(enabled: bool, inject_into_agents: bool) -> DaemonConfig {
+    DaemonConfig {
+        mcp: McpConfig {
+            enabled,
+            inject_into_agents,
+        },
+        ..DaemonConfig::default()
+    }
+}
+
+/// The JSON the fake copied out of `--mcp-config`, which the daemon deletes at the end of the turn.
+fn injected_config(fixture: &Fixture) -> Value {
+    let path = fixture.claude.join("paseo-mcp-copy.json");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&raw).expect("the injected config is JSON")
+}
+
+/// The path after `--mcp-config` in the fake's space-joined `args:` report.
+///
+/// The fixture's directories are under the system temp directory and hold no space, so the report
+/// splits back into its elements.
+fn injected_path(args: &str) -> Option<PathBuf> {
+    let mut parts = args.split(' ');
+    parts.find(|part| *part == "--mcp-config")?;
+    parts.next().map(PathBuf::from)
+}
+
+/// Polls for the running turn's config file, the only `.json` in the agent's directory.
+async fn wait_for_injected_file(claude: &Path, agent_id: &str) -> PathBuf {
+    let dir = claude.join("paseo").join(agent_id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let found = entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            });
+            if let Some(path) = found {
+                return path;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no injected config file appeared in {}",
+            dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Sends `message` and returns the next answer.
@@ -351,7 +478,11 @@ async fn creating_an_agent_that_cannot_run_fails_and_stores_nothing() {
 
 #[tokio::test]
 async fn creating_an_agent_without_the_claude_executable_fails() {
-    let fixture = start_with(PathBuf::from("/definitely/not/a/claude/binary")).await;
+    let fixture = start_with(
+        PathBuf::from("/definitely/not/a/claude/binary"),
+        DaemonConfig::default(),
+    )
+    .await;
     let mut ws = connect(&fixture).await;
 
     let reply = create(&mut ws, &fixture, &json!({})).await;
@@ -631,4 +762,128 @@ async fn a_subscribed_socket_hears_the_turn_start_and_end() {
         "statuses = {statuses:?}"
     );
     assert_eq!(statuses.last(), Some(&("idle".to_string(), false)));
+}
+
+#[tokio::test]
+async fn an_enabled_config_hands_the_turn_the_paseo_mcp_server_by_file() {
+    let fixture = start_configured(mcp_config(true, true)).await;
+    let mut ws = connect(&fixture).await;
+    let agent =
+        created_agent(&create(&mut ws, &fixture, &json!({ "initialPrompt": "!args" })).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+    wait_for_status(&mut ws, &id, "idle").await;
+
+    let texts = assistant_texts(&mut ws, &id).await;
+    let args = texts.first().expect("the fake echoes its arguments");
+    let path = injected_path(args).expect("--mcp-config names the file it was given");
+    assert_eq!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("json"),
+        "path = {}",
+        path.display()
+    );
+    assert!(
+        path.starts_with(fixture.claude.join("paseo").join(&id)),
+        "the file lives under the agent's private directory: {}",
+        path.display()
+    );
+
+    // The server arrives as a file and nothing else: no stricter config, no preapproval, no
+    // permission mode change.
+    assert!(!args.contains("--strict-mcp-config"), "args = {args}");
+    assert!(!args.contains("--allowedTools"), "args = {args}");
+    assert!(!args.contains("dangerously"), "args = {args}");
+
+    let config = injected_config(&fixture);
+    assert_eq!(
+        config["mcpServers"].as_object().map(serde_json::Map::len),
+        Some(1),
+        "config = {config}"
+    );
+    let server = &config["mcpServers"]["paseo"];
+    assert_eq!(server["type"], "http", "config = {config}");
+    let url = server["url"].as_str().expect("url");
+    assert!(url.starts_with("http://127.0.0.1:"), "url = {url}");
+    assert!(
+        url.contains(&format!("/mcp/agents?callerAgentId={id}")),
+        "url = {url}"
+    );
+    let authorization = server["headers"]["Authorization"]
+        .as_str()
+        .expect("an Authorization header");
+    let token = authorization
+        .strip_prefix("Bearer ")
+        .expect("a bearer header");
+    assert_eq!(token.len(), 36, "a per-run token: {token}");
+    // The token is the one credential of the route: it reaches this file and nothing else.
+    assert!(
+        !args.contains(token),
+        "the token must never reach argv: args = {args}"
+    );
+
+    assert!(
+        !path.exists(),
+        "the per-turn file must be gone: {}",
+        path.display()
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_config_leaves_the_argv_as_it_was() {
+    for config in [
+        mcp_config(true, false),
+        mcp_config(false, true),
+        mcp_config(false, false),
+    ] {
+        let fixture = start_configured(config).await;
+        let mut ws = connect(&fixture).await;
+        let agent =
+            created_agent(&create(&mut ws, &fixture, &json!({ "initialPrompt": "!args" })).await);
+        let id = agent["id"].as_str().expect("id").to_string();
+        wait_for_status(&mut ws, &id, "idle").await;
+
+        let texts = assistant_texts(&mut ws, &id).await;
+        let args = texts.first().expect("the fake echoes its arguments");
+        assert!(!args.contains("--mcp-config"), "args = {args}");
+        assert!(
+            !fixture.claude.join("paseo-mcp-copy.json").exists(),
+            "nothing may be injected"
+        );
+        assert!(
+            !fixture.claude.join("paseo").exists(),
+            "no config directory may be created"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_removes_the_injected_file() {
+    let fixture = start_configured(mcp_config(true, true)).await;
+    let mut ws = connect(&fixture).await;
+    let agent = created_agent(&create(&mut ws, &fixture, &json!({})).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+
+    send(&mut ws, &id, "!slow", &json!({})).await;
+    wait_for_status(&mut ws, &id, "running").await;
+    let path = wait_for_injected_file(&fixture.claude, &id).await;
+
+    let cancelled = ask(
+        &mut ws,
+        json!({ "type": "cancel_agent_request", "requestId": "c1", "agentId": id }),
+    )
+    .await;
+    assert_eq!(
+        cancelled["type"], "cancel_agent_response",
+        "reply = {cancelled}"
+    );
+
+    assert!(
+        !path.exists(),
+        "the per-turn file must be gone: {}",
+        path.display()
+    );
+    assert!(
+        !fixture.claude.join("paseo").join(&id).exists(),
+        "the agent's directory must be gone"
+    );
 }

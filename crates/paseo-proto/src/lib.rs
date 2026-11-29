@@ -40,6 +40,7 @@ pub mod timeline;
 pub mod transfer;
 pub mod transfer_frame;
 pub mod workspaces;
+pub mod worktrees;
 
 /// The daemon's WebSocket session protocol version.
 ///

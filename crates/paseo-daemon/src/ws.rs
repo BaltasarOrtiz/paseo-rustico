@@ -46,7 +46,7 @@ use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
 use crate::{
     agent_config, checkout, checkout_history, explorer, files, labels, lifecycle, modern_diff,
-    permissions, project_icon, providers, removal, transfer,
+    permissions, project_icon, providers, removal, transfer, worktrees,
 };
 use tokio::sync::broadcast;
 
@@ -936,6 +936,9 @@ async fn dispatch_reads(
         return Some(answer);
     }
     if let Some(answer) = project_icon::serve(state, message).await {
+        return Some(answer);
+    }
+    if let Some(answer) = worktrees::serve(state, message).await {
         return Some(answer);
     }
     unanswered(message)

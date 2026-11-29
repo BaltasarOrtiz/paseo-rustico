@@ -30,6 +30,7 @@ pub mod runner;
 pub mod server;
 pub mod state;
 pub mod transfer;
+pub mod worktrees;
 pub mod ws;
 
 pub use server::{run, RunOptions};

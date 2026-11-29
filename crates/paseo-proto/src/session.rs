@@ -75,7 +75,11 @@ use crate::transfer::{
     FileDownloadTokenRequest, FileDownloadTokenResponse, FileUploadRequest, FileUploadResponse,
     ProjectIconRequest, ProjectIconResponse,
 };
-use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
+use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceUpdate};
+use crate::worktrees::{
+    CreatePaseoWorktreeRequest, CreatePaseoWorktreeResponse, PaseoWorktreeArchiveRequest,
+    PaseoWorktreeArchiveResponse, PaseoWorktreeListRequest, PaseoWorktreeListResponse,
+};
 
 /// One protocol message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +352,27 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::ProjectIconRequest`].
     #[serde(rename = "project_icon_response")]
     ProjectIconResponse(Box<ProjectIconResponse>),
+    /// The worktrees this daemon created for a repository.
+    #[serde(rename = "paseo_worktree_list_request")]
+    PaseoWorktreeListRequest(PaseoWorktreeListRequest),
+    /// The answer to [`KnownMessage::PaseoWorktreeListRequest`].
+    #[serde(rename = "paseo_worktree_list_response")]
+    PaseoWorktreeListResponse(Box<PaseoWorktreeListResponse>),
+    /// Archive one workspace record, or every record at a worktree directory.
+    #[serde(rename = "paseo_worktree_archive_request")]
+    PaseoWorktreeArchiveRequest(PaseoWorktreeArchiveRequest),
+    /// The answer to [`KnownMessage::PaseoWorktreeArchiveRequest`].
+    #[serde(rename = "paseo_worktree_archive_response")]
+    PaseoWorktreeArchiveResponse(Box<PaseoWorktreeArchiveResponse>),
+    /// Create a Paseo worktree from the current branch.
+    #[serde(rename = "create_paseo_worktree_request")]
+    CreatePaseoWorktreeRequest(Box<CreatePaseoWorktreeRequest>),
+    /// The answer to [`KnownMessage::CreatePaseoWorktreeRequest`].
+    #[serde(rename = "create_paseo_worktree_response")]
+    CreatePaseoWorktreeResponse(Box<CreatePaseoWorktreeResponse>),
+    /// A workspace appeared, changed or went away.
+    #[serde(rename = "workspace_update")]
+    WorkspaceUpdate(Box<WorkspaceUpdate>),
     /// Watch a comparison in the modern protocol: the patch follows as binary frames.
     #[serde(rename = "diff.subscribe.request")]
     DiffSubscribeRequest(DiffSubscribeRequest),
@@ -481,6 +506,13 @@ impl KnownMessage {
         "file.upload.response",
         "project_icon_request",
         "project_icon_response",
+        "paseo_worktree_list_request",
+        "paseo_worktree_list_response",
+        "paseo_worktree_archive_request",
+        "paseo_worktree_archive_response",
+        "create_paseo_worktree_request",
+        "create_paseo_worktree_response",
+        "workspace_update",
         "diff.subscribe.request",
         "diff.subscribe.response",
         "diff.unsubscribe.request",
@@ -566,6 +598,13 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::FileUploadResponse(_) => "file.upload.response",
         KnownMessage::ProjectIconRequest(_) => "project_icon_request",
         KnownMessage::ProjectIconResponse(_) => "project_icon_response",
+        KnownMessage::PaseoWorktreeListRequest(_) => "paseo_worktree_list_request",
+        KnownMessage::PaseoWorktreeListResponse(_) => "paseo_worktree_list_response",
+        KnownMessage::PaseoWorktreeArchiveRequest(_) => "paseo_worktree_archive_request",
+        KnownMessage::PaseoWorktreeArchiveResponse(_) => "paseo_worktree_archive_response",
+        KnownMessage::CreatePaseoWorktreeRequest(_) => "create_paseo_worktree_request",
+        KnownMessage::CreatePaseoWorktreeResponse(_) => "create_paseo_worktree_response",
+        KnownMessage::WorkspaceUpdate(_) => "workspace_update",
         KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
         KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
         KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
@@ -605,6 +644,9 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::FileDownloadTokenRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileUploadRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::ProjectIconRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::PaseoWorktreeListRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::PaseoWorktreeArchiveRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CreatePaseoWorktreeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::DiffSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileUnsubscribeRequest(request) => Some(request.request_id.as_str()),

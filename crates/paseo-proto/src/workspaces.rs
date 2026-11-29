@@ -144,6 +144,45 @@ impl WorkspaceDescriptor {
     }
 }
 
+/// `workspace_update`: a workspace appeared, changed, or went away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceUpdate {
+    /// The update body.
+    pub payload: WorkspaceUpdatePayload,
+}
+
+/// What happened to a workspace.
+///
+/// The tag is `kind`; an owned socket may also carry the subscription it belongs to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WorkspaceUpdatePayload {
+    /// A workspace was created or changed.
+    Upsert {
+        /// The workspace as it stands now.
+        workspace: Box<WorkspaceDescriptor>,
+        /// The subscription the push belongs to, on an owned socket.
+        #[serde(
+            rename = "subscriptionId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+    },
+    /// A workspace was archived or removed.
+    Remove {
+        /// The workspace id.
+        id: String,
+        /// The subscription the push belongs to, on an owned socket.
+        #[serde(
+            rename = "subscriptionId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        subscription_id: Option<String>,
+    },
+}
+
 /// `fetch_workspaces_response`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FetchWorkspacesResponse {

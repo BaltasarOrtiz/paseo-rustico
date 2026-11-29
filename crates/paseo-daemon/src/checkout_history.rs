@@ -75,7 +75,7 @@ fn anchored(workspaces: &[Workspace], cwd: &str) -> Result<Anchor, CheckoutError
 }
 
 /// A git failure as the payload's error: "not a repository" is its own code.
-async fn git_error(git: &Git, root: &Path, error: GitError) -> CheckoutError {
+pub(crate) async fn git_error(git: &Git, root: &Path, error: GitError) -> CheckoutError {
     if matches!(error, GitError::Failed { .. }) && git.rev_parse_toplevel(root).await.is_err() {
         return CheckoutError {
             code: CheckoutErrorCode::NotGitRepo,
@@ -249,7 +249,7 @@ async fn list_worktrees(
 }
 
 /// When a directory was created, falling back to when it last changed, as RFC-3339.
-fn created_at(path: &Path) -> String {
+pub(crate) fn created_at(path: &Path) -> String {
     use time::format_description::well_known::Rfc3339;
     let stamp = std::fs::metadata(path)
         .ok()

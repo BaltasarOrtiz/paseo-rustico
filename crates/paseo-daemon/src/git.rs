@@ -39,7 +39,14 @@ const STDERR_LIMIT: usize = 8 * 1024;
 
 /// The subcommands the daemon runs. Anything else is a write, or a question this adapter has no
 /// business asking.
-const ALLOWED: [&str; 5] = ["rev-parse", "status", "diff", "rev-list", "remote"];
+const ALLOWED: [&str; 6] = [
+    "rev-parse",
+    "status",
+    "diff",
+    "rev-list",
+    "remote",
+    "merge-base",
+];
 
 /// Variables cleared from the inherited environment before git runs.
 ///
@@ -178,6 +185,50 @@ impl Git {
         }
     }
 
+    /// The commit id `reference` names, `None` when it names no commit.
+    ///
+    /// The caller has already refused a reference that starts with a dash.
+    pub async fn rev_sha(&self, root: &Path, reference: &str) -> Result<Option<String>, GitError> {
+        let spec = format!("{reference}^{{commit}}");
+        match self
+            .run(root, &["rev-parse", "--verify", "--quiet", &spec])
+            .await
+        {
+            Ok(text) => Ok(Some(text.trim().to_string())),
+            Err(GitError::Failed { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The best common ancestor of two commits, `None` when their histories are unrelated.
+    pub async fn merge_base(
+        &self,
+        root: &Path,
+        left: &str,
+        right: &str,
+    ) -> Result<Option<String>, GitError> {
+        match self.run(root, &["merge-base", left, right]).await {
+            Ok(text) => Ok(Some(text.trim().to_string()).filter(|sha| !sha.is_empty())),
+            // Exit status 1 is git's answer for "no common ancestor".
+            Err(GitError::Failed {
+                status: Some(1), ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The id of the empty tree in this repository's hash algorithm.
+    pub async fn empty_tree(&self, root: &Path) -> Result<String, GitError> {
+        let format = self
+            .run(root, &["rev-parse", "--show-object-format"])
+            .await?;
+        Ok(match format.trim() {
+            "sha256" => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+            _ => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        }
+        .to_string())
+    }
+
     /// `git status --porcelain`: empty when the working tree is clean.
     pub async fn status_porcelain(&self, root: &Path) -> Result<String, GitError> {
         self.run(root, &["status", "--porcelain"]).await
@@ -231,6 +282,18 @@ impl Git {
     ) -> Result<Patch, GitError> {
         // The prefixes are forced so repository configuration cannot change the shape of the
         // patch the parser reads, and `--no-relative` keeps the paths repository-relative.
+        let target: Vec<&str> = target.into_iter().collect();
+        self.diff_args(root, &target, ignore_whitespace).await
+    }
+
+    /// The patch of whatever `extra` selects (`--cached`, revisions), with the same fixed options as
+    /// [`Git::diff`]. The caller has already refused anything that starts with a dash.
+    pub async fn diff_args(
+        &self,
+        root: &Path,
+        extra: &[&str],
+        ignore_whitespace: bool,
+    ) -> Result<Patch, GitError> {
         let mut args = vec![
             "diff",
             "--no-color",
@@ -244,9 +307,7 @@ impl Git {
         if ignore_whitespace {
             args.push("-w");
         }
-        if let Some(target) = target {
-            args.push(target);
-        }
+        args.extend_from_slice(extra);
         let output = self.run_raw(root, &args, self.stdout_limit).await?;
         Ok(Patch {
             text: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -532,7 +593,14 @@ mod tests {
             ]
         );
 
-        for allowed in ["rev-parse", "status", "diff", "rev-list", "remote"] {
+        for allowed in [
+            "rev-parse",
+            "status",
+            "diff",
+            "rev-list",
+            "remote",
+            "merge-base",
+        ] {
             assert!(argv(Path::new("H:/ws"), &[allowed]).is_ok(), "{allowed}");
         }
 
@@ -588,6 +656,104 @@ mod tests {
         assert!(
             !root.join(".git").join("index.lock").exists(),
             "the read must not leave an index lock behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revision_resolves_to_its_commit_id_and_an_unknown_one_to_none() {
+        let root = repository("rev-sha");
+        let git = Git::default();
+        let sha = git
+            .rev_sha(&root, "HEAD")
+            .await
+            .expect("a read")
+            .expect("HEAD resolves");
+        assert_eq!(sha.len(), 40, "sha = {sha}");
+        assert_eq!(sha, super::tests::git(&root, &["rev-parse", "HEAD"]).trim());
+        assert_eq!(
+            git.rev_sha(&root, "no-such-ref").await.expect("a read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_merge_base_is_the_fork_point_and_unrelated_histories_have_none() {
+        let root = repository("merge-base");
+        let fork = git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&root, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(
+            root.join("b.txt"),
+            "b
+",
+        )
+        .expect("write");
+        git(&root, &["add", "b.txt"]);
+        git(&root, &["commit", "-q", "-m", "topic"]);
+        git(&root, &["checkout", "-q", "main"]);
+        std::fs::write(
+            root.join("c.txt"),
+            "c
+",
+        )
+        .expect("write");
+        git(&root, &["add", "c.txt"]);
+        git(&root, &["commit", "-q", "-m", "main moved"]);
+        git(&root, &["checkout", "-q", "--orphan", "island"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "island"]);
+
+        let git = Git::default();
+        assert_eq!(
+            git.merge_base(&root, "topic", "main")
+                .await
+                .expect("a read"),
+            Some(fork)
+        );
+        assert_eq!(
+            git.merge_base(&root, "island", "main")
+                .await
+                .expect("a read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_empty_tree_id_is_git_s_own() {
+        let root = repository("empty-tree");
+        let empty = Git::default().empty_tree(&root).await.expect("a read");
+        // Git itself must know the object: a diff against it lists the committed file as added.
+        let listing = git(&root, &["diff", "--name-status", &empty, "HEAD"]);
+        assert!(listing.starts_with("A	a.txt"), "listing = {listing}");
+    }
+
+    #[tokio::test]
+    async fn a_diff_can_read_the_index_against_a_revision() {
+        let root = repository("cached");
+        std::fs::write(
+            root.join("a.txt"),
+            "staged
+",
+        )
+        .expect("write");
+        git(&root, &["add", "a.txt"]);
+        std::fs::write(
+            root.join("a.txt"),
+            "unstaged
+",
+        )
+        .expect("write");
+
+        let git = Git::default();
+        let staged = git
+            .diff_args(&root, &["--cached", "HEAD"], false)
+            .await
+            .expect("a read");
+        assert!(staged.text.contains("+staged"), "patch = {}", staged.text);
+        assert!(!staged.text.contains("unstaged"), "patch = {}", staged.text);
+        let worktree = git.diff_args(&root, &[], false).await.expect("a read");
+        assert!(
+            worktree.text.contains("+unstaged"),
+            "patch = {}",
+            worktree.text
         );
     }
 

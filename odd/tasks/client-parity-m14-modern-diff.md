@@ -70,7 +70,7 @@ S14. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | ID | Slice | Specs | Route | Status |
 | --- | --- | --- | --- | --- |
 | T19.1 | Wire types and the binary frame codec | S2, S3, S13 | inline | done |
-| T19.2 | Git: endpoints, merge-base, resolved shas | S7, S8, S12 | inline | pending |
+| T19.2 | Git: endpoints, merge-base, resolved shas | S7, S8, S12 | inline | done |
 | T19.3 | Daemon: slots, binary send, the stream, release, the flag | S4-S6, S9-S11 | inline | pending |
 
 Route declaration: three slices that share `ws.rs` and `git.rs`; each is under about 400 lines with its tests, so
@@ -86,6 +86,10 @@ L3 (2026-11-28): the unit was ordered after M13 because in legacy mode the clien
 L4 (2026-11-28): slice A RED observed: the six codec tests panicked on the stubs. GREEN: the encoder reproduces the
     bytes upstream pins for an empty Begin and a one-line body, every frame round-trips, every truncated prefix,
     an unknown version or opcode, a trailing byte and an oversized count are refused. paseo-proto 84 tests.
+L5 (2026-11-28): slice B RED observed as a compile failure on the four missing adapter methods and the unlisted
+    subcommand. GREEN: `rev_sha`, `merge_base` (status 1 is git's "no common ancestor"), `empty_tree` (from
+    `--show-object-format`, no extra subcommand) and `diff_args`, which `diff` now calls, so M11 is unchanged.
+    `merge-base` is the only subcommand added to the allow-list.
 
 Risk: item 3 (new messages, a new binary family and a feature flag that changes which diff protocol the real
 client uses) and item 5 (a polled stream runs `git diff` once per subscription per second, and `git` gains

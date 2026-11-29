@@ -148,6 +148,7 @@ T4. Clear agent attention. S3, S9. Route: delegated (writer), parallel with T3 a
     crates/paseo-daemon/tests/attention.rs.
 
 T5. Custom project icons. S7, S9. Route: delegated (writer), parallel with T3 and T4.
+    Status: done (`T5_COMMIT`).
     Files: crates/paseo-daemon/src/project_icon.rs, crates/paseo-daemon/tests/project_icon.rs.
 
 T6. Worktree prune and the archive broadcast. S5, S6, S9. Route: delegated (writer), sequential after T2.

@@ -184,6 +184,10 @@ pub struct DaemonState {
     pub password: Option<String>,
     /// Unspent download tokens. A token is the only credential the download route takes.
     pub downloads: crate::transfer::DownloadTokens,
+    /// The capability token `/mcp/agents` accepts for this run. It reaches nothing but the
+    /// per-turn injected MCP config file, so it is private: no projection, log line or debug dump
+    /// may ever carry it. Read it with [`Self::mcp_token`].
+    mcp_token: String,
 }
 
 impl DaemonState {
@@ -229,6 +233,7 @@ impl DaemonState {
             timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
+            mcp_token: uuid::Uuid::new_v4().to_string(),
         })
     }
 
@@ -311,6 +316,27 @@ impl DaemonState {
             }
             (Some(_), None) => false,
         }
+    }
+
+    /// Whether an HTTP bearer token grants the `/mcp/agents` capability.
+    ///
+    /// The daemon password never does: that route is exempt from the password gate exactly like
+    /// `/api/files/download`, so this per-run token is its only credential.
+    #[must_use]
+    pub fn authorizes_mcp(&self, provided: Option<&str>) -> bool {
+        provided.is_some_and(|token| {
+            crate::ws::constant_time_eq(token.as_bytes(), self.mcp_token.as_bytes())
+        })
+    }
+
+    /// The capability token a turn must present to `/mcp/agents`.
+    ///
+    /// This is the only way the token leaves [`DaemonState`], and its one caller writes it to the
+    /// agent's private MCP config file. Never log it, never project it, never echo it in a
+    /// response, never put it in a command line.
+    #[must_use]
+    pub fn mcp_token(&self) -> &str {
+        &self.mcp_token
     }
 
     /// Forgets the per-agent bookkeeping an agent that no longer exists cannot use.

@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -100,6 +100,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/files/download", get(download))
+        .route("/mcp/agents", get(mcp_get).post(mcp_post))
         .route(paseo_proto::WS_PATH, get(ws_upgrade))
         .with_state(state.clone());
 
@@ -442,6 +443,82 @@ async fn download(
 /// The plain-text JSON body every download failure carries.
 fn download_error(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// The query string of `/mcp/agents`.
+#[derive(serde::Deserialize)]
+struct McpQuery {
+    /// The agent the MCP client claims to be acting for.
+    #[serde(rename = "callerAgentId")]
+    caller_agent_id: Option<String>,
+}
+
+/// `/mcp/agents` over `GET`.
+///
+/// The method exists because upstream mounts it and answers `405`; no standalone SSE stream is
+/// served, because there are no sessions to stream.
+async fn mcp_get(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<McpQuery>,
+    headers: HeaderMap,
+) -> Response {
+    mcp_answer(
+        &state,
+        &Method::GET,
+        &headers,
+        query.caller_agent_id.as_deref(),
+        &[],
+    )
+    .await
+}
+
+/// `/mcp/agents` over `POST`: one JSON-RPC frame in, one answer out.
+///
+/// This route is exempt from the daemon password, exactly like `/api/files/download`, and
+/// authenticates itself with the per-run capability token only.
+async fn mcp_post(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<McpQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mcp_answer(
+        &state,
+        &Method::POST,
+        &headers,
+        query.caller_agent_id.as_deref(),
+        &body,
+    )
+    .await
+}
+
+async fn mcp_answer(
+    state: &Arc<DaemonState>,
+    method: &Method,
+    headers: &HeaderMap,
+    caller_agent_id: Option<&str>,
+    body: &[u8],
+) -> Response {
+    let reply =
+        crate::mcp::serve(state, method, authorization(headers), caller_agent_id, body).await;
+    mcp_response(reply)
+}
+
+/// The raw `Authorization` value. `serve` parses the scheme, so nothing is interpreted here.
+fn authorization(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()
+}
+
+/// Renders an MCP answer with the status and content type it chose.
+fn mcp_response(reply: crate::mcp::Reply) -> Response {
+    let mut response = Response::new(Body::from(reply.body));
+    *response.status_mut() = reply.status;
+    if let Some(content_type) = reply.content_type {
+        if let Ok(value) = HeaderValue::from_str(content_type) {
+            response.headers_mut().insert(header::CONTENT_TYPE, value);
+        }
+    }
+    response
 }
 
 async fn ws_upgrade(

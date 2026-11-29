@@ -2164,8 +2164,8 @@ recheck limited to them answered BLOCKER FIXED for each, with no new severe issu
 ### P6.1 The MCP server and the core tool catalog (`odd/tasks/client-parity-p61-mcp-tools.md`)
 
 The daemon exposes its own capabilities to an agent as MCP tools on `/mcp/agents`, behind a capability token
-generated once per run, and injects that server into a Claude turn. Sixteen tools, eight work units, one probe;
-766 tests green (684 before).
+generated once per run, and injects that server into a Claude turn. Sixteen tools, eight work units including
+one review-driven fix, and one probe; 767 tests green (684 before).
 
 - **Transport.** JSON-RPC 2.0 over HTTP on one route that accepts `POST` and, only to answer like upstream,
   `GET`. `initialize` (echoing a supported `protocolVersion` and `2025-03-26` otherwise, `agent-mcp`/`2.0.0`),
@@ -2174,7 +2174,9 @@ generated once per run, and injects that server into a Claude turn. Sixteen tool
   (`bootstrap.ts:1678-1701`). A notification is `202` with no body and no `Content-Type`. A frame that is not
   JSON is `-32700`, valid JSON with no `method` is `-32600`, an unsupported method is `-32601`, an unknown tool
   or an unknown caller is `-32602`. Those protocol errors travel in HTTP 200; only the gates and the `405` use a
-  status.
+  status. A successful `tools/call` is never bare: like upstream's `addModelVisibleStructuredContent`, it
+  carries one `text` block holding an `<key>_count`/`<key>_ids` summary and the pretty-printed JSON alongside
+  `structuredContent`, because an agent reading only `content` would otherwise see an empty result.
 - **Gates, in order.** Disabled (`404`, `{"error":"Agent MCP endpoint disabled"}`) → token (`401`,
   `{"error":"Unauthorized"}`) → method (`405`, `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not
   allowed"},"id":null}`). The order is upstream's and it matters: a `GET` with a bad token answers 401, never 405.

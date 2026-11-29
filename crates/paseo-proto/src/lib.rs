@@ -20,6 +20,7 @@ pub mod diff;
 pub mod diff_frame;
 pub mod envelope;
 pub mod events;
+pub mod explorer;
 pub mod files;
 pub mod hello;
 pub mod labels;

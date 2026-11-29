@@ -45,7 +45,8 @@ use paseo_proto::timeline::{
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
 use crate::{
-    agent_config, checkout, files, labels, lifecycle, modern_diff, permissions, providers, removal,
+    agent_config, checkout, explorer, files, labels, lifecycle, modern_diff, permissions,
+    providers, removal,
 };
 use tokio::sync::broadcast;
 
@@ -885,7 +886,10 @@ async fn dispatch_streams(
         SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
             Some(release(request, subscriptions))
         }
-        other => unanswered(other),
+        other => match explorer::serve(state, other).await {
+            Some(answer) => Some(answer),
+            None => unanswered(other),
+        },
     }
 }
 

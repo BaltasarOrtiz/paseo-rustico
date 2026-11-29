@@ -36,6 +36,12 @@ use crate::daemon::{
 };
 use crate::diff::{DiffSubscribeRequest, DiffSubscribeResponse, DiffUnsubscribeRequest};
 use crate::events::{SessionEventsSetSubscriptionRequest, SessionEventsSetSubscriptionResponse};
+use crate::explorer::{
+    FileEntryCreateRequest, FileEntryCreateResponse, FileEntryDeleteRequest,
+    FileEntryDeleteResponse, FileEntryDuplicateRequest, FileEntryDuplicateResponse,
+    FileEntryRenameRequest, FileEntryRenameResponse, FileExplorerRequest, FileExplorerResponse,
+    FileWriteRequest, FileWriteResponse,
+};
 use crate::files::{
     FileSubscribeRequest, FileSubscribeResponse, FileUnsubscribeRequest, FileUnsubscribeResponse,
     FileUpdate,
@@ -248,6 +254,42 @@ pub enum KnownMessage {
     /// A diff stream's payload changed.
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
+    /// `file_explorer_request`.
+    #[serde(rename = "file_explorer_request")]
+    FileExplorerRequest(FileExplorerRequest),
+    /// `file_explorer_response`.
+    #[serde(rename = "file_explorer_response")]
+    FileExplorerResponse(Box<FileExplorerResponse>),
+    /// `fs.file.write.request`.
+    #[serde(rename = "fs.file.write.request")]
+    FileWriteRequest(FileWriteRequest),
+    /// `fs.file.write.response`.
+    #[serde(rename = "fs.file.write.response")]
+    FileWriteResponse(Box<FileWriteResponse>),
+    /// `fs.entry.create.request`.
+    #[serde(rename = "fs.entry.create.request")]
+    FileEntryCreateRequest(FileEntryCreateRequest),
+    /// `fs.entry.create.response`.
+    #[serde(rename = "fs.entry.create.response")]
+    FileEntryCreateResponse(FileEntryCreateResponse),
+    /// `fs.entry.rename.request`.
+    #[serde(rename = "fs.entry.rename.request")]
+    FileEntryRenameRequest(FileEntryRenameRequest),
+    /// `fs.entry.rename.response`.
+    #[serde(rename = "fs.entry.rename.response")]
+    FileEntryRenameResponse(FileEntryRenameResponse),
+    /// `fs.entry.duplicate.request`.
+    #[serde(rename = "fs.entry.duplicate.request")]
+    FileEntryDuplicateRequest(FileEntryDuplicateRequest),
+    /// `fs.entry.duplicate.response`.
+    #[serde(rename = "fs.entry.duplicate.response")]
+    FileEntryDuplicateResponse(FileEntryDuplicateResponse),
+    /// `fs.entry.delete.request`.
+    #[serde(rename = "fs.entry.delete.request")]
+    FileEntryDeleteRequest(FileEntryDeleteRequest),
+    /// `fs.entry.delete.response`.
+    #[serde(rename = "fs.entry.delete.response")]
+    FileEntryDeleteResponse(FileEntryDeleteResponse),
     /// Watch a comparison in the modern protocol: the patch follows as binary frames.
     #[serde(rename = "diff.subscribe.request")]
     DiffSubscribeRequest(DiffSubscribeRequest),
@@ -353,6 +395,18 @@ impl KnownMessage {
         "subscribe_checkout_diff_response",
         "unsubscribe_checkout_diff_request",
         "checkout_diff_update",
+        "file_explorer_request",
+        "file_explorer_response",
+        "fs.file.write.request",
+        "fs.file.write.response",
+        "fs.entry.create.request",
+        "fs.entry.create.response",
+        "fs.entry.rename.request",
+        "fs.entry.rename.response",
+        "fs.entry.duplicate.request",
+        "fs.entry.duplicate.response",
+        "fs.entry.delete.request",
+        "fs.entry.delete.response",
         "diff.subscribe.request",
         "diff.subscribe.response",
         "diff.unsubscribe.request",
@@ -404,6 +458,65 @@ pub struct PongPayload {
     pub server_received_at: i64,
     /// Server send time, epoch milliseconds.
     pub server_sent_at: i64,
+}
+
+/// The `type` of the message families added after the first milestones, kept apart so no single
+/// function grows past the lint.
+fn later_type(message: &KnownMessage) -> &'static str {
+    match message {
+        KnownMessage::FileExplorerRequest(_) => "file_explorer_request",
+        KnownMessage::FileExplorerResponse(_) => "file_explorer_response",
+        KnownMessage::FileWriteRequest(_) => "fs.file.write.request",
+        KnownMessage::FileWriteResponse(_) => "fs.file.write.response",
+        KnownMessage::FileEntryCreateRequest(_) => "fs.entry.create.request",
+        KnownMessage::FileEntryCreateResponse(_) => "fs.entry.create.response",
+        KnownMessage::FileEntryRenameRequest(_) => "fs.entry.rename.request",
+        KnownMessage::FileEntryRenameResponse(_) => "fs.entry.rename.response",
+        KnownMessage::FileEntryDuplicateRequest(_) => "fs.entry.duplicate.request",
+        KnownMessage::FileEntryDuplicateResponse(_) => "fs.entry.duplicate.response",
+        KnownMessage::FileEntryDeleteRequest(_) => "fs.entry.delete.request",
+        KnownMessage::FileEntryDeleteResponse(_) => "fs.entry.delete.response",
+        KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
+        KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
+        KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
+        KnownMessage::FileSubscribeRequest(_) => "fs.file.subscribe.request",
+        KnownMessage::FileSubscribeResponse(_) => "fs.file.subscribe.response",
+        KnownMessage::FileUnsubscribeRequest(_) => "fs.file.unsubscribe.request",
+        KnownMessage::FileUnsubscribeResponse(_) => "fs.file.unsubscribe.response",
+        KnownMessage::FileUpdate(_) => "fs.file.update",
+        KnownMessage::WorkspaceLabelListRequest(_) => "workspace.label.list.request",
+        KnownMessage::WorkspaceLabelListResponse(_) => "workspace.label.list.response",
+        KnownMessage::SessionEventsSetSubscriptionRequest(_) => {
+            "session.events.set_subscription.request"
+        }
+        KnownMessage::SessionEventsSetSubscriptionResponse(_) => {
+            "session.events.set_subscription.response"
+        }
+        KnownMessage::SubscriptionReleaseRequest(_) => "subscription.release.request",
+        KnownMessage::SubscriptionReleaseResponse(_) => "subscription.release.response",
+        _ => "unknown",
+    }
+}
+
+/// The request id of the later request families, kept apart for the same reason as [`later_type`].
+fn later_request_id(message: &KnownMessage) -> Option<&str> {
+    match message {
+        KnownMessage::FileExplorerRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileWriteRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileEntryCreateRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileEntryRenameRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileEntryDuplicateRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileEntryDeleteRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::DiffSubscribeRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileSubscribeRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileUnsubscribeRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::WorkspaceLabelListRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::SessionEventsSetSubscriptionRequest(request) => {
+            Some(request.request_id.as_str())
+        }
+        KnownMessage::SubscriptionReleaseRequest(request) => Some(request.request_id.as_str()),
+        _ => None,
+    }
 }
 
 impl SessionMessage {
@@ -492,24 +605,7 @@ impl SessionMessage {
                     "unsubscribe_checkout_diff_request"
                 }
                 KnownMessage::CheckoutDiffUpdate(_) => "checkout_diff_update",
-                KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
-                KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
-                KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
-                KnownMessage::FileSubscribeRequest(_) => "fs.file.subscribe.request",
-                KnownMessage::FileSubscribeResponse(_) => "fs.file.subscribe.response",
-                KnownMessage::FileUnsubscribeRequest(_) => "fs.file.unsubscribe.request",
-                KnownMessage::FileUnsubscribeResponse(_) => "fs.file.unsubscribe.response",
-                KnownMessage::FileUpdate(_) => "fs.file.update",
-                KnownMessage::WorkspaceLabelListRequest(_) => "workspace.label.list.request",
-                KnownMessage::WorkspaceLabelListResponse(_) => "workspace.label.list.response",
-                KnownMessage::SessionEventsSetSubscriptionRequest(_) => {
-                    "session.events.set_subscription.request"
-                }
-                KnownMessage::SessionEventsSetSubscriptionResponse(_) => {
-                    "session.events.set_subscription.response"
-                }
-                KnownMessage::SubscriptionReleaseRequest(_) => "subscription.release.request",
-                KnownMessage::SubscriptionReleaseResponse(_) => "subscription.release.response",
+                other => later_type(other),
             },
             Self::Unrecognized(value) => value
                 .get("type")
@@ -611,26 +707,8 @@ impl SessionMessage {
             Self::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
-            Self::Known(KnownMessage::DiffSubscribeRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
-            Self::Known(KnownMessage::FileSubscribeRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
-            Self::Known(KnownMessage::FileUnsubscribeRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
-            Self::Known(KnownMessage::WorkspaceLabelListRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
-            Self::Known(KnownMessage::SessionEventsSetSubscriptionRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
-            Self::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
-                return Some(request.request_id.as_str())
-            }
+            Self::Known(known) => return later_request_id(known),
             Self::Unrecognized(value) => value,
-            Self::Known(_) => return None,
         };
         value.get("requestId").and_then(Value::as_str)
     }

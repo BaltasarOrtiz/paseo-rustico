@@ -9,7 +9,7 @@
 //! somewhere under the anchored directory, which refuses a symlink that leads out.
 
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use paseo_model::workspace::Workspace;
@@ -42,30 +42,50 @@ pub fn version(workspaces: &[Workspace], cwd: &str, path: &str) -> FileVersion {
     }
 }
 
-/// The canonical target inside the workspace, `None` when nothing exists there.
-fn resolve(
-    workspaces: &[Workspace],
-    cwd: &str,
-    path: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
+/// A path proven to stay inside a registered workspace.
+pub(crate) struct Confined {
+    /// The canonical workspace directory the path is relative to.
+    pub root: PathBuf,
+    /// The path as requested, joined to the root: where a new entry would go.
+    pub lexical: PathBuf,
+    /// The canonical target, `None` when nothing exists there.
+    pub real: Option<PathBuf>,
+}
+
+/// Confines `path` to the workspace `cwd` anchors to.
+///
+/// Three refusals, in order: a `cwd` outside every registered workspace, a path that is absolute,
+/// prefixed or climbs (before the filesystem is touched), and an existing target whose canonical path
+/// leaves the workspace, which is how a symlink out is caught.
+pub(crate) fn confine(workspaces: &[Workspace], cwd: &str, path: &str) -> Result<Confined, String> {
     let anchored = anchor(workspaces, cwd).map_err(|error| match error {
         AnchorError::Unregistered { .. } => OUTSIDE.to_string(),
         AnchorError::Unresolved { .. } => error.to_string(),
     })?;
     let relative = Path::new(path);
-    // Lexical first, so a refused path never reaches the filesystem.
     if relative
         .components()
         .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
     {
         return Err(OUTSIDE.to_string());
     }
-    match std::fs::canonicalize(anchored.cwd.join(relative)) {
-        Ok(real) if real.starts_with(&anchored.cwd) => Ok(Some(real)),
-        Ok(_) => Err(OUTSIDE.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
+    let lexical = anchored.cwd.join(relative);
+    let real = match std::fs::canonicalize(&lexical) {
+        Ok(real) if real.starts_with(&anchored.cwd) => Some(real),
+        Ok(_) => return Err(OUTSIDE.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(Confined {
+        root: anchored.cwd,
+        lexical,
+        real,
+    })
+}
+
+/// The canonical target inside the workspace, `None` when nothing exists there.
+fn resolve(workspaces: &[Workspace], cwd: &str, path: &str) -> Result<Option<PathBuf>, String> {
+    Ok(confine(workspaces, cwd, path)?.real)
 }
 
 /// Reads the metadata of a target that already passed confinement.
@@ -82,14 +102,8 @@ fn describe(cwd: &str, path: &str, target: &Path) -> FileVersion {
     if !metadata.is_file() {
         return fail("Requested path is not a file".to_string());
     }
-    let Ok(modified) = metadata.modified() else {
-        return fail("The file has no modification time".to_string());
-    };
-    let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
-        return fail("The file's modification time precedes the epoch".to_string());
-    };
-    let Ok(modified_at) = OffsetDateTime::from(modified).format(&Rfc3339) else {
-        return fail("The file's modification time cannot be formatted".to_string());
+    let Some((modified_at, revision)) = stamp(&metadata) else {
+        return fail("The file's modification time cannot be read".to_string());
     };
     let (kind, mime_type) = classify(target);
     FileVersion::Ready {
@@ -97,10 +111,46 @@ fn describe(cwd: &str, path: &str, target: &Path) -> FileVersion {
         path: path.to_string(),
         size: metadata.len(),
         modified_at,
-        // Upstream prefixes the device and inode; `std` cannot read them without `unsafe`.
-        revision: format!("{}:{}", metadata.len(), since_epoch.as_nanos()),
+        revision,
         kind,
         mime_type,
+    }
+}
+
+/// A file's modification time (RFC-3339 UTC) and its revision, which changes whenever its size or
+/// timestamp does. Upstream prefixes the device and inode; `std` cannot read them without `unsafe`.
+pub(crate) fn stamp(metadata: &std::fs::Metadata) -> Option<(String, String)> {
+    let modified = metadata.modified().ok()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    let modified_at = OffsetDateTime::from(modified).format(&Rfc3339).ok()?;
+    Some((
+        modified_at,
+        format!("{}:{}", metadata.len(), since_epoch.as_nanos()),
+    ))
+}
+
+/// The media type a text file's extension implies.
+pub(crate) fn text_mime(extension: &str) -> &'static str {
+    match extension {
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        _ => "text/plain",
+    }
+}
+
+/// The media type of a picture, `None` for any other extension.
+pub(crate) fn image_mime(extension: &str) -> Option<&'static str> {
+    match extension {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
     }
 }
 
@@ -110,15 +160,7 @@ fn classify(target: &Path) -> (FileKind, String) {
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let image = match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        "ico" => Some("image/x-icon"),
-        _ => None,
-    };
+    let image = image_mime(&extension);
     if let Some(mime) = image {
         return (FileKind::Image, mime.to_string());
     }
@@ -129,13 +171,6 @@ fn classify(target: &Path) -> (FileKind, String) {
     if sniffed && head.contains(&0) {
         return (FileKind::Binary, "application/octet-stream".to_string());
     }
-    let mime = match extension.as_str() {
-        "json" => "application/json",
-        "md" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        _ => "text/plain",
-    };
+    let mime = text_mime(&extension);
     (FileKind::Text, mime.to_string())
 }

@@ -1722,3 +1722,49 @@ Advisories:
 branch against its merge base with `main` reached `ready` through the real client's `observeDiff`, with resolved
 commit ids and a host-named id; an unknown ref arrived as an error state with `REF_NOT_FOUND`; releasing every
 subscription left the connection intact. The earlier probes still pass.
+
+### M15 The file explorer and file edits (`odd/tasks/client-parity-m15-file-explorer.md`)
+
+`file_explorer_request`, `fs.file.write.request` and the four `fs.entry.*` requests are served: the app can
+browse a workspace, read a file, edit it and manage entries. 406 tests green (387 before, 15 new in
+`tests/file_explorer.rs` and the rest in `paseo-proto`).
+
+- **Confinement is M12's, shared.** `files::confine` anchors the `cwd` to a registered workspace, refuses an
+  absolute, prefixed or climbing path before the filesystem is touched, and refuses an existing target whose
+  canonical path leaves the workspace. Every refusal is upstream's `Access outside of workspace is not allowed`,
+  in the answer's own `error`, never an `rpc_error`.
+- **A deliberate tightening: `.git` is read-only here.** Write, create, rename, duplicate and delete refuse any
+  path in `.git`. Every git command this daemon runs is read-only, and an explorer that could delete the
+  repository would undo that from the side. Listing and reading `.git` stay allowed. Upstream has no such guard.
+- **List** answers entries with workspace-relative `/`-separated paths (`.` for the root), newest first; a
+  dangling link, an unreadable entry or a link that leaves the workspace is skipped, not an error.
+- **Read** is always inline: text as UTF-8, a picture as base64, anything else as `encoding: none` with no
+  content. A file over 8 MiB, or over the request's `maxBytes`, is `File is too large to display`.
+  `acceptBinary` is accepted and not acted on, because the file-transfer frames (`0x10`-`0x12`) are not served.
+- **Write** needs an existing file and never creates one. The expectation is the caller's `expectedRevision`
+  when sent, else `expectedModifiedAt`; a mismatch is a `conflict` carrying the current version, a file that is
+  gone is a `conflict` carrying a `missing` one. The content goes to a temporary file in the same directory
+  and is renamed over the target after the expectation is checked a second time, keeping the permissions.
+  1 MiB cap; a UTF-8 write into a binary file is refused.
+- **Entries.** `create` trims and validates the name and refuses one that exists; `rename` stays in the same
+  directory; `duplicate` copies beside the source as `<name> copy<ext>`, `copy 2` and so on, and refuses a folder
+  that holds a symbolic link; `delete` removes a link, never its target. The workspace root can be neither
+  renamed, duplicated nor deleted.
+- **Divergence: no `git mv`.** Upstream renames a tracked file with `git mv`. This daemon runs no mutating git,
+  so a rename happens on disk and git sees a deletion plus an untracked file until the user stages them.
+- `base64` became a direct dependency of the daemon (already in the lockfile at 0.22.1).
+
+Advisories:
+
+1. `file_download_token_request` and `file.upload.request` are not served: they need an HTTP endpoint with tokens.
+2. The file-transfer binary frames are not served, so a large file cannot be read and `acceptBinary` is ignored.
+3. `project_icon_request` and `project.icon.get.request` are not served.
+4. A rename can leave git showing a deletion and an untracked file (see the divergence above).
+5. The `revision` is `<size>:<mtime>`, so two writes of the same size inside one timestamp tick look identical.
+6. Deleting a directory is `remove_dir_all`: irreversible, bounded only by the confinement and the `.git` guard.
+
+#### Probe evidence
+
+`parity-probe-explorer.mjs` passed against a daemon with the fake `claude`, everything under `target/` so the
+checkout stayed clean: create, the refusal of an existing name, list, read, write, a stale write as a conflict,
+rename, duplicate, the refusal of a delete outside the workspace and of a delete of `.git`, and the cleanup.

@@ -86,7 +86,8 @@ S8. Merge and merge-from-base.
     anchored root. `git checkout <base>`, then `git merge <current>` (or `git merge --squash <current>` plus
     `git commit -m "Squash merge <current> into <base>"`), and restore the original branch in a finally block
     when the operation ran in the same checkout. A conflict is detected from `diff --name-only
-    --diff-filter=U`, `ls-files -u`, `status --porcelain`, or git's `CONFLICT|Automatic merge failed` text;
+    --diff-filter=U`, `status --porcelain`, or git's `CONFLICT|Automatic merge failed` text (`ls-files` is
+    not in the read whitelist and is not added);
     `git merge --abort` runs, then `MERGE_CONFLICT`. If the base's worktree path does not anchor to a
     registered workspace, refuse `NOT_ALLOWED` and run nothing.
     merge-from-base: same clean check (message `Working directory has uncommitted changes.`), resolve the base

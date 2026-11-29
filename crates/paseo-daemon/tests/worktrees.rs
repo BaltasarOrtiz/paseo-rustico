@@ -485,6 +485,90 @@ async fn the_worktree_scope_archives_every_record_at_the_path() {
     assert!(removed.contains(&json!("wks_b")), "removed = {removed:?}");
 }
 
+// ------------------------------------------------------- archive audience (S5)
+
+/// An archive reaches every connected socket, not only the one that asked.
+///
+/// The harness offers no owned-socket helper, so both sockets here are legacy: a legacy socket hears
+/// every push, which is the audience this asserts. An owned socket hears only a type it registered,
+/// through the existing subscription path, which this test does not invent.
+#[tokio::test]
+async fn an_archive_is_announced_to_every_connected_socket() {
+    let (_repo, path, home) = repo_with_record("wt-archive-audience", "wks_gone");
+    let harness = Harness::start_in(home, None).await;
+    let mut asker = harness.connect().await;
+    handshake(&mut asker).await;
+    let mut other = harness.connect().await;
+    handshake(&mut other).await;
+
+    let answer = archive(
+        &mut asker,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-10",
+                "worktreePath": path.to_string_lossy(), "scope": "workspace" }),
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+    assert!(!path.exists(), "the directory is gone");
+
+    // The asking socket keeps its own after-answer notice.
+    let mine = asker.next_json().await;
+    assert_eq!(mine["message"]["type"], "workspace_update", "got {mine}");
+    assert_eq!(mine["message"]["payload"]["kind"], "remove");
+    assert_eq!(mine["message"]["payload"]["id"], "wks_gone");
+
+    // And a socket that never asked hears it too.
+    let theirs = other.next_json().await;
+    assert_eq!(
+        theirs["message"]["type"], "workspace_update",
+        "the other socket got {theirs}"
+    );
+    assert_eq!(theirs["message"]["payload"]["kind"], "remove");
+    assert_eq!(theirs["message"]["payload"]["id"], "wks_gone");
+}
+
+// ------------------------------------------------------- prune (S6)
+
+#[tokio::test]
+async fn archiving_a_worktree_prunes_the_records_of_deleted_ones() {
+    let (repo, _path, home) = repo_with_record("wt-prune-records", "wks_prune");
+    // A second worktree whose directory disappears behind git's back.
+    let gone = repo.root().join(".worktrees").join("wt-gone");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "wt-gone",
+        gone.to_str().unwrap(),
+        "HEAD",
+    ]);
+    std::fs::remove_dir_all(&gone).expect("delete the worktree directory");
+    let before = repo.git(&["worktree", "list", "--porcelain"]);
+    assert!(before.contains("wt-gone"), "still registered: {before}");
+
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+    let archived = repo.root().join(".worktrees").join("wt-archive");
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-12",
+                "worktreePath": archived.to_string_lossy(), "scope": "workspace" }),
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+
+    let after = repo.git(&["worktree", "list", "--porcelain"]);
+    assert!(
+        !after.contains("wt-gone"),
+        "the deleted worktree was pruned: {after}"
+    );
+    assert!(
+        !after.contains("refs/heads/wt-archive"),
+        "the archived worktree is gone: {after}"
+    );
+}
+
 #[tokio::test]
 async fn a_directory_that_is_not_a_paseo_worktree_is_refused() {
     let repo = Repo::new("wt-archive-refused");
@@ -564,7 +648,15 @@ async fn a_second_record_keeps_the_directory_until_it_is_archived_too() {
     .await;
     assert_eq!(first["success"], true, "answer = {first}");
     assert!(path.exists(), "a live record still uses it");
-    let _ = ws.next_json().await;
+    // The asker hears its own notice and the broadcast copy of it, so drain both (S11.5).
+    for _ in 0..2 {
+        let notice = ws.next_json().await;
+        assert_eq!(
+            notice["message"]["payload"]["kind"], "remove",
+            "got {notice}"
+        );
+        assert_eq!(notice["message"]["payload"]["id"], "wks_first");
+    }
 
     let second = archive(
         &mut ws,

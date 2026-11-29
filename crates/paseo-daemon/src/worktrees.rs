@@ -469,7 +469,12 @@ async fn run_archive(
             .await
             .map_err(|error| unknown(error.to_string()))?;
         for id in &chosen {
-            notices.push(remove_update(id));
+            let update = remove_update(id);
+            // Every connected socket learns the workspace is gone, not only the asker. The asker
+            // also receives the notice below, so it may see the same remove twice; a remove is
+            // idempotent by id (S11.5). Create, update and switch stay asker-only.
+            let _ = state.push_events.send(update.clone());
+            notices.push(update);
         }
     }
     let agents = archived_agents(state, &chosen).await;
@@ -666,16 +671,22 @@ async fn archive_registry(state: &Arc<DaemonState>, ids: &[String]) -> std::io::
     Ok(())
 }
 
-/// Removes the directory: git first, then a recursive delete only inside `.worktrees`.
+/// Removes the directory: git first, then a recursive delete only inside `.worktrees`, and then
+/// drops the records of worktrees whose directory is already gone.
+///
+/// The prune runs in the main repository, never in the worktree being deleted, and only after a
+/// removal succeeded. It is best effort: a failure leaves working records alone and is swallowed.
 async fn remove_directory(repo_root: &str, path: &str) {
     let root = PathBuf::from(repo_root);
     let target = PathBuf::from(path);
     let git = Git::new();
-    if git.worktree_remove(&root, &target).await.is_ok() {
-        return;
-    }
-    if safe_to_remove(&root, &target) {
-        let _ = std::fs::remove_dir_all(&target);
+    let removed = if git.worktree_remove(&root, &target).await.is_ok() {
+        true
+    } else {
+        safe_to_remove(&root, &target) && std::fs::remove_dir_all(&target).is_ok()
+    };
+    if removed {
+        let _ = git.worktree_prune(&root).await;
     }
 }
 

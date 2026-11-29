@@ -182,6 +182,20 @@ impl Git {
         Ok(text.trim().to_string())
     }
 
+    /// `git rev-parse --git-dir`: the directory git keeps this checkout's state in.
+    ///
+    /// git answers `.git` at the top of a normal checkout and an absolute path in a linked
+    /// worktree, so a relative answer is joined to `root` and an absolute one is kept as it is.
+    pub async fn rev_parse_git_dir(&self, root: &Path) -> Result<PathBuf, GitError> {
+        let text = self.run(root, &["rev-parse", "--git-dir"]).await?;
+        let printed = PathBuf::from(text.trim());
+        Ok(if printed.is_absolute() {
+            printed
+        } else {
+            root.join(printed)
+        })
+    }
+
     /// `git rev-parse --abbrev-ref HEAD`: the branch, `None` on a detached head.
     pub async fn current_branch(&self, root: &Path) -> Result<Option<String>, GitError> {
         let text = self
@@ -364,6 +378,28 @@ impl Git {
         }
     }
 
+    /// What `branch` tracks, read without reading the config directly.
+    ///
+    /// Only the upstream is read: a configured `remote.<name>.push` refspec is deliberately not
+    /// resolved here, because this daemon pushes the branch under its own name to its upstream.
+    /// The caller has already refused a branch git could read as an option: this repeats the rule
+    /// because the output is only useful for a branch that exists and can never reach git as a flag.
+    pub async fn tracking(&self, root: &Path, branch: &str) -> Result<Tracking, GitError> {
+        if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_whitespace) {
+            return Err(GitError::Forbidden {
+                subcommand: format!("for-each-ref refs/heads/{branch}"),
+            });
+        }
+        let reference = format!("refs/heads/{branch}");
+        // `%00` is git's own escape for a NUL byte, so the two fields stay separable whatever a
+        // remote or a branch is named.
+        let format = "--format=%(upstream:remotename)%00%(upstream:short)";
+        let text = self
+            .run(root, &["for-each-ref", format, &reference])
+            .await?;
+        Ok(parse_tracking(&text))
+    }
+
     /// How the checked-out branch relates to `@{upstream}`, `None` when it tracks nothing.
     pub async fn ahead_behind(&self, root: &Path) -> Result<Option<AheadBehind>, GitError> {
         let text = match self
@@ -485,6 +521,13 @@ impl Git {
     /// `git merge --abort`: put a conflicted merge back the way it was.
     pub async fn merge_abort(&self, root: &Path) -> Result<(), GitError> {
         self.run_write(root, &["merge", "--abort"])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git rebase --abort`: put a conflicted rebase back the way it was.
+    pub async fn rebase_abort(&self, root: &Path) -> Result<(), GitError> {
+        self.run_write(root, &["rebase", "--abort"])
             .await
             .map(|_| ())
     }
@@ -739,7 +782,7 @@ pub fn argv_write(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError>
 /// the list cannot be widened by accident.
 fn write_allowed(args: &[&str]) -> bool {
     match args {
-        ["add", "-A"] | ["merge", "--abort"] | ["pull"] => true,
+        ["add", "-A"] | ["merge" | "rebase", "--abort"] | ["pull"] => true,
         ["commit", "-m", message] => commit_message(message),
         ["checkout" | "merge", reference] | ["merge", "--squash", reference] => ref_name(reference),
         ["checkout", "-b", branch, "--track", remote_ref] => {
@@ -896,6 +939,18 @@ pub struct BranchRef {
     pub committer_date: i64,
 }
 
+/// What a branch tracks, from one `for-each-ref`.
+///
+/// Both fields are empty when git has no answer, which is how a branch with no upstream reads: the
+/// caller decides what that means instead of guessing here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tracking {
+    /// The remote the upstream lives on, empty when the branch tracks nothing.
+    pub upstream_remote: String,
+    /// The upstream as `<remote>/<branch>`, empty when the branch tracks nothing.
+    pub upstream_ref: String,
+}
+
 /// The new path a `--numstat` row names: `a => b` and `dir/{a => b}/f` both name where a rename ended.
 fn numstat_path(path: &str) -> String {
     if let (Some(open), Some(close)) = (path.find('{'), path.find('}')) {
@@ -1005,6 +1060,17 @@ fn parse_worktrees(text: &str) -> Vec<ListedWorktree> {
             })
         })
         .collect()
+}
+
+/// Splits the first `for-each-ref` line into the two tracking fields, in format order.
+fn parse_tracking(text: &str) -> Tracking {
+    let line = text.lines().next().unwrap_or_default();
+    let mut fields = line.split('\0');
+    let mut field = || fields.next().unwrap_or_default().to_string();
+    Tracking {
+        upstream_remote: field(),
+        upstream_ref: field(),
+    }
 }
 
 /// A requested `cwd` proven to be a registered workspace directory.
@@ -1518,6 +1584,7 @@ mod tests {
                 vec!["merge", "--squash", "main"],
             ),
             (vec!["merge", "--abort"], vec!["merge", "--abort"]),
+            (vec!["rebase", "--abort"], vec!["rebase", "--abort"]),
             (vec!["pull"], vec!["pull"]),
             (
                 vec!["push", "origin", "HEAD:refs/heads/main"],
@@ -1703,6 +1770,20 @@ mod tests {
                 .any(|(name, _)| *name == "GIT_ASKPASS" || *name == "SSH_ASKPASS"),
             "the askpass helpers must be cleared, not set: {WRITE_ENV:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn tracking_refuses_a_branch_git_could_read_as_an_option() {
+        let git = Git::default();
+        for bad in ["", "-x", "a b", "a\tb"] {
+            assert!(
+                matches!(
+                    git.tracking(Path::new("H:/ws"), bad).await,
+                    Err(GitError::Forbidden { .. })
+                ),
+                "{bad:?} must not be run"
+            );
+        }
     }
 
     #[tokio::test]

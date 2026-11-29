@@ -1,4 +1,5 @@
-//! The git writes that change the checked-out tree: commit, switch branch, discard changes.
+//! The git writes that change the checked-out tree: commit, switch branch, discard changes, pull
+//! and push.
 //!
 //! Each request is anchored to a registered workspace first ([`crate::git::anchor`]), then its git
 //! command runs under [`DaemonState::git_write`], so two tree writes never race on one work tree.
@@ -13,8 +14,10 @@ use paseo_proto::checkout::{CheckoutError, CheckoutErrorCode};
 use paseo_proto::checkout_write::{
     BranchSource, CheckoutCommitRequest, CheckoutCommitResponse, CheckoutCommitResponsePayload,
     CheckoutDiscardChangesRequest, CheckoutDiscardChangesResponse,
-    CheckoutDiscardChangesResponsePayload, CheckoutSwitchBranchRequest,
-    CheckoutSwitchBranchResponse, CheckoutSwitchBranchResponsePayload,
+    CheckoutDiscardChangesResponsePayload, CheckoutPullRequest, CheckoutPullResponse,
+    CheckoutPullResponsePayload, CheckoutPushRequest, CheckoutPushResponse,
+    CheckoutPushResponsePayload, CheckoutSwitchBranchRequest, CheckoutSwitchBranchResponse,
+    CheckoutSwitchBranchResponsePayload,
 };
 use paseo_proto::project::ProjectDescriptor;
 use paseo_proto::session::{KnownMessage, SessionMessage};
@@ -22,7 +25,7 @@ use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdate, WorkspaceUpd
 
 use crate::checkout::{failed, unknown};
 use crate::checkout_history::safe_ref;
-use crate::git::{anchor, Anchor, Git, GitError};
+use crate::git::{anchor, Anchor, Git, GitError, Tracking};
 use crate::state::DaemonState;
 
 /// The message a commit gets when the request names none.
@@ -34,6 +37,12 @@ const DIRTY_TREE: &str =
     "Working directory has uncommitted changes. Commit or stash before switching branches.";
 /// The directory git keeps its own state in, which no discarded path may name.
 const GIT_DIR: &str = ".git";
+/// Why a pull cannot name the branch it would fast-forward.
+const PULL_NO_BRANCH: &str = "Unable to determine current branch for pull";
+/// Why a push cannot name the branch it would publish.
+const PUSH_NO_BRANCH: &str = "Unable to determine current branch for push";
+/// Why a push has nowhere to go.
+const NO_ORIGIN: &str = "Remote 'origin' is not configured.";
 
 /// What a git write answered, and the notices it earned.
 pub struct Outcome {
@@ -43,7 +52,7 @@ pub struct Outcome {
     pub notices: Vec<SessionMessage>,
 }
 
-/// Answers the three tree writes this module serves, or `None` when the message is not one.
+/// Answers the five tree writes this module serves, or `None` when the message is not one.
 pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<Outcome> {
     match message {
         SessionMessage::Known(KnownMessage::CheckoutCommitRequest(request)) => {
@@ -54,6 +63,12 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
         }
         SessionMessage::Known(KnownMessage::CheckoutDiscardChangesRequest(request)) => {
             Some(discard(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::CheckoutPullRequest(request)) => {
+            Some(pull(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::CheckoutPushRequest(request)) => {
+            Some(push(state, request).await)
         }
         _ => None,
     }
@@ -387,4 +402,171 @@ fn classified(status: &str) -> (Vec<&str>, Vec<&str>) {
         }
     }
     (tracked, untracked)
+}
+
+// ------------------------------------------------------------------ pull
+
+/// Answers one `checkout_pull_request`.
+async fn pull(state: &DaemonState, request: &CheckoutPullRequest) -> Outcome {
+    let outcome = pull_upstream(state, request).await;
+    let payload = CheckoutPullResponsePayload {
+        cwd: request.cwd.clone(),
+        success: outcome.is_ok(),
+        error: outcome.err(),
+        request_id: request.request_id.clone(),
+    };
+    Outcome {
+        answer: SessionMessage::Known(KnownMessage::CheckoutPullResponse(CheckoutPullResponse {
+            payload,
+        })),
+        notices: Vec::new(),
+    }
+}
+
+/// Anchors the request, then pulls under the tree lock.
+async fn pull_upstream(
+    state: &DaemonState,
+    request: &CheckoutPullRequest,
+) -> Result<(), CheckoutError> {
+    let anchor = anchored(state, &request.cwd).await?;
+    let serial = state.git_write.lock().await;
+    let outcome = run_pull(&Git::new(), &anchor.cwd).await;
+    drop(serial);
+    outcome
+}
+
+/// Refuses a detached head, then pulls; a failed pull is put back before it is reported.
+async fn run_pull(git: &Git, root: &Path) -> Result<(), CheckoutError> {
+    branch_of(git, root, PULL_NO_BRANCH).await?;
+    match git.pull(root).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A conflicted pull is never left half applied, and it is never a merge conflict.
+            revert(git, root).await;
+            Err(failed(git, root, error).await)
+        }
+    }
+}
+
+/// Puts back whatever a failed pull left half applied: the merge, or the rebase.
+///
+/// The git directory is asked for rather than assumed: a linked worktree's `.git` is a file that
+/// only points at the real one. When that read fails the checkout's own `.git` is used instead, so
+/// the abort is never skipped. The abort's own failure is not the answer; the pull's error is.
+async fn revert(git: &Git, root: &Path) {
+    let git_dir = git
+        .rev_parse_git_dir(root)
+        .await
+        .unwrap_or_else(|_| root.join(GIT_DIR));
+    if git_dir.join("MERGE_HEAD").exists() {
+        let _ = git.merge_abort(root).await;
+    } else if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        let _ = git.rebase_abort(root).await;
+    }
+}
+
+// ------------------------------------------------------------------ push
+
+/// Answers one `checkout_push_request`.
+async fn push(state: &DaemonState, request: &CheckoutPushRequest) -> Outcome {
+    let outcome = push_branch(state, request).await;
+    let payload = CheckoutPushResponsePayload {
+        cwd: request.cwd.clone(),
+        success: outcome.is_ok(),
+        error: outcome.err(),
+        request_id: request.request_id.clone(),
+    };
+    Outcome {
+        answer: SessionMessage::Known(KnownMessage::CheckoutPushResponse(CheckoutPushResponse {
+            payload,
+        })),
+        notices: Vec::new(),
+    }
+}
+
+/// Anchors the request, then pushes under the tree lock.
+async fn push_branch(
+    state: &DaemonState,
+    request: &CheckoutPushRequest,
+) -> Result<(), CheckoutError> {
+    let anchor = anchored(state, &request.cwd).await?;
+    let serial = state.git_write.lock().await;
+    let outcome = run_push(&Git::new(), &anchor.cwd).await;
+    drop(serial);
+    outcome
+}
+
+/// Refuses a detached head, resolves where the branch goes, and sends it there.
+async fn run_push(git: &Git, root: &Path) -> Result<(), CheckoutError> {
+    let branch = branch_of(git, root, PUSH_NO_BRANCH).await?;
+    let args = push_target(git, root, &branch).await?;
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    tried(git, root, Box::pin(git.push(root, &words))).await
+}
+
+/// The arguments after `push`, resolved in upstream's order.
+///
+/// The branch's upstream first, then the first publish to `origin`. A custom
+/// `remote.<name>.push` refspec is not honoured: this daemon pushes the branch under its own name
+/// to its upstream, which is what the client's push means.
+async fn push_target(git: &Git, root: &Path, branch: &str) -> Result<Vec<String>, CheckoutError> {
+    let tracking = tried(git, root, Box::pin(git.tracking(root, branch))).await?;
+    let origin = tried(git, root, Box::pin(git.remote_url(root, "origin")))
+        .await?
+        .is_some();
+    if let Some(head) = upstream_head(&tracking) {
+        if origin || head == branch {
+            return refspec(&tracking.upstream_remote, head);
+        }
+        return Err(unknown(format!(
+            "Push did not send '{branch}' to '{}/{}' because the branch names differ. Push it from a terminal instead.",
+            tracking.upstream_remote, head
+        )));
+    }
+    if origin {
+        return publish(branch);
+    }
+    Err(unknown(NO_ORIGIN))
+}
+
+/// The remote branch the upstream names, `None` when it is on some other remote.
+fn upstream_head(tracking: &Tracking) -> Option<&str> {
+    let remote = tracking.upstream_remote.as_str();
+    if remote.is_empty() {
+        return None;
+    }
+    let rest = tracking.upstream_ref.strip_prefix(remote)?;
+    let head = rest.strip_prefix('/')?;
+    (!head.is_empty()).then_some(head)
+}
+
+/// The push arguments that send `HEAD` to `refs/heads/<head>` on `remote`, tracking it.
+fn refspec(remote: &str, head: &str) -> Result<Vec<String>, CheckoutError> {
+    let remote = checked(remote, "remote")?;
+    let head = checked(head, "branch")?;
+    Ok(vec![
+        "-u".to_string(),
+        remote,
+        format!("HEAD:refs/heads/{head}"),
+    ])
+}
+
+/// The push arguments of a first publish: the branch goes to `origin` and starts tracking it.
+fn publish(branch: &str) -> Result<Vec<String>, CheckoutError> {
+    let branch = checked(branch, "branch")?;
+    Ok(vec!["-u".to_string(), "origin".to_string(), branch])
+}
+
+/// A remote or branch name git may read as a name and never as an option.
+fn checked(value: &str, what: &str) -> Result<String, CheckoutError> {
+    safe_ref(value, what).map_err(unknown)?;
+    Ok(value.to_string())
+}
+
+/// The branch a pull or push acts on, refusing a detached head the way upstream does.
+async fn branch_of(git: &Git, root: &Path, missing: &str) -> Result<String, CheckoutError> {
+    match tried(git, root, Box::pin(git.current_branch(root))).await? {
+        Some(branch) if branch != "HEAD" => Ok(branch),
+        _ => Err(unknown(missing)),
+    }
 }

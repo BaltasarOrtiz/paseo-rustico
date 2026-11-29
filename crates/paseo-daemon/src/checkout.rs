@@ -207,7 +207,7 @@ fn ref_not_found(base: &str) -> CheckoutError {
 ///
 /// Only one of its answers has a name of its own, and it is asked for rather than read out of the
 /// message: whether there is a repository at all is a question git answers with an exit code.
-async fn failed(git: &Git, cwd: &Path, error: GitError) -> CheckoutError {
+pub(crate) async fn failed(git: &Git, cwd: &Path, error: GitError) -> CheckoutError {
     if let GitError::Failed { stderr, .. } = &error {
         if matches!(
             git.rev_parse_toplevel(cwd).await,
@@ -223,7 +223,7 @@ async fn failed(git: &Git, cwd: &Path, error: GitError) -> CheckoutError {
 }
 
 /// The payload error for anything that is not one of the named codes.
-fn unknown(reason: impl std::fmt::Display) -> CheckoutError {
+pub(crate) fn unknown(reason: impl std::fmt::Display) -> CheckoutError {
     CheckoutError {
         code: CheckoutErrorCode::Unknown,
         message: reason.to_string(),

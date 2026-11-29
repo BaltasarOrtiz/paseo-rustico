@@ -87,7 +87,7 @@ pub(crate) async fn git_error(git: &Git, root: &Path, error: GitError) -> Checko
 
 /// A ref or commit id that may be handed to git as an argument: never an option, never a range, never
 /// whitespace. Upstream's `assertSafeGitRef` makes the same refusal.
-fn safe_ref(value: &str, what: &str) -> Result<(), String> {
+pub(crate) fn safe_ref(value: &str, what: &str) -> Result<(), String> {
     if value.is_empty()
         || value.starts_with('-')
         || value.contains("..")

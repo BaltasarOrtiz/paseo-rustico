@@ -133,6 +133,13 @@ L6 (2026-11-29): T24.3 RED observed with the archive arm disabled: the archive t
     bound to a variable first. (2) Ownership demanded a resolvable repository root before refusing a directory,
     so a plain checkout answered `UNKNOWN` instead of `NOT_ALLOWED`; the root is now optional and only removal
     needs it.
+L7 (2026-11-29): `parity-probe-worktrees.mjs` against the real client with the fake `claude`: all 11 checks
+    passed — the empty list, a created worktree, a repeated slug taking `-1` and branch `-2`, both listed, one
+    archived by id, the other by path with `scope: worktree`, the list empty again, and a plain checkout refused
+    with `NOT_ALLOWED`. The probe removed both directories and pruned; the branches it cut were deleted by hand
+    (an archive leaves them, as upstream does). Section M18 was added to guideline 33, whose file also had
+    invalid UTF-8 from an earlier session's append (three em dashes, an en dash and two ellipses); the bytes were
+    repaired while appending so the document is editable again.
 Risk: item 1 (the persisted workspace registry is written and directories are deleted), item 3 (six new messages
 are contract, including `workspace_update`, which M13 recorded as never pushed) and item 5 (git gains its first
 mutating verbs, `worktree add` and `worktree remove`).

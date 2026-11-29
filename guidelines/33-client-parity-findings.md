@@ -1647,8 +1647,8 @@ real client against until the fifth claims the flag (see the finding below).
 #### The finding that cost a regression
 
 The real client sends `owned_subscriptions: true` in every hello, but enters owned mode only when the server
-also claims the flag. Slices 1�4 decided "owned" from the capability alone, so a real client was owned for the
-daemon and legacy for itself: the daemon named `sub-�`, the client waited for its own `legacy:�`, and the
+also claims the flag. Slices 1–4 decided "owned" from the capability alone, so a real client was owned for the
+daemon and legacy for itself: the daemon named `sub-…`, the client waited for its own `legacy:…`, and the
 pushes were dropped without an error. No integration test could see it, because those tests send the
 capability to a daemon they know is owned. A baseline run of an old probe did (`fs.file.update` never
 arrived), which is the second time a probe against the real client has paid for itself. Claiming the flag
@@ -1660,7 +1660,7 @@ Advisories:
 1. directorySync (`generation`, `seq`, `sync`) is not served: every field is optional for the app, and
    omitting them costs a full snapshot on every connect.
 2. `workspace_update` is never pushed, so an owned workspace subscription is named and released but has
-   nothing to deliver.
+   nothing to deliver. (Superseded by M18, which pushes it for the worktree lifecycle.)
 3. `notifications: true` on an events subscription is accepted and ignored; `shouldNotify` stays `true`.
 4. An owned socket drops any broadcast no events subscription named, including ones this daemon may add later.
 5. The timeline response does not sort or dedupe `agentIds`, as upstream does.
@@ -1823,7 +1823,7 @@ commits, one per slice.
   `cwd is required`; every refusal is the payload's own `error`, never an `rpc_error`.
 - **The HTTP route.** `GET /api/files/download?token=...` on the daemon's own listener. Missing or blank token is
   `400 {"error":"Missing download token"}`; unknown, expired or already spent is `403 {"error":"Invalid or
-  expired token"}` â€” the token is **removed before its expiry is checked**, so a replay never works even when
+  expired token"}` — the token is **removed before its expiry is checked**, so a replay never works even when
   the first spend was late. A target that is gone or is no longer a file is `404 {"error":"File not found"}`.
   Success streams the file with `Content-Type` from the token, an RFC 6266 `Content-Disposition: attachment`
   (`filename*=UTF-8''...` whenever the name is not plain ASCII or holds a percent escape, so a browser cannot be
@@ -1845,9 +1845,9 @@ commits, one per slice.
   so does a disconnect, because the pending record deletes what it wrote on the way out. A name is reduced to
   its last path component first (so `../x` and `C:\y` are `x` and `y`), then control and reserved characters
   become `_`, then it is cut to 255 bytes keeping its extension. A successful answer carries the absolute path.
-- **The project icon.** `project_icon_request` searches upstream's pattern list in its order â€” the priority
+- **The project icon.** `project_icon_request` searches upstream's pattern list in its order — the priority
   directories (`public`, `static`, `priv/static`, `assets`, `images`, `img`), then `packages/*`/`apps/*`
-  packages, then the root â€” skipping upstream's ignored directories, and answers base64 `{data, mimeType}` or
+  packages, then the root — skipping upstream's ignored directories, and answers base64 `{data, mimeType}` or
   `null`. Over 32 KiB is `null`; an image that is not square is `null` (PNG, JPEG, GIF and WEBP are measured,
   ICO and SVG are trusted as upstream does). The mime comes from the magic bytes first, the extension second,
   and an ICO's largest PNG frame is served as `image/png`. Two tightenings: the `cwd` must anchor to a
@@ -1878,3 +1878,64 @@ bytes over HTTP with their media type and disposition, the token spent on a repl
 refused (`400`), a 600 KiB read arriving through the real client's `readFile` as bytes, a read over
 `maxBytes` refused, a 13-byte upload stored and its path readable, and the workspace's `public/favicon.svg`
 served as `image/svg+xml`.
+
+### M18 The worktree lifecycle (`odd/tasks/client-parity-m18-worktrees.md`)
+
+The app can list the worktrees this daemon created, create one from the current branch and archive it, with the
+workspace record and the sidebar kept in step. This is the daemon's first mutating git: two verbs, both confined
+to `<repoRoot>/.worktrees/`. 488 tests green (470 before), three commits.
+
+- **List.** `paseo_worktree_list_request` anchors `repoRoot` else `cwd`, runs `git worktree list --porcelain` and
+  keeps the entries under `<repoRoot>/.worktrees/`, with the directory's creation time as `createdAt`. A request
+  naming neither is `UNKNOWN` `cwd or repoRoot is required`; a directory outside every workspace is
+  `NOT_ALLOWED`. A linked worktree's own root resolves back to its main repository, so asking from inside a
+  worktree lists the repository's set.
+- **Create.** Only `action: "branch-off"` is served; `action: "checkout"`, a `checkoutSource` or a
+  `githubPrNumber` is refused with `errorCode: "unknown"` and a message, before git runs. The slug is upstream's
+  kebab-case (cut to 50 at a hyphen boundary) and is validated with upstream's five messages verbatim. The path
+  is `<repoRoot>/.worktrees/<slug>`, then `<slug>-1`, `-2`; the branch is the slug, then `<slug>-2` when a local
+  branch already holds it, so a repeated name is never refused. The base is `refName` when it is a safe ref, else
+  `HEAD`. One command: `git worktree add -b <branch> <path> <base>`.
+- **The record.** Appended to `<home>/projects/workspaces.json` atomically under a new `workspace_write` lock, with
+  `wks_<16 hex>` as the id, the request's project or the one whose root holds the repository, and `kind:
+  worktree`, `cwd`/`worktreeRoot` the new path, `branch`, `baseBranch`, `mainRepoRoot` and
+  `isPaseoOwnedWorktree: true`. A record that cannot be written removes the worktree it was written for.
+- **The push.** `workspace_update` is served at last — M13 recorded that it never was. An upsert follows the
+  create answer and a remove follows each archived workspace. The socket sends them from a `notices` queue right
+  after the answer, so the descriptor always arrives first.
+- **Archive.** The target resolves from `worktreePath`, else `workspaceId`, else `repoRoot` + `branchName` through
+  the worktree list. Ownership is a `.worktrees` path component plus a workspace record marked Paseo-owned;
+  `scope: "worktree"` refuses anything else with `NOT_ALLOWED` `Worktree is not a Paseo-owned worktree`.
+  `scope: "workspace"` archives one record; `scope: "worktree"` archives every active record at the path. Each
+  archived record gets `archivedAt`, its agents are archived too (a running turn is cancelled first) and reported
+  in `removedAgents`. The directory goes when the scope says worktree, or when the archived record was its last
+  active reference: `git worktree remove --force`, with a recursive delete only as a fallback and only when the
+  path canonicalizes to a strict child of `<repoRoot>/.worktrees`.
+- **The adapter.** `worktree add` is allowed only as `add -b <branch> <path> <base>` and `worktree remove` only as
+  `remove [--force] <path>`. Every other verb and every other flag stays refused by `argv`, and the unit test
+  pins each shape. No other git command was added.
+
+Advisories:
+
+1. No setup commands run: `setupTerminalId` is null and `setupSkippedReason` is absent. `firstAgentContext`,
+   `attachments` and `nameContext` are accepted and ignored, so no first agent starts and no branch is auto-named.
+2. Checking out a change request (`action: "checkout"`, `checkoutSource`, `githubPrNumber`) is not served.
+3. The worktrees root is fixed at `<repo>/.worktrees`; upstream's configurable root and plugin worktree managers
+   are not served.
+4. Archiving removes the directory but never the branch, as upstream does; the branch is there to be merged.
+5. Ownership needs the `.worktrees` component and a marked record; upstream also writes and checks a marker in
+   the worktree's git admin dir for plugin-chosen paths.
+6. `workspace_update` is sent only to the socket that asked, as upstream's `emit` does. It carries no
+   `subscriptionId`, and a remove carries no `emptyProject`/`removedProjectId`, so a client may drop it on an
+   owned socket; the answer still carries the descriptor.
+7. The list comes from git, not from the records, so a record whose directory vanished is not listed.
+8. A vanished directory cannot be pruned: `git worktree prune` is not run, so its admin entry stays until the
+   user prunes.
+9. `deleteWorktreeFromDisk` is accepted and ignored, as upstream has done since v0.1.97.
+
+#### Probe evidence
+
+`parity-probe-worktrees.mjs` passed against a daemon with the fake `claude`: an empty list, a created worktree
+answering as such with its directory on disk, a repeated slug taking `-1` with branch `-2`, both listed with a
+branch and a head, one archived by workspace id with its directory gone, the other archived by path with
+`scope: worktree`, the list empty again, and a plain checkout refused as `NOT_ALLOWED`.

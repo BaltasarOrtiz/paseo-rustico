@@ -16,6 +16,7 @@ pub mod attention;
 pub mod binary;
 pub mod checkout;
 pub mod checkout_history;
+pub mod checkout_write;
 pub mod daemon;
 pub mod diff;
 pub mod diff_frame;

@@ -36,6 +36,13 @@ use crate::checkout_history::{
     CheckoutWorktreesListRequest, CheckoutWorktreesListResponse, ValidateBranchRequest,
     ValidateBranchResponse,
 };
+use crate::checkout_write::{
+    CheckoutCommitRequest, CheckoutCommitResponse, CheckoutDiscardChangesRequest,
+    CheckoutDiscardChangesResponse, CheckoutMergeFromBaseRequest, CheckoutMergeFromBaseResponse,
+    CheckoutMergeRequest, CheckoutMergeResponse, CheckoutPullRequest, CheckoutPullResponse,
+    CheckoutPushRequest, CheckoutPushResponse, CheckoutSwitchBranchRequest,
+    CheckoutSwitchBranchResponse,
+};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
     GetDaemonConfigResponse,
@@ -268,6 +275,48 @@ pub enum KnownMessage {
     /// A diff stream's payload changed.
     #[serde(rename = "checkout_diff_update")]
     CheckoutDiffUpdate(Box<CheckoutDiffUpdate>),
+    /// Commit the anchored workspace's changes.
+    #[serde(rename = "checkout_commit_request")]
+    CheckoutCommitRequest(CheckoutCommitRequest),
+    /// The answer to [`KnownMessage::CheckoutCommitRequest`].
+    #[serde(rename = "checkout_commit_response")]
+    CheckoutCommitResponse(CheckoutCommitResponse),
+    /// Merge the current branch into its base.
+    #[serde(rename = "checkout_merge_request")]
+    CheckoutMergeRequest(CheckoutMergeRequest),
+    /// The answer to [`KnownMessage::CheckoutMergeRequest`].
+    #[serde(rename = "checkout_merge_response")]
+    CheckoutMergeResponse(CheckoutMergeResponse),
+    /// Merge the base into the current branch.
+    #[serde(rename = "checkout_merge_from_base_request")]
+    CheckoutMergeFromBaseRequest(CheckoutMergeFromBaseRequest),
+    /// The answer to [`KnownMessage::CheckoutMergeFromBaseRequest`].
+    #[serde(rename = "checkout_merge_from_base_response")]
+    CheckoutMergeFromBaseResponse(CheckoutMergeFromBaseResponse),
+    /// Pull the current branch.
+    #[serde(rename = "checkout_pull_request")]
+    CheckoutPullRequest(CheckoutPullRequest),
+    /// The answer to [`KnownMessage::CheckoutPullRequest`].
+    #[serde(rename = "checkout_pull_response")]
+    CheckoutPullResponse(CheckoutPullResponse),
+    /// Push the current branch.
+    #[serde(rename = "checkout_push_request")]
+    CheckoutPushRequest(CheckoutPushRequest),
+    /// The answer to [`KnownMessage::CheckoutPushRequest`].
+    #[serde(rename = "checkout_push_response")]
+    CheckoutPushResponse(CheckoutPushResponse),
+    /// Check out a local or remote-tracking branch.
+    #[serde(rename = "checkout_switch_branch_request")]
+    CheckoutSwitchBranchRequest(CheckoutSwitchBranchRequest),
+    /// The answer to [`KnownMessage::CheckoutSwitchBranchRequest`].
+    #[serde(rename = "checkout_switch_branch_response")]
+    CheckoutSwitchBranchResponse(CheckoutSwitchBranchResponse),
+    /// Restore a set of working-tree paths.
+    #[serde(rename = "checkout.discard_changes.request")]
+    CheckoutDiscardChangesRequest(CheckoutDiscardChangesRequest),
+    /// The answer to [`KnownMessage::CheckoutDiscardChangesRequest`].
+    #[serde(rename = "checkout.discard_changes.response")]
+    CheckoutDiscardChangesResponse(CheckoutDiscardChangesResponse),
     /// `checkout.commits.list.request`.
     #[serde(rename = "checkout.commits.list.request")]
     CheckoutCommitsListRequest(CheckoutCommitsListRequest),
@@ -527,6 +576,20 @@ impl KnownMessage {
         "session.events.set_subscription.response",
         "subscription.release.request",
         "subscription.release.response",
+        "checkout_commit_request",
+        "checkout_commit_response",
+        "checkout_merge_request",
+        "checkout_merge_response",
+        "checkout_merge_from_base_request",
+        "checkout_merge_from_base_response",
+        "checkout_pull_request",
+        "checkout_pull_response",
+        "checkout_push_request",
+        "checkout_push_response",
+        "checkout_switch_branch_request",
+        "checkout_switch_branch_response",
+        "checkout.discard_changes.request",
+        "checkout.discard_changes.response",
     ];
 }
 
@@ -623,6 +686,20 @@ fn later_type(message: &KnownMessage) -> &'static str {
         }
         KnownMessage::SubscriptionReleaseRequest(_) => "subscription.release.request",
         KnownMessage::SubscriptionReleaseResponse(_) => "subscription.release.response",
+        KnownMessage::CheckoutCommitRequest(_) => "checkout_commit_request",
+        KnownMessage::CheckoutCommitResponse(_) => "checkout_commit_response",
+        KnownMessage::CheckoutMergeRequest(_) => "checkout_merge_request",
+        KnownMessage::CheckoutMergeResponse(_) => "checkout_merge_response",
+        KnownMessage::CheckoutMergeFromBaseRequest(_) => "checkout_merge_from_base_request",
+        KnownMessage::CheckoutMergeFromBaseResponse(_) => "checkout_merge_from_base_response",
+        KnownMessage::CheckoutPullRequest(_) => "checkout_pull_request",
+        KnownMessage::CheckoutPullResponse(_) => "checkout_pull_response",
+        KnownMessage::CheckoutPushRequest(_) => "checkout_push_request",
+        KnownMessage::CheckoutPushResponse(_) => "checkout_push_response",
+        KnownMessage::CheckoutSwitchBranchRequest(_) => "checkout_switch_branch_request",
+        KnownMessage::CheckoutSwitchBranchResponse(_) => "checkout_switch_branch_response",
+        KnownMessage::CheckoutDiscardChangesRequest(_) => "checkout.discard_changes.request",
+        KnownMessage::CheckoutDiscardChangesResponse(_) => "checkout.discard_changes.response",
         _ => "unknown",
     }
 }
@@ -655,6 +732,13 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
             Some(request.request_id.as_str())
         }
         KnownMessage::SubscriptionReleaseRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutCommitRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutMergeRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutMergeFromBaseRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutPullRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutPushRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutSwitchBranchRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutDiscardChangesRequest(request) => Some(request.request_id.as_str()),
         _ => None,
     }
 }
@@ -1384,12 +1468,120 @@ mod tests {
             "checkout_status_response",
             "checkout.diff.get.request",
             "checkout.diff.get.response",
+            "checkout_commit_request",
+            "checkout_commit_response",
+            "checkout_merge_request",
+            "checkout_merge_response",
+            "checkout_merge_from_base_request",
+            "checkout_merge_from_base_response",
+            "checkout_pull_request",
+            "checkout_pull_response",
+            "checkout_push_request",
+            "checkout_push_response",
+            "checkout_switch_branch_request",
+            "checkout_switch_branch_response",
+            "checkout.discard_changes.request",
+            "checkout.discard_changes.response",
         ] {
             assert!(
                 KnownMessage::TYPES.contains(&message_type),
                 "{message_type} is missing from TYPES"
             );
         }
+    }
+
+    /// Unwraps the message of one `{"type":"session","message":{...}}` frame.
+    fn session_message(message: &serde_json::Value) -> SessionMessage {
+        let text =
+            serde_json::to_string(&serde_json::json!({ "type": "session", "message": message }))
+                .unwrap();
+        match crate::envelope::InboundFrame::from_json(&text).unwrap() {
+            crate::envelope::InboundFrame::Session(frame) => frame.message,
+            other => panic!("not a session frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_git_write_requests_parse_from_the_session_envelope() {
+        let commit = session_message(&serde_json::json!({
+            "type": "checkout_commit_request",
+            "cwd": "H:/ws",
+            "requestId": "cw-1"
+        }));
+        assert!(matches!(
+            commit,
+            SessionMessage::Known(KnownMessage::CheckoutCommitRequest(_))
+        ));
+        assert_eq!(commit.request_id(), Some("cw-1"));
+
+        let merge = session_message(&serde_json::json!({
+            "type": "checkout_merge_request",
+            "cwd": "H:/ws",
+            "strategy": "squash",
+            "requestId": "cw-2"
+        }));
+        assert!(matches!(
+            merge,
+            SessionMessage::Known(KnownMessage::CheckoutMergeRequest(_))
+        ));
+        assert_eq!(merge.request_id(), Some("cw-2"));
+
+        let from_base = session_message(&serde_json::json!({
+            "type": "checkout_merge_from_base_request",
+            "cwd": "H:/ws",
+            "requestId": "cw-3"
+        }));
+        assert!(matches!(
+            from_base,
+            SessionMessage::Known(KnownMessage::CheckoutMergeFromBaseRequest(_))
+        ));
+        assert_eq!(from_base.request_id(), Some("cw-3"));
+
+        let pull = session_message(&serde_json::json!({
+            "type": "checkout_pull_request",
+            "cwd": "H:/ws",
+            "requestId": "cw-4"
+        }));
+        assert!(matches!(
+            pull,
+            SessionMessage::Known(KnownMessage::CheckoutPullRequest(_))
+        ));
+        assert_eq!(pull.request_id(), Some("cw-4"));
+
+        let push = session_message(&serde_json::json!({
+            "type": "checkout_push_request",
+            "cwd": "H:/ws",
+            "requestId": "cw-5"
+        }));
+        assert!(matches!(
+            push,
+            SessionMessage::Known(KnownMessage::CheckoutPushRequest(_))
+        ));
+        assert_eq!(push.request_id(), Some("cw-5"));
+
+        let switched = session_message(&serde_json::json!({
+            "type": "checkout_switch_branch_request",
+            "cwd": "H:/ws",
+            "branch": "feat/x",
+            "requestId": "cw-6"
+        }));
+        assert!(matches!(
+            switched,
+            SessionMessage::Known(KnownMessage::CheckoutSwitchBranchRequest(_))
+        ));
+        assert_eq!(switched.request_id(), Some("cw-6"));
+
+        let discard = session_message(&serde_json::json!({
+            "type": "checkout.discard_changes.request",
+            "cwd": "H:/ws",
+            "paths": ["a.txt"],
+            "requestId": "cw-7"
+        }));
+        assert!(matches!(
+            discard,
+            SessionMessage::Known(KnownMessage::CheckoutDiscardChangesRequest(_))
+        ));
+        assert_eq!(discard.request_id(), Some("cw-7"));
     }
 
     #[test]

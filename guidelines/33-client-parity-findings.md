@@ -1904,16 +1904,22 @@ to `<repoRoot>/.worktrees/`. 488 tests green (470 before), three commits.
   create answer and a remove follows each archived workspace. The socket sends them from a `notices` queue right
   after the answer, so the descriptor always arrives first.
 - **Archive.** The target resolves from `worktreePath`, else `workspaceId`, else `repoRoot` + `branchName` through
-  the worktree list. Ownership is a `.worktrees` path component plus a workspace record marked Paseo-owned;
+  the worktree list. Ownership is a path under a *known* repository's `.worktrees` (the record's root, or a
+  request's that anchors) plus a workspace record marked Paseo-owned;
   `scope: "worktree"` refuses anything else with `NOT_ALLOWED` `Worktree is not a Paseo-owned worktree`.
   `scope: "workspace"` archives one record; `scope: "worktree"` archives every active record at the path. Each
   archived record gets `archivedAt`, its agents are archived too (a running turn is cancelled first) and reported
   in `removedAgents`. The directory goes when the scope says worktree, or when the archived record was its last
   active reference: `git worktree remove --force`, with a recursive delete only as a fallback and only when the
   path canonicalizes to a strict child of `<repoRoot>/.worktrees`.
-- **The adapter.** `worktree add` is allowed only as `add -b <branch> <path> <base>` and `worktree remove` only as
-  `remove [--force] <path>`. Every other verb and every other flag stays refused by `argv`, and the unit test
-  pins each shape. No other git command was added.
+- **Registry safety.** The registry is read before it is written, and a file that cannot be read or parsed is an
+  **error**: a create or an archive refuses instead of writing over records it could not read. A create whose
+  record cannot be written removes the worktree again, and an archive writes the registry before it touches the
+  agents, so a failure changes nothing. Creates and archives serialize on one lock, and the branch search is
+  bounded at 100 suffixes.
+- **The adapter.** `worktree add` is allowed only as `add -b <branch> <path> <base>`, `worktree remove` only as
+  `remove [--force] <path>`, and `worktree list` only bare or with `--porcelain`. Every other verb and every
+  other flag stays refused by `argv`, and the unit test pins each shape. No other git command was added.
 
 Advisories:
 
@@ -1923,8 +1929,8 @@ Advisories:
 3. The worktrees root is fixed at `<repo>/.worktrees`; upstream's configurable root and plugin worktree managers
    are not served.
 4. Archiving removes the directory but never the branch, as upstream does; the branch is there to be merged.
-5. Ownership needs the `.worktrees` component and a marked record; upstream also writes and checks a marker in
-   the worktree's git admin dir for plugin-chosen paths.
+5. Ownership needs a marked record and, when the root is known, a path under that root's `.worktrees`; upstream
+   also writes and checks a marker in the worktree's git admin dir for plugin-chosen paths.
 6. `workspace_update` is sent only to the socket that asked, as upstream's `emit` does. It carries no
    `subscriptionId`, and a remove carries no `emptyProject`/`removedProjectId`, so a client may drop it on an
    owned socket; the answer still carries the descriptor.
@@ -1932,6 +1938,10 @@ Advisories:
 8. A vanished directory cannot be pruned: `git worktree prune` is not run, so its admin entry stays until the
    user prunes.
 9. `deleteWorktreeFromDisk` is accepted and ignored, as upstream has done since v0.1.97.
+10. A create that fails after git ran removes the directory but leaves its branch behind; upstream's rollback
+    deletes the branch too.
+11. A `repoRoot` sent with an archive is used only when it anchors to a registered workspace; otherwise the
+    record's `mainRepoRoot` or the path's own `.worktrees` parent decides.
 
 #### Probe evidence
 

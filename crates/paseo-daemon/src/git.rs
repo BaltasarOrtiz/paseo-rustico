@@ -531,7 +531,7 @@ pub fn argv(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
 /// `remove [--force] <path>`.
 fn worktree_allowed(args: &[&str]) -> bool {
     match args.get(1).copied() {
-        Some("list") => true,
+        Some("list") => args.len() == 2 || (args.len() == 3 && args[2] == "--porcelain"),
         Some("add") => {
             args.len() == 6
                 && args[2] == "-b"
@@ -901,6 +901,8 @@ mod tests {
             vec!["worktree", "remove"],
             vec!["worktree", "remove", "--force"],
             vec!["worktree", "remove", "--force", "H:/ws", "extra"],
+            vec!["worktree", "list", "-z"],
+            vec!["worktree", "list", "--porcelain", "extra"],
             vec!["worktree", "move", "H:/a", "H:/b"],
             vec!["worktree", "prune"],
             vec!["worktree", "lock", "H:/ws"],

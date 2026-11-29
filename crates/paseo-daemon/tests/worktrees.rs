@@ -575,3 +575,56 @@ async fn a_second_record_keeps_the_directory_until_it_is_archived_too() {
     assert_eq!(second["success"], true, "answer = {second}");
     assert!(!path.exists(), "the last record took the directory with it");
 }
+
+// ------------------------------------------------------------------ registry safety
+
+#[tokio::test]
+async fn a_create_with_an_unreadable_registry_does_not_overwrite_it() {
+    let repo = Repo::new("wt-create-corrupt");
+    repo.write("README.md", "hello\n");
+    repo.commit("init");
+    let (harness, mut ws) = daemon_over(repo.root()).await;
+    let registry = harness.home.root().join("projects/workspaces.json");
+    std::fs::write(&registry, "not json").expect("corrupt the registry");
+
+    let answer = create(&mut ws, repo.root(), "feature-one").await;
+    assert_eq!(answer["workspace"], Value::Null);
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "answer = {answer}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&registry).unwrap(),
+        "not json",
+        "the registry is untouched"
+    );
+    let worktrees = repo.root().join(".worktrees");
+    assert!(
+        !worktrees.exists() || std::fs::read_dir(&worktrees).unwrap().count() == 0,
+        "the worktree was removed again"
+    );
+}
+
+#[tokio::test]
+async fn an_archive_with_an_unreadable_registry_changes_nothing() {
+    let (repo, path, home) = repo_with_record("wt-archive-corrupt", "wks_corrupt");
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+    let registry = harness.home.root().join("projects/workspaces.json");
+    std::fs::write(&registry, "not json").expect("corrupt the registry");
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-9",
+                "workspaceId": "wks_corrupt" }),
+    )
+    .await;
+    assert_eq!(answer["success"], false, "answer = {answer}");
+    assert_eq!(answer["error"]["code"], "UNKNOWN");
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), "not json");
+    assert!(path.exists(), "the directory stays");
+    assert!(repo.root().exists());
+}

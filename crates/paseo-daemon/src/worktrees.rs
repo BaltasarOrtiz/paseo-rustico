@@ -34,6 +34,8 @@ const WORKTREES_DIR: &str = ".worktrees";
 const MAX_SLUG_CHARS: usize = 50;
 /// Upstream's longest accepted slug.
 const MAX_SLUG_LENGTH: usize = 100;
+/// How many suffixes a branch name may collide with before the create is refused.
+const MAX_BRANCH_SUFFIXES: u32 = 100;
 
 /// What a worktree request answered, and the notices it earned.
 pub struct Answered {
@@ -84,9 +86,13 @@ async fn create(
     workspaces: &[Workspace],
     request: &CreatePaseoWorktreeRequest,
 ) -> Answered {
-    let outcome = match plan(state, workspaces, request).await {
-        Ok(plan) => commit(state, plan).await,
-        Err(failure) => Err(failure),
+    let outcome = {
+        // The path and the branch are chosen from what is on disk, so one writer at a time.
+        let _serial = state.worktree_write.lock().await;
+        match plan(state, workspaces, request).await {
+            Ok(plan) => commit(state, plan).await,
+            Err(failure) => Err(failure),
+        }
     };
     let mut notices = Vec::new();
     let payload = match outcome {
@@ -154,13 +160,13 @@ async fn plan(
     let path = available_path(&root, &slug);
     let branch = available_branch(&git, &root, &slug)
         .await
-        .map_err(|error| Failure::unknown(error.to_string()))?;
+        .map_err(Failure::unknown)?;
     let base = request
         .ref_name
         .clone()
         .unwrap_or_else(|| "HEAD".to_string());
     let base_branch = if base == "HEAD" {
-        git.current_branch(&root).await.ok().flatten()
+        git.current_branch(&anchored.cwd).await.ok().flatten()
     } else {
         Some(base.trim_start_matches("refs/heads/").to_string())
     };
@@ -188,8 +194,8 @@ async fn commit(
         .map_err(|error| Failure::unknown(error.to_string()))?;
     let record = record_for(&plan);
     if let Err(error) = append(state, &record).await {
-        let _ = git.worktree_remove(&plan.root, &plan.path).await;
-        let _ = std::fs::remove_dir_all(&plan.path);
+        tracing::warn!(%error, "could not record the new worktree; removing it again");
+        remove_directory(&forward(&plan.root), &forward(&plan.path)).await;
         return Err(Failure::unknown(error.to_string()));
     }
     let descriptor =
@@ -234,14 +240,24 @@ fn record_for(plan: &Plan) -> Workspace {
     }
 }
 
+/// Reads the workspace registry.
+///
+/// A missing file is an empty registry. A file that cannot be read or parsed is an error, never an empty
+/// registry: writing over it would delete every record it holds.
+fn read_registry(path: &Path) -> std::io::Result<Vec<Workspace>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Appends one record to the registry, under the lock every registry write takes.
 async fn append(state: &DaemonState, record: &Workspace) -> std::io::Result<()> {
     let _serial = state.workspace_write.lock().await;
     let path = state.home.workspaces_path();
-    let mut records: Vec<Workspace> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut records = read_registry(&path)?;
     records.push(record.clone());
     paseo_store::write_json_atomic(&path, &records)?;
     state.workspaces.write().await.push(record.clone());
@@ -279,9 +295,12 @@ async fn project_for(
         .ok_or_else(|| Failure::unknown("the repository is not inside a registered project"))
 }
 
-/// A path as this daemon stores it: git's own spelling, with forward slashes.
+/// A path as this daemon stores it: git's own spelling, with forward slashes and without the
+/// Windows verbatim prefix a canonicalized path carries.
 fn forward(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
+    text.replace('\\', "/")
 }
 
 /// The last component of a directory, used when the request names no slug.
@@ -373,21 +392,24 @@ fn available_path(root: &Path, slug: &str) -> PathBuf {
 }
 
 /// The first free branch name for a slug.
-async fn available_branch(
-    git: &Git,
-    root: &Path,
-    slug: &str,
-) -> Result<String, crate::git::GitError> {
-    let mut candidate = slug.to_string();
-    let mut suffix = 2;
-    while git
-        .ref_resolves(root, &format!("refs/heads/{candidate}"))
-        .await?
-    {
-        candidate = format!("{slug}-{suffix}");
-        suffix += 1;
+async fn available_branch(git: &Git, root: &Path, slug: &str) -> Result<String, String> {
+    for suffix in 1..=MAX_BRANCH_SUFFIXES {
+        let candidate = if suffix == 1 {
+            slug.to_string()
+        } else {
+            format!("{slug}-{suffix}")
+        };
+        let taken = git
+            .ref_resolves(root, &format!("refs/heads/{candidate}"))
+            .await
+            .map_err(|error| error.to_string())?;
+        if !taken {
+            return Ok(candidate);
+        }
     }
-    Ok(candidate)
+    Err(format!(
+        "Too many branches are already named {slug}; rename the worktree"
+    ))
 }
 
 /// One archive's target: the directory and the repository it belongs to.
@@ -430,6 +452,7 @@ async fn run_archive(
     request: &PaseoWorktreeArchiveRequest,
     notices: &mut Vec<SessionMessage>,
 ) -> Result<Vec<String>, CheckoutError> {
+    let _serial = state.worktree_write.lock().await;
     let workspaces = state.workspaces.read().await.clone();
     let target = target_of(&workspaces, request).await?;
     let scope = request.scope.unwrap_or(ArchiveScope::Workspace);
@@ -441,7 +464,6 @@ async fn run_archive(
     let chosen = choose_records(&workspaces, &target, request, scope)?;
     let remove = owned
         && (scope == ArchiveScope::Worktree || !other_active(&workspaces, &chosen, &target.path));
-    let agents = archived_agents(state, &chosen).await;
     if !chosen.is_empty() {
         archive_registry(state, &chosen)
             .await
@@ -450,6 +472,7 @@ async fn run_archive(
             notices.push(remove_update(id));
         }
     }
+    let agents = archived_agents(state, &chosen).await;
     if let (true, Some(root)) = (remove, &target.repo_root) {
         remove_directory(root, &target.path).await;
     }
@@ -510,7 +533,9 @@ fn repo_root_for(
     path: &str,
 ) -> Option<String> {
     if let Some(root) = &request.repo_root {
-        return Some(forward(Path::new(root)));
+        if anchor(workspaces, root).is_ok() {
+            return Some(forward(Path::new(root)));
+        }
     }
     let target = forward(Path::new(path));
     if let Some(root) = workspaces
@@ -528,11 +553,18 @@ fn repo_root_for(
 /// Whether this daemon created the directory: it sits under the repository's `.worktrees` and a record
 /// names it.
 fn owned(workspaces: &[Workspace], target: &Target) -> bool {
-    let under_worktrees = target.path.split('/').any(|part| part == WORKTREES_DIR);
-    under_worktrees
-        && workspaces.iter().any(|workspace| {
-            workspace.is_paseo_owned_worktree && forward(Path::new(&workspace.cwd)) == target.path
-        })
+    let named = workspaces.iter().any(|workspace| {
+        workspace.is_paseo_owned_worktree && forward(Path::new(&workspace.cwd)) == target.path
+    });
+    if !named {
+        return false;
+    }
+    match &target.repo_root {
+        Some(root) => target
+            .path
+            .starts_with(&format!("{}/{WORKTREES_DIR}/", root.trim_end_matches('/'))),
+        None => target.path.split('/').any(|part| part == WORKTREES_DIR),
+    }
 }
 
 /// The records an archive covers.
@@ -616,10 +648,7 @@ async fn archived_agents(state: &Arc<DaemonState>, workspace_ids: &[String]) -> 
 async fn archive_registry(state: &Arc<DaemonState>, ids: &[String]) -> std::io::Result<()> {
     let _serial = state.workspace_write.lock().await;
     let path = state.home.workspaces_path();
-    let mut records: Vec<Workspace> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut records = read_registry(&path)?;
     let now = now_rfc3339();
     for record in &mut records {
         if ids.contains(&record.workspace_id) && record.archived_at.is_none() {

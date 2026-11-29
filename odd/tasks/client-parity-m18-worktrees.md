@@ -140,6 +140,15 @@ L7 (2026-11-29): `parity-probe-worktrees.mjs` against the real client with the f
     (an archive leaves them, as upstream does). Section M18 was added to guideline 33, whose file also had
     invalid UTF-8 from an earlier session's append (three em dashes, an en dash and two ellipses); the bytes were
     repaired while appending so the document is editable again.
+L8 (2026-11-29): an independent review of `ed971e943..HEAD` found one blocker and seven advisories. The blocker:
+    a registry that could not be read or parsed was treated as empty and then overwritten, which would have
+    replaced every workspace record with one (create) or with nothing (archive). Fixed, with two tests that
+    corrupt the file and assert it is byte-identical afterwards. Fixed with it: ownership now requires the path
+    to sit under the known root's `.worktrees`; a request's `repoRoot` is used only when it anchors; the
+    adapter pins `worktree list` to bare or `--porcelain`; a create's rollback removes the directory with the
+    archive's guard; the base branch is read from the request's own checkout; creates and archives serialize on
+    a `worktree_write` lock; the branch search is bounded. Kept as advisories: the branch a rolled-back create
+    cut, and `workspace_update` reaching only the asking socket.
 Risk: item 1 (the persisted workspace registry is written and directories are deleted), item 3 (six new messages
 are contract, including `workspace_update`, which M13 recorded as never pushed) and item 5 (git gains its first
 mutating verbs, `worktree add` and `worktree remove`).

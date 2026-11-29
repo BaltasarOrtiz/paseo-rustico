@@ -8,13 +8,17 @@
 //! operating-system notification. It says `shouldNotify: true` on every copy and lets each client
 //! apply its own gate.
 
+use std::sync::Arc;
+
 use paseo_model::agent::{AttentionReason, StoredAgent};
 use paseo_proto::attention::{
     AgentAttentionNotification, AgentAttentionNotificationData, AgentAttentionRequiredMessage,
-    AgentAttentionRequiredPayload,
+    AgentAttentionRequiredPayload, AgentIds, ClearAgentAttentionPayload,
+    ClearAgentAttentionResponse,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
+use crate::records;
 use crate::state::DaemonState;
 
 /// The notification text of one reason: the title the app shows and the body it falls back to.
@@ -76,4 +80,58 @@ pub fn announce(
         .send(SessionMessage::Known(KnownMessage::AgentAttentionRequired(
             message,
         )));
+}
+
+/// Answers one `clear_agent_attention`, or `None` when the message is not one.
+///
+/// The app forgets the attention state of one agent or several. An unknown id is skipped, an
+/// archived agent is left alone, and a request without a `requestId` is not answered at all: a
+/// payload nobody can correlate would be a stray frame.
+pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<SessionMessage> {
+    let SessionMessage::Known(KnownMessage::ClearAgentAttention(request)) = message else {
+        return None;
+    };
+    let request_id = request.request_id.clone()?;
+    let ids: Vec<String> = match &request.agent_id {
+        AgentIds::One(id) => vec![id.clone()],
+        AgentIds::Many(ids) => ids.clone(),
+    };
+    for id in &ids {
+        clear(state, id).await;
+    }
+    Some(SessionMessage::Known(
+        KnownMessage::ClearAgentAttentionResponse(ClearAgentAttentionResponse {
+            payload: ClearAgentAttentionPayload {
+                request_id,
+                agent_id: request.agent_id.clone(),
+                // The app discards the refreshed snapshots, so none are built.
+                agents: Vec::new(),
+            },
+        }),
+    ))
+}
+
+/// Clears the attention of one stored agent, skipping an unknown or archived one.
+async fn clear(state: &Arc<DaemonState>, agent_id: &str) {
+    let Some(agent) = state
+        .agents
+        .read()
+        .await
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .cloned()
+    else {
+        return;
+    };
+    // Upstream no-ops an archived agent.
+    if agent.archived_at.is_some() {
+        return;
+    }
+    // A failed write is logged by `update_agent`, which still replaces the in-memory record.
+    let _ = records::update_agent(state, agent_id, |agent| {
+        agent.requires_attention = false;
+        agent.attention_reason = None;
+        agent.attention_timestamp = None;
+    })
+    .await;
 }

@@ -139,10 +139,11 @@ T2. Git adapter: untracked listing and the worktree-prune write shape. S2, S6, S
     Files: crates/paseo-daemon/src/git.rs only.
 
 T3. Untracked files in the uncommitted diff. S2, S9. Route: delegated (writer), parallel with T4 and T5.
-    Status: done (`T3_COMMIT`).
+    Status: done (`ffd3a8316`).
     Files: crates/paseo-daemon/src/checkout.rs, crates/paseo-daemon/tests/checkout_diff.rs.
 
 T4. Clear agent attention. S3, S9. Route: delegated (writer), parallel with T3 and T5.
+    Status: done (`T4_COMMIT`).
     Files: crates/paseo-daemon/src/attention.rs, crates/paseo-daemon/src/ws.rs,
     crates/paseo-daemon/tests/attention.rs.
 

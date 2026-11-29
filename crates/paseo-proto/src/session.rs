@@ -26,9 +26,9 @@ use crate::agents::{
 };
 use crate::attention::AgentAttentionRequiredMessage;
 use crate::checkout::{
-    CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutDiffUpdate, CheckoutStatusRequest,
-    CheckoutStatusResponse, SubscribeCheckoutDiffRequest, SubscribeCheckoutDiffResponse,
-    UnsubscribeCheckoutDiffRequest,
+    CheckoutDiffGetRequest, CheckoutDiffGetResponse, CheckoutDiffUpdate, CheckoutPrStatusRequest,
+    CheckoutPrStatusResponse, CheckoutStatusRequest, CheckoutStatusResponse,
+    SubscribeCheckoutDiffRequest, SubscribeCheckoutDiffResponse, UnsubscribeCheckoutDiffRequest,
 };
 use crate::checkout_history::{
     BranchSuggestionsRequest, BranchSuggestionsResponse, CheckoutCommitFileDiffRequest,
@@ -257,6 +257,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CheckoutStatusRequest`].
     #[serde(rename = "checkout_status_response")]
     CheckoutStatusResponse(Box<CheckoutStatusResponse>),
+    /// Read the pull request of the anchored workspace's branch.
+    #[serde(rename = "checkout_pr_status_request")]
+    CheckoutPrStatusRequest(CheckoutPrStatusRequest),
+    /// The answer to [`KnownMessage::CheckoutPrStatusRequest`].
+    #[serde(rename = "checkout_pr_status_response")]
+    CheckoutPrStatusResponse(Box<CheckoutPrStatusResponse>),
     /// Read the patch of one comparison in a workspace.
     #[serde(rename = "checkout.diff.get.request")]
     CheckoutDiffGetRequest(CheckoutDiffGetRequest),
@@ -521,6 +527,8 @@ impl KnownMessage {
         "get_daemon_config_response",
         "checkout_status_request",
         "checkout_status_response",
+        "checkout_pr_status_request",
+        "checkout_pr_status_response",
         "checkout.diff.get.request",
         "checkout.diff.get.response",
         "subscribe_checkout_diff_request",
@@ -700,6 +708,8 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::CheckoutSwitchBranchResponse(_) => "checkout_switch_branch_response",
         KnownMessage::CheckoutDiscardChangesRequest(_) => "checkout.discard_changes.request",
         KnownMessage::CheckoutDiscardChangesResponse(_) => "checkout.discard_changes.response",
+        KnownMessage::CheckoutPrStatusRequest(_) => "checkout_pr_status_request",
+        KnownMessage::CheckoutPrStatusResponse(_) => "checkout_pr_status_response",
         _ => "unknown",
     }
 }
@@ -739,6 +749,7 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::CheckoutPushRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::CheckoutSwitchBranchRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::CheckoutDiscardChangesRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::CheckoutPrStatusRequest(request) => Some(request.request_id.as_str()),
         _ => None,
     }
 }
@@ -1587,5 +1598,66 @@ mod tests {
     #[test]
     fn non_object_is_rejected() {
         assert!(SessionMessage::from_value(serde_json::json!("nope")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pr_status_tests {
+    use serde_json::json;
+
+    use super::{KnownMessage, SessionMessage};
+
+    fn request_message() -> serde_json::Value {
+        json!({ "type": "checkout_pr_status_request", "cwd": "H:/ws", "requestId": "pr-1" })
+    }
+
+    fn response_message() -> serde_json::Value {
+        json!({
+            "type": "checkout_pr_status_response",
+            "payload": {
+                "cwd": "H:/ws",
+                "status": null,
+                "githubFeaturesEnabled": false,
+                "authState": "no_remote",
+                "error": null,
+                "requestId": "pr-1"
+            }
+        })
+    }
+
+    #[test]
+    fn the_pr_status_messages_are_in_the_catalog() {
+        for message_type in ["checkout_pr_status_request", "checkout_pr_status_response"] {
+            assert!(
+                KnownMessage::TYPES.contains(&message_type),
+                "{message_type} is missing from TYPES"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pr_status_request_is_modelled_and_carries_its_id() {
+        let message = SessionMessage::from_value(request_message()).unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::CheckoutPrStatusRequest(_))
+        ));
+        assert_eq!(message.message_type(), "checkout_pr_status_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("pr-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request_message());
+    }
+
+    #[test]
+    fn the_pr_status_response_is_modelled_without_a_top_level_id() {
+        let message = SessionMessage::from_value(response_message()).unwrap();
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::CheckoutPrStatusResponse(_))
+        ));
+        assert_eq!(message.message_type(), "checkout_pr_status_response");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), response_message());
     }
 }

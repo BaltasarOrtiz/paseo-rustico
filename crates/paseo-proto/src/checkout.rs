@@ -122,6 +122,10 @@ pub struct CheckoutStatusNotGit {
     pub has_remote: bool,
     /// Always `null`.
     pub remote_url: Option<String>,
+    /// The forge web address of `origin`, absent because a directory that is not a repository has
+    /// no remote to parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_web: Option<ForgeWeb>,
 }
 
 impl CheckoutStatusNotGit {
@@ -147,6 +151,7 @@ impl CheckoutStatusNotGit {
             behind_of_origin: None,
             has_remote: false,
             remote_url: None,
+            forge_web: None,
         }
     }
 }
@@ -188,6 +193,161 @@ pub struct CheckoutStatusGit {
     pub has_remote: bool,
     /// `origin`'s URL, `null` when there is no such remote.
     pub remote_url: Option<String>,
+    /// The forge web address `origin` parses to, absent when it does not parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_web: Option<ForgeWeb>,
+}
+
+/// `checkout_pr_status_request`.
+///
+/// The workspace whose pull request the app asks about. Like the status request, the `cwd` must be
+/// a registered workspace directory; anything else is refused before `git` or `gh` runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrStatusRequest {
+    /// Correlates the response.
+    pub request_id: String,
+    /// The working directory the app asks about.
+    pub cwd: String,
+}
+
+/// `checkout_pr_status_response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutPrStatusResponse {
+    /// The report.
+    pub payload: CheckoutPrStatusPayload,
+}
+
+/// The body of a `checkout_pr_status_response`.
+///
+/// `status` is `null` whenever no pull request could be described, and `error` is written always,
+/// `null` on success. `forge` is written only when it was resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrStatusPayload {
+    /// The directory the app asked about, echoed.
+    pub cwd: String,
+    /// The pull request, `null` when there is none or it could not be read.
+    pub status: Option<CheckoutPrStatus>,
+    /// Whether the GitHub features can work: a supported forge was resolved and `gh` answered.
+    pub github_features_enabled: bool,
+    /// How far the forge CLI got.
+    pub auth_state: ForgeAuthState,
+    /// The forge brand the remote resolved to, absent when no remote parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<String>,
+    /// Why the pull request could not be read, `null` on success.
+    pub error: Option<CheckoutError>,
+    /// Echo of the request id.
+    pub request_id: String,
+}
+
+/// How far the forge CLI got, as the wire spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeAuthState {
+    /// The CLI answered and the host is authenticated.
+    Authenticated,
+    /// The CLI answered and the host is not authenticated.
+    Unauthenticated,
+    /// The CLI program is not installed.
+    CliMissing,
+    /// The repository has no remote to resolve, or it did not parse.
+    NoRemote,
+    /// The probe could not run at all.
+    Error,
+}
+
+/// One pull request, projected from `gh pr view`.
+///
+/// Upstream's schema also carries `github` merge facts and a `forgeSpecific` blob. This daemon
+/// fills neither, so neither is modelled; both keys are optional on the wire (S10.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrStatus {
+    /// The forge brand, absent when it was not resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<String>,
+    /// `owner/name`, absent unless both halves are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// The pull request number, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// The pull request's web address.
+    pub url: String,
+    /// The pull request title.
+    pub title: String,
+    /// `merged`, or the lowercased `gh` state; empty when both are empty.
+    pub state: String,
+    /// The branch the pull request targets.
+    pub base_ref_name: String,
+    /// The branch the pull request carries.
+    pub head_ref_name: String,
+    /// Whether the pull request has been merged.
+    pub is_merged: bool,
+    /// Whether the pull request is a draft. Absent on the wire means `false`.
+    #[serde(default)]
+    pub is_draft: bool,
+    /// `gh`'s mergeability, `UNKNOWN` when it said nothing this daemon understands.
+    #[serde(default)]
+    pub mergeable: ForgeMergeable,
+    /// The checks `gh` reported, empty when it reported none.
+    #[serde(default)]
+    pub checks: Vec<CheckoutPrCheck>,
+    /// `none`, `failure`, `pending` or `success`, derived from `checks`.
+    #[serde(default)]
+    pub checks_status: String,
+    /// `approved`, `changes_requested`, `pending`, or `null` when there is no decision.
+    pub review_decision: Option<String>,
+    /// The owner half of the pull request URL's path, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_owner: Option<String>,
+    /// The name half of the pull request URL's path, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
+}
+
+/// How mergeable `gh` says a pull request is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ForgeMergeable {
+    /// It can merge.
+    Mergeable,
+    /// It conflicts with its base.
+    Conflicting,
+    /// `gh` did not say, or said something this daemon does not model.
+    #[default]
+    Unknown,
+}
+
+/// One check of a pull request.
+///
+/// Upstream also carries `workflow`, `duration`, `checkRunId`, `workflowRunId` and `traits`.
+/// This daemon fills none of them, so none is modelled; all are optional on the wire (S10.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrCheck {
+    /// The check's name, from a `CheckRun`'s `name` or a `StatusContext`'s `context`.
+    pub name: String,
+    /// `success`, `failure`, `cancelled`, `skipped` or `pending`.
+    pub status: String,
+    /// Where the check reports, `null` when it reports nowhere.
+    pub url: Option<String>,
+}
+
+/// The forge web address a remote parses to.
+///
+/// `reference_repository` needs a network `gh repo view`, which this phase does not call, so the
+/// daemon writes only `host` (S10.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeWeb {
+    /// The web host, lowercased.
+    pub host: String,
+    /// The upstream repository the fork references, absent when it was not resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_repository: Option<String>,
 }
 
 /// Rejects anything but `false`, so an untagged union cannot pick the wrong arm.
@@ -490,6 +650,7 @@ mod tests {
             behind_of_origin: None,
             has_remote: false,
             remote_url: None,
+            forge_web: None,
         })
     }
 
@@ -512,6 +673,7 @@ mod tests {
             behind_of_origin: Some(1),
             has_remote: true,
             remote_url: Some("git@example.com:x/y.git".to_string()),
+            forge_web: None,
         })
     }
 
@@ -911,5 +1073,307 @@ mod subscription_tests {
         };
         let wire = serde_json::to_value(&request).expect("serialises");
         assert_eq!(wire, serde_json::json!({ "subscriptionId": "diff-1" }),);
+    }
+}
+
+#[cfg(test)]
+mod forge_pr_tests {
+    use serde_json::json;
+
+    use super::{
+        CheckoutError, CheckoutErrorCode, CheckoutPrCheck, CheckoutPrStatus,
+        CheckoutPrStatusPayload, CheckoutPrStatusRequest, CheckoutPrStatusResponse,
+        CheckoutStatusGit, CheckoutStatusNotGit, CheckoutStatusPayload, ForgeAuthState,
+        ForgeMergeable, ForgeWeb,
+    };
+
+    fn full_status() -> CheckoutPrStatus {
+        CheckoutPrStatus {
+            forge: Some("github".to_string()),
+            project_path: Some("o/r".to_string()),
+            number: Some(7),
+            url: "https://github.com/o/r/pull/7".to_string(),
+            title: "Add forge metadata".to_string(),
+            state: "open".to_string(),
+            base_ref_name: "main".to_string(),
+            head_ref_name: "feat/pr".to_string(),
+            is_merged: false,
+            is_draft: true,
+            mergeable: ForgeMergeable::Mergeable,
+            checks: vec![CheckoutPrCheck {
+                name: "build".to_string(),
+                status: "success".to_string(),
+                url: None,
+            }],
+            checks_status: "success".to_string(),
+            review_decision: None,
+            repo_owner: Some("o".to_string()),
+            repo_name: Some("r".to_string()),
+        }
+    }
+
+    fn full_payload() -> CheckoutPrStatusPayload {
+        CheckoutPrStatusPayload {
+            cwd: "H:/ws".to_string(),
+            status: Some(full_status()),
+            github_features_enabled: true,
+            auth_state: ForgeAuthState::Authenticated,
+            forge: Some("github".to_string()),
+            error: None,
+            request_id: "pr-1".to_string(),
+        }
+    }
+
+    fn git_status() -> CheckoutStatusGit {
+        CheckoutStatusGit {
+            cwd: "H:/ws".to_string(),
+            request_id: "pr-1".to_string(),
+            error: None,
+            is_git: true,
+            is_paseo_owned_worktree: false,
+            repo_root: "H:/ws".to_string(),
+            current_branch: Some("feat/pr".to_string()),
+            is_dirty: false,
+            base_ref: Some("main".to_string()),
+            ahead_behind: None,
+            ahead_of_origin: None,
+            behind_of_origin: None,
+            has_remote: true,
+            remote_url: Some("git@github.com:o/r.git".to_string()),
+            forge_web: None,
+        }
+    }
+
+    #[test]
+    fn the_pr_status_request_and_the_full_response_round_trip() {
+        let request = CheckoutPrStatusRequest {
+            request_id: "pr-1".to_string(),
+            cwd: "H:/ws".to_string(),
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire, json!({ "requestId": "pr-1", "cwd": "H:/ws" }));
+        assert_eq!(
+            serde_json::from_value::<CheckoutPrStatusRequest>(wire).unwrap(),
+            request
+        );
+
+        let response = CheckoutPrStatusResponse {
+            payload: full_payload(),
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CheckoutPrStatusResponse>(wire).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn the_full_payload_pins_its_exact_json() {
+        let response = CheckoutPrStatusResponse {
+            payload: full_payload(),
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "payload": {
+                    "cwd": "H:/ws",
+                    "status": {
+                        "forge": "github",
+                        "projectPath": "o/r",
+                        "number": 7,
+                        "url": "https://github.com/o/r/pull/7",
+                        "title": "Add forge metadata",
+                        "state": "open",
+                        "baseRefName": "main",
+                        "headRefName": "feat/pr",
+                        "isMerged": false,
+                        "isDraft": true,
+                        "mergeable": "MERGEABLE",
+                        "checks": [
+                            { "name": "build", "status": "success", "url": null }
+                        ],
+                        "checksStatus": "success",
+                        "reviewDecision": null,
+                        "repoOwner": "o",
+                        "repoName": "r"
+                    },
+                    "githubFeaturesEnabled": true,
+                    "authState": "authenticated",
+                    "forge": "github",
+                    "error": null,
+                    "requestId": "pr-1"
+                }
+            })
+        );
+        // S10.1: the merge facts and the forge-specific blob are deliberately absent.
+        assert!(
+            value["payload"]["status"].get("github").is_none(),
+            "{value}"
+        );
+        assert!(
+            value["payload"]["status"].get("forgeSpecific").is_none(),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn a_status_without_the_optional_fields_uses_the_wire_defaults() {
+        let status: CheckoutPrStatus = serde_json::from_value(json!({
+            "url": "https://example.com/o/r/pull/1",
+            "title": "t",
+            "state": "open",
+            "baseRefName": "main",
+            "headRefName": "feat",
+            "isMerged": false
+        }))
+        .unwrap();
+        assert!(!status.is_draft);
+        assert_eq!(status.mergeable, ForgeMergeable::Unknown);
+        assert_eq!(status.checks, []);
+        assert_eq!(status.checks_status, "");
+
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["isDraft"], json!(false));
+        assert_eq!(wire["mergeable"], json!("UNKNOWN"));
+        assert_eq!(wire["checks"], json!([]));
+        assert_eq!(wire["reviewDecision"], serde_json::Value::Null);
+        for absent in ["forge", "projectPath", "number", "repoOwner", "repoName"] {
+            assert!(
+                wire.get(absent).is_none(),
+                "{absent} must stay absent: {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_auth_state_and_mergeable_wire_values_are_pinned() {
+        for (state, text) in [
+            (ForgeAuthState::Authenticated, "authenticated"),
+            (ForgeAuthState::Unauthenticated, "unauthenticated"),
+            (ForgeAuthState::CliMissing, "cli_missing"),
+            (ForgeAuthState::NoRemote, "no_remote"),
+            (ForgeAuthState::Error, "error"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<ForgeAuthState>(json!(text)).unwrap(),
+                state
+            );
+        }
+
+        for (mergeable, text) in [
+            (ForgeMergeable::Mergeable, "MERGEABLE"),
+            (ForgeMergeable::Conflicting, "CONFLICTING"),
+            (ForgeMergeable::Unknown, "UNKNOWN"),
+        ] {
+            assert_eq!(serde_json::to_value(mergeable).unwrap(), json!(text));
+            assert_eq!(
+                serde_json::from_value::<ForgeMergeable>(json!(text)).unwrap(),
+                mergeable
+            );
+        }
+        assert_eq!(ForgeMergeable::default(), ForgeMergeable::Unknown);
+    }
+
+    #[test]
+    fn forge_is_written_only_when_it_is_resolved() {
+        let mut payload = full_payload();
+        payload.forge = None;
+        let wire = serde_json::to_value(&payload).unwrap();
+        assert!(wire.get("forge").is_none(), "wire = {wire}");
+        let read: CheckoutPrStatusPayload = serde_json::from_value(wire).unwrap();
+        assert_eq!(read.forge, None);
+
+        let wire = serde_json::to_value(full_payload()).unwrap();
+        assert_eq!(wire["forge"], json!("github"));
+        let read: CheckoutPrStatusPayload = serde_json::from_value(wire).unwrap();
+        assert_eq!(read.forge.as_deref(), Some("github"));
+    }
+
+    #[test]
+    fn forge_web_is_a_status_key_only_when_origin_parsed() {
+        let wire = serde_json::to_value(CheckoutStatusPayload::Git(git_status())).unwrap();
+        assert!(wire.get("forgeWeb").is_none(), "wire = {wire}");
+        assert!(matches!(
+            serde_json::from_value::<CheckoutStatusPayload>(wire).unwrap(),
+            CheckoutStatusPayload::Git(CheckoutStatusGit {
+                forge_web: None,
+                ..
+            })
+        ));
+
+        let git = CheckoutStatusGit {
+            forge_web: Some(ForgeWeb {
+                host: "github.com".to_string(),
+                reference_repository: None,
+            }),
+            ..git_status()
+        };
+        let wire = serde_json::to_value(CheckoutStatusPayload::Git(git)).unwrap();
+        assert_eq!(wire["forgeWeb"], json!({ "host": "github.com" }));
+        assert!(matches!(
+            serde_json::from_value::<CheckoutStatusPayload>(wire).unwrap(),
+            CheckoutStatusPayload::Git(CheckoutStatusGit {
+                forge_web: Some(ForgeWeb { ref host, .. }),
+                ..
+            }) if host == "github.com"
+        ));
+
+        let wire = serde_json::to_value(CheckoutStatusPayload::NotGit(CheckoutStatusNotGit::new(
+            "H:/ws", "pr-1", None,
+        )))
+        .unwrap();
+        assert!(wire.get("forgeWeb").is_none(), "wire = {wire}");
+        assert!(matches!(
+            serde_json::from_value::<CheckoutStatusPayload>(wire).unwrap(),
+            CheckoutStatusPayload::NotGit(CheckoutStatusNotGit {
+                forge_web: None,
+                ..
+            })
+        ));
+
+        let with_reference = ForgeWeb {
+            host: "github.com".to_string(),
+            reference_repository: Some("o/r".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&with_reference).unwrap(),
+            json!({ "host": "github.com", "referenceRepository": "o/r" })
+        );
+        let bare = ForgeWeb {
+            host: "github.com".to_string(),
+            reference_repository: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            json!({ "host": "github.com" })
+        );
+        assert_eq!(
+            serde_json::from_value::<ForgeWeb>(json!({ "host": "github.com" })).unwrap(),
+            bare
+        );
+    }
+
+    #[test]
+    fn the_pr_status_payload_reuses_the_checkout_error_shape() {
+        let payload: CheckoutPrStatusPayload = serde_json::from_value(json!({
+            "cwd": "H:/ws",
+            "status": null,
+            "githubFeaturesEnabled": false,
+            "authState": "no_remote",
+            "error": { "code": "NOT_ALLOWED", "message": "not a registered workspace" },
+            "requestId": "pr-1"
+        }))
+        .unwrap();
+        let error: CheckoutError = payload.error.clone().expect("an error");
+        assert_eq!(error.code, CheckoutErrorCode::NotAllowed);
+        assert_eq!(error.message, "not a registered workspace");
+        assert!(payload.status.is_none());
+        assert!(payload.forge.is_none());
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            json!({ "code": "NOT_ALLOWED", "message": "not a registered workspace" })
+        );
     }
 }

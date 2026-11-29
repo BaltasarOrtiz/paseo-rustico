@@ -1942,6 +1942,9 @@ Advisories:
     deletes the branch too.
 11. A `repoRoot` sent with an archive is used only when it anchors to a registered workspace; otherwise the
     record's `mainRepoRoot` or the path's own `.worktrees` parent decides.
+12. A registry file deleted while the daemon runs counts as an empty one: the next create writes its own record
+    and an archive writes `[]`. Nothing readable is lost (the file was gone), but records that only the daemon
+    held in memory are not restored to disk.
 
 #### Probe evidence
 

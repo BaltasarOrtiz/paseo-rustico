@@ -149,6 +149,10 @@ L8 (2026-11-29): an independent review of `ed971e943..HEAD` found one blocker an
     archive's guard; the base branch is read from the request's own checkout; creates and archives serialize on
     a `worktree_write` lock; the branch search is bounded. Kept as advisories: the branch a rolled-back create
     cut, and `workspace_update` reaching only the asking socket.
+L9 (2026-11-29): the recheck reached the fix: `read_registry` propagates every read and parse error, both writers
+    reach the atomic write only on success, and only those two production writers touch the file. The recheck
+    noted one residual, recorded as advisory 12: a registry deleted while the daemon runs counts as empty. Final
+    suite: 490 passed, 0 failed.
 Risk: item 1 (the persisted workspace registry is written and directories are deleted), item 3 (six new messages
 are contract, including `workspace_update`, which M13 recorded as never pushed) and item 5 (git gains its first
 mutating verbs, `worktree add` and `worktree remove`).

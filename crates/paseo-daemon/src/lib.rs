@@ -15,6 +15,7 @@ pub mod checkout_history;
 pub mod checkout_write;
 pub mod explorer;
 pub mod files;
+pub mod forge;
 pub mod gh;
 pub mod git;
 pub mod history;

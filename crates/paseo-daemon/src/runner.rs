@@ -260,7 +260,11 @@ fn claude_args(agent: &StoredAgent, mcp_config: Option<&Path>) -> Vec<String> {
 fn mcp_base_url(listen: &str) -> Option<String> {
     let bound: std::net::SocketAddr = listen.parse().ok()?;
     let ip = if bound.ip().is_unspecified() {
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        if bound.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
     } else {
         bound.ip()
     };

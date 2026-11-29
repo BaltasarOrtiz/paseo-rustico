@@ -207,6 +207,48 @@ fn tool_entries(catalog: &dyn ToolCatalog) -> Vec<Value> {
         .collect()
 }
 
+/// The text block upstream shows the model when a tool answers with no content of its own.
+///
+/// Ported from `addModelVisibleStructuredContent` and `formatStructuredContentForModel`
+/// (`agent/tools/paseo-tool-serialization.ts:14-56`). An array in the payload contributes a
+/// `<key>_count=<n>` line and, when every element carries a non-empty string `id`, a
+/// `<key>_ids=<a,b,c>` line; then a blank line; then the pretty-printed JSON. Upstream walks the
+/// object in insertion order and this daemon walks it in sorted key order, so the summary lines
+/// of an object with several arrays can come out in a different order (S10).
+fn model_visible_content(structured: &Value) -> Vec<Value> {
+    let mut text = Vec::new();
+    if let Some(record) = structured.as_object() {
+        let mut summary: Vec<String> = Vec::new();
+        for (key, value) in record {
+            let Some(items) = value.as_array() else {
+                continue;
+            };
+            summary.push(format!("{key}_count={}", items.len()));
+            let ids: Vec<&str> = items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str))
+                .filter(|id| !id.is_empty())
+                .collect();
+            if !ids.is_empty() && ids.len() == items.len() {
+                summary.push(format!("{key}_ids={}", ids.join(",")));
+            }
+        }
+        let json = pretty_json(structured);
+        text.push(if summary.is_empty() {
+            json
+        } else {
+            format!("{}\n\n{json}", summary.join("\n"))
+        });
+    } else {
+        text.push(pretty_json(structured));
+    }
+    vec![json!({"type": "text", "text": text.remove(0)})]
+}
+
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
 /// Runs one `tools/call`.
 ///
 /// A refusal is a successful HTTP answer carrying `isError`; only an unreachable tool is a
@@ -234,7 +276,10 @@ async fn call_tool(
     match catalog.call(name, arguments).await {
         Ok(ToolOutcome::Ok { structured_content }) => json_reply(&success(
             id,
-            &json!({"content": [], "structuredContent": structured_content}),
+            &json!({
+                "content": model_visible_content(&structured_content),
+                "structuredContent": structured_content,
+            }),
         )),
         Ok(ToolOutcome::Failed(message)) => json_reply(&success(
             id,
@@ -445,13 +490,33 @@ mod tests {
 
         assert_eq!(reply.status, StatusCode::OK);
         let result = parsed(&reply)["result"].clone();
-        assert_eq!(result["content"], json!([]));
+        // Upstream never answers an empty `content`: a handler that returns none gets the
+        // structured value rendered as one text block (`paseo-tool-serialization.ts:42-56`).
+        assert_eq!(result["content"].as_array().map(Vec::len), Some(1));
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["content"][0]["text"], "{\n  \"echoed\": true\n}");
         assert_eq!(result["structuredContent"], json!({"echoed": true}));
         // Upstream omits `isError` on success: the MCP server adds it only when a handler sets it
         // (`agent/mcp-server.ts:16-28`), and the wire codec never fills it in.
         assert!(
             result.get("isError").is_none(),
             "a successful result carries no isError: {result}"
+        );
+    }
+
+    #[test]
+    fn an_array_in_the_payload_gets_a_summary_block() {
+        let content = model_visible_content(&json!({
+            "workspaces": [{"id": "a"}, {"id": "b"}],
+            "agents": [{"id": "x"}, {"noId": true}]
+        }));
+        assert_eq!(content.len(), 1);
+        let text = content[0]["text"].as_str().expect("a text block");
+        // Sorted keys put `agents` first, and only an array whose every element carries a
+        // non-empty id contributes an `_ids` line.
+        assert!(
+            text.starts_with("agents_count=2\nworkspaces_count=2\nworkspaces_ids=a,b\n\n{"),
+            "{text}"
         );
     }
 

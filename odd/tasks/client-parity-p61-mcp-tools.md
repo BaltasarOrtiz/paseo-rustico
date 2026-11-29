@@ -213,6 +213,14 @@ S11. Known gaps in the catalog, each one a place where this daemon has less than
          `#[cfg(unix)]` and is therefore not compiled on this machine.
      11. An unwritable per-turn config fails the turn rather than launching without the server: an agent that
          silently loses its tools is worse than a turn that does not start.
+     12. The model-visible summary lines walk the payload in sorted key order; upstream walks insertion order,
+         so an object holding several arrays can number them differently. The text is a convenience for the
+         model, and `structuredContent` -- the machine-readable half -- is the same object either way.
+     13. The catalog always serves upstream's **agent-scoped** variants of `create_agent` and
+         `send_agent_prompt` (`notifyOnFinish` defaulting to true, `activeTurnBehavior` admitting `steer`).
+         Upstream resolves those two registrations from whether a caller agent id exists, so a caller-less
+         request caches a schema whose defaults upstream would not have emitted for it. The injected agent
+         turn is the consumer this phase targets.
 
 ## Tasks
 
@@ -296,9 +304,9 @@ listener against a real `DaemonState`, with a deliberately minimal HTTP/1.1 clie
 the workspace has no client crate and none was added. The suite could not be honestly RED: T1-T4 already
 shipped the route and the catalog, so the writer proved the assertions bite with a negative control instead
 (pointing the helper at a wrong path made 9 of 14 fail), and said so rather than fabricating a failure.
-Two server facts it recorded: a successful `tools/call` always carries `content: []` alongside
-`structuredContent`, and gate order is disabled -> token -> method, so a `GET` with a bad token answers 401,
-never 405.
+Two server facts it recorded: gate order is disabled -> token -> method, so a `GET` with a bad token
+answers 401, never 405; and protocol errors travel in HTTP 200 while the gates and the 405 use a status.
+Its claim that a success carries `content: []` was wrong, and the review caught it (L10).
 
 L8 (probe): `parity-probe-p61-mcp.mjs` with `run-p61-probe.ps1`, against the real client on a temp repository,
 a dedicated `PASEO_HOME` and a dedicated `CLAUDE_CONFIG_DIR`, with `PASEO_CLAUDE_BINARY` pointing at
@@ -310,6 +318,21 @@ L9 (the read-the-whole-file trap, hit and recovered): `guidelines/33-client-pari
 so a whole-file `read` returned only its first 2000 and writing that back truncated the tail. It was restored
 with `git checkout --`, and the new section was appended with a real append (2162 -> 2263 lines). The lesson
 belongs in the phase report: never read a large file and write it back.
+
+L10 (independent review, one blocker accepted after verifying it against upstream):
+`mcp-server.ts:17` calls `addModelVisibleStructuredContent`, and `paseo-tool-serialization.ts:42-56` turns
+a handler's empty `content` into one text block holding a `<key>_count`/`<key>_ids` summary and the
+pretty-printed JSON. Sixteen handlers return `content: []`, so upstream's success result is never empty and
+ours was: an agent would have seen nothing where upstream guarantees the payload. Fixed in `mcp.rs`
+(`model_visible_content`), with a unit test for the summary lines and the success test flipped to assert the
+text block. The summary lines follow sorted key order instead of insertion order, recorded in S12.
+Three advisories from the same review were also fixed: eight `inputSchema`s carried a root
+`additionalProperties: {}` that the SDK's own conversion strips (only `z.object().passthrough()` emits it,
+which is why `create_agent` keeps it); `mcp_base_url` now maps a wildcard IPv6 bind to `::1` instead of
+claiming a family-aware substitution it did not perform; and the catalog's fixed choice of upstream's
+agent-scoped `create_agent`/`send_agent_prompt` variants is recorded in S13 instead of being assumed.
+The review found nothing on the credential trail, the auth path, the deletion of the per-turn file,
+absent-versus-refused, locks, input validation or the config contract.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

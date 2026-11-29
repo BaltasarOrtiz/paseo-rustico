@@ -109,7 +109,6 @@ fn create_workspace_def() -> ToolDef {
                 }
             },
             "required": ["isolation"],
-            "additionalProperties": {}
         }),
     }
 }
@@ -131,7 +130,6 @@ fn list_workspaces_def() -> ToolDef {
                     "minLength": 1
                 }
             },
-            "additionalProperties": {}
         }),
     }
 }
@@ -147,7 +145,6 @@ fn archive_workspace_def() -> ToolDef {
             "type": "object",
             "properties": {"workspaceId": {"type": "string", "minLength": 1}},
             "required": ["workspaceId"],
-            "additionalProperties": {}
         }),
     }
 }

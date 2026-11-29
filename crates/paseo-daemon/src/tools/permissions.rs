@@ -45,7 +45,6 @@ fn list_pending_permissions_def() -> ToolDef {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {},
-            "additionalProperties": {}
         }),
     }
 }
@@ -100,7 +99,6 @@ fn respond_to_permission_def() -> ToolDef {
                 }
             },
             "required": ["agentId", "requestId", "response"],
-            "additionalProperties": {}
         }),
     }
 }

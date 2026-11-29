@@ -52,7 +52,6 @@ fn list_providers_def() -> ToolDef {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "properties": {},
-            "additionalProperties": {}
         }),
     }
 }
@@ -68,7 +67,6 @@ fn list_models_def() -> ToolDef {
             "type": "object",
             "properties": {"provider": {"type": "string"}},
             "required": ["provider"],
-            "additionalProperties": {}
         }),
     }
 }
@@ -114,7 +112,6 @@ fn inspect_provider_def() -> ToolDef {
                 }
             },
             "required": ["provider"],
-            "additionalProperties": {}
         }),
     }
 }

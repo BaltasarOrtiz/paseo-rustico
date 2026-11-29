@@ -61,8 +61,30 @@ impl Harness {
         claude_dir: Option<std::path::PathBuf>,
         claude_binary: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::start_configured(
+            home,
+            password,
+            claude_dir,
+            claude_binary,
+            DaemonConfig::default(),
+        )
+        .await
+    }
+
+    /// Starts a daemon on a scratch home with a caller-supplied configuration.
+    pub async fn start_with_config(config: DaemonConfig) -> Self {
+        Self::start_configured(Self::scratch_home(), None, None, None, config).await
+    }
+
+    /// The shared start path: spawn the daemon, then wait for its pid record.
+    async fn start_configured(
+        home: PaseoHome,
+        password: Option<&str>,
+        claude_dir: Option<std::path::PathBuf>,
+        claude_binary: Option<std::path::PathBuf>,
+        config: DaemonConfig,
+    ) -> Self {
         let password = password.map(ToOwned::to_owned);
-        let config = DaemonConfig::default();
 
         let task = tokio::spawn({
             let home = home.clone();

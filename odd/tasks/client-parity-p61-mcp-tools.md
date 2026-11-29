@@ -171,6 +171,11 @@ S10. Deliberate divergences, each with the upstream evidence and the reason.
      8. The tool set is resolved per run from the two config toggles. Upstream resolves it per agent from
         `providerSettings[providerId].paseoTools` (`paseo-tool-policy.ts:14-25`); a per-agent policy is out of
         scope here, so the run-wide set is the whole catalog.
+     9. The persisted key is `mcp.enabled` / `mcp.injectIntoAgents` at the top level of this daemon's config
+        file. Upstream persists the same pair under `daemon.mcp.injectIntoAgents`
+        (`packages/server/src/server/persisted-config.ts:280`, `config.ts:555`); this daemon's config file has
+        always been flat (`listen`, `hostnames`, `relay`, ...), so nesting only `mcp` would be worse. The wire
+        payload is unchanged and still carries `mcp.{enabled,injectIntoAgents}`.
 
 ## Tasks
 
@@ -180,7 +185,7 @@ T1. MCP transport: the `/mcp/agents` route, the capability token and the tool in
     crates/paseo-daemon/src/server.rs, crates/paseo-daemon/src/state.rs.
 
 T2. Config persistence and the daemon-config response. S6, S8. Route: delegated (writer), parallel with T1.
-    Status: pending.
+    Status: done (this commit).
     Files: crates/paseo-store/src/config.rs, crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/tests/daemon_config.rs.
 
 T3. The core tool catalog. S4, S8. Route: delegated (writer), sequential after T1. Status: pending.
@@ -226,6 +231,15 @@ config (`protocol/src/agent-types.ts:576`). Sixteen core registrations in `agent
 
 L4 (engram): no Engram memory tool is exposed in this session's catalog, so
 `odd/tasks/client-parity-p61-mcp-tools.md` is the single source of truth and the mirror stays pending.
+
+L5 (T2 delivered): `McpConfig` in `paseo-store::config` with `enabled` and `inject_into_agents` defaulting to
+false, re-exported from the crate root; `daemon_config_response` now reads the real values instead of the
+hardcoded pair. Tests: three store tests (defaults, save/load round-trip, a file without the block) and one
+daemon test that starts the harness with both flags true; the existing defaults test still passes unchanged.
+The RED evidence included a behavioural one: re-hardcoding the pair in `ws.rs` made the daemon test fail with
+`left: false` / `right: true`, proving the test pins the projection and not just the struct.
+`Harness::start_with_config` was added in `tests/common/mod.rs` and `start_full` now shares its body through a
+private `start_configured`.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

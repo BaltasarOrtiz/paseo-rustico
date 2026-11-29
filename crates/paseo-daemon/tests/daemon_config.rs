@@ -1,10 +1,12 @@
 //! `get_daemon_config`: the effective daemon configuration.
 //!
-//! Reads only. This daemon does not implement config writes or reloads, so the response reports
-//! the blocks it does not own as their real, disabled values.
+//! Reads only. This daemon does not implement config writes or reloads, so a block it does not
+//! own is reported as its real, disabled value.
 
 mod common;
 
+use paseo_store::config::McpConfig;
+use paseo_store::DaemonConfig;
 use serde_json::json;
 
 use common::{handshake, Harness};
@@ -43,4 +45,33 @@ async fn daemon_config_reports_the_effective_defaults() {
     // Empty configured lists are omitted, not written as empty arrays.
     assert!(config.get("hostnames").is_none(), "config = {config}");
     assert!(config.get("cors").is_none(), "config = {config}");
+}
+
+#[tokio::test]
+async fn daemon_config_reports_the_configured_mcp_flags() {
+    let config = DaemonConfig {
+        mcp: McpConfig {
+            enabled: true,
+            inject_into_agents: true,
+        },
+        ..Default::default()
+    };
+    let harness = Harness::start_with_config(config).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": { "type": "get_daemon_config_request", "requestId": "cfg-mcp" }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "get_daemon_config_response");
+    let payload = &frame["message"]["payload"];
+    assert_eq!(payload["requestId"], "cfg-mcp");
+
+    let config = &payload["config"];
+    assert_eq!(config["mcp"]["enabled"], json!(true));
+    assert_eq!(config["mcp"]["injectIntoAgents"], json!(true));
 }

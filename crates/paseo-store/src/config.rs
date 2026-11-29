@@ -55,6 +55,21 @@ pub struct RelayConfig {
     pub require_protected_security: bool,
 }
 
+/// MCP server settings.
+///
+/// Both flags are independent because the route can serve other clients while no agent
+/// receives it; injection alone never enables the route.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct McpConfig {
+    /// Whether this daemon serves its own tools over `/mcp/agents`. A new home starts disabled
+    /// until an operator opts in.
+    pub enabled: bool,
+    /// Whether a capable agent turn is handed the MCP server natively. Has no effect unless
+    /// [`Self::enabled`] is set too.
+    pub inject_into_agents: bool,
+}
+
 /// Everything the daemon reads at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -71,6 +86,8 @@ pub struct DaemonConfig {
     pub desktop_managed: bool,
     /// Relay settings.
     pub relay: RelayConfig,
+    /// MCP server settings.
+    pub mcp: McpConfig,
     /// Log level, overridden by `PASEO_LOG_LEVEL`.
     pub log_level: Option<String>,
     /// Serve the browser client from `/public` and `/`.
@@ -162,5 +179,55 @@ mod tests {
     #[test]
     fn relay_starts_disabled() {
         assert!(!DaemonConfig::default().relay.enabled);
+    }
+
+    #[test]
+    fn mcp_starts_disabled() {
+        let config = DaemonConfig::default();
+        assert!(!config.mcp.enabled);
+        assert!(!config.mcp.inject_into_agents);
+    }
+
+    #[test]
+    fn mcp_flags_survive_a_save_then_load() {
+        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let path = dir.join("daemon.json");
+
+        let config = DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            ..Default::default()
+        };
+        config.save(&path).expect("save configuration");
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+
+        assert_eq!(loaded, config);
+        assert!(loaded.mcp.enabled);
+        assert!(loaded.mcp.inject_into_agents);
+    }
+
+    #[test]
+    fn a_file_without_an_mcp_block_loads_the_disabled_defaults() {
+        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let path = dir.join("daemon.json");
+
+        // Written before the MCP block existed, so the key is absent.
+        std::fs::write(
+            &path,
+            r#"{"listen":"127.0.0.1:7000","relay":{"enabled":true}}"#,
+        )
+        .expect("write configuration");
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+
+        assert!(!loaded.mcp.enabled);
+        assert!(!loaded.mcp.inject_into_agents);
     }
 }

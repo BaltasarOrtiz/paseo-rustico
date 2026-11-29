@@ -1148,11 +1148,9 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
                         use_tls: relay.use_tls,
                         public_use_tls: relay.public_use_tls,
                     },
-                    // Blocks this daemon does not implement are reported as their real,
-                    // disabled values rather than omitted.
                     mcp: McpPayload {
-                        enabled: false,
-                        inject_into_agents: false,
+                        enabled: config.mcp.enabled,
+                        inject_into_agents: config.mcp.inject_into_agents,
                     },
                     providers: serde_json::Map::new(),
                     browser_tools: BrowserToolsPayload { enabled: false },

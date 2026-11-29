@@ -390,6 +390,20 @@ impl Git {
         self.run(root, &["status", "--porcelain"]).await
     }
 
+    /// `git status --porcelain=v1 -z --untracked-files=all`: the untracked files, sorted.
+    ///
+    /// Reads only, through the same timeout and `GIT_OPTIONAL_LOCKS=0` as every other read, so the
+    /// listing cannot take the index lock a running agent may hold. Ignored files never appear.
+    pub async fn list_untracked(&self, cwd: &Path) -> Result<Vec<String>, GitError> {
+        let text = self
+            .run(
+                cwd,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            )
+            .await?;
+        Ok(parse_untracked(&text))
+    }
+
     /// `git diff --name-only --diff-filter=U`: the paths a merge left unmerged.
     pub async fn unmerged(&self, root: &Path) -> Result<String, GitError> {
         self.run(root, &["diff", "--name-only", "--diff-filter=U"])
@@ -606,6 +620,16 @@ impl Git {
             .map(|_| ())
     }
 
+    /// `git worktree prune`: drop the records of worktrees whose directory is gone.
+    ///
+    /// A write, not a read: it rewrites `worktrees/` metadata, so it goes through the write surface
+    /// with the write timeout and its own environment. The caller treats a failure as best effort.
+    pub async fn worktree_prune(&self, cwd: &Path) -> Result<(), GitError> {
+        self.run_write(cwd, &["worktree", "prune"])
+            .await
+            .map(|_| ())
+    }
+
     /// `git pull`: fetch and integrate the current branch's upstream.
     pub async fn pull(&self, root: &Path) -> Result<(), GitError> {
         self.run_write(root, &["pull"]).await.map(|_| ())
@@ -809,8 +833,8 @@ pub fn argv(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
     Ok(full)
 }
 
-/// The `worktree` invocations this daemon runs: `list`, `add -b <branch> <path> <base>`, and
-/// `remove [--force] <path>`.
+/// The `worktree` invocations the read surface runs: `list`, `add -b <branch> <path> <base>`, and
+/// `remove [--force] <path>`. `prune` is a write and is only spelled in [`write_allowed`].
 fn worktree_allowed(args: &[&str]) -> bool {
     match args.get(1).copied() {
         Some("list") => args.len() == 2 || (args.len() == 3 && args[2] == "--porcelain"),
@@ -856,7 +880,11 @@ pub fn argv_write(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError>
 /// the list cannot be widened by accident.
 fn write_allowed(args: &[&str]) -> bool {
     match args {
-        ["add", "-A"] | ["merge" | "rebase", "--abort"] | ["pull"] | ["reset", "--merge"] => true,
+        ["add", "-A"]
+        | ["merge" | "rebase", "--abort"]
+        | ["pull"]
+        | ["reset", "--merge"]
+        | ["worktree", "prune"] => true,
         ["commit", "-m", message] => commit_message(message),
         ["checkout" | "merge", reference] | ["merge", "--squash", reference] => ref_name(reference),
         ["checkout", "-b", branch, "--track", remote_ref] => {
@@ -1144,6 +1172,52 @@ fn parse_worktree_path(text: &str) -> Option<PathBuf> {
     // The refname is the first field; the path is whatever follows its NUL.
     let (_, path) = text.lines().next()?.split_once('\0')?;
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// The untracked paths from `git status --porcelain=v1 -z --untracked-files=all`.
+///
+/// Each entry is `XY <path>\0`. Only `??` is kept, so a tracked modification, a staged addition
+/// and an ignored file all fall away. A rename or a copy occupies a second field naming where the
+/// file came from; that field is consumed here, so a source path that happens to start with `??`
+/// can never be read as an entry. A path that is absolute, repeats `..`, or is empty is skipped
+/// defensively, and the answer is sorted so two runs over the same tree agree.
+fn parse_untracked(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut fields = text.split('\0');
+    while let Some(field) = fields.next() {
+        let bytes = field.as_bytes();
+        // `XY <path>`: two status columns, one space, at least one path byte.
+        if bytes.len() < 4 {
+            continue;
+        }
+        if matches!(bytes[0], b'R' | b'C') {
+            // The second field is the source path, not a status of its own.
+            let _ = fields.next();
+            continue;
+        }
+        if !bytes.starts_with(b"??") {
+            continue;
+        }
+        let path = &field[3..];
+        if untracked_path(path) {
+            paths.push(path.to_string());
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// A working-tree path a synthesized diff may name: relative, non-empty and without `..`.
+fn untracked_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('\0')
+        && !Path::new(value).is_absolute()
+        && !Path::new(value).components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 /// Splits the first `for-each-ref` line into the two tracking fields, in format order.
@@ -1456,6 +1530,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_untracked_list_reads_a_real_repository() {
+        let root = repository("untracked");
+        std::fs::create_dir_all(root.join("src").join("nested")).expect("create the directory");
+        std::fs::write(root.join("src").join("nested").join("deep.rs"), "x\n").expect("write");
+        std::fs::write(root.join("with space.txt"), "y\n").expect("write");
+        std::fs::write(root.join("a.txt"), "changed\n").expect("modify the tracked file");
+        std::fs::write(root.join(".gitignore"), "ignored.log\n").expect("write the ignore file");
+        std::fs::write(root.join("ignored.log"), "noise\n").expect("write the ignored file");
+
+        let listed = Git::default().list_untracked(&root).await.expect("a read");
+        // The ignore file is untracked too; the tracked modification and the ignored file are not.
+        assert_eq!(
+            listed,
+            vec![
+                ".gitignore".to_string(),
+                "src/nested/deep.rs".to_string(),
+                "with space.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untracked_list_keeps_only_the_untracked_entries() {
+        use super::parse_untracked;
+        // One porcelain answer with a modified tracked file, a staged addition, an ignored file,
+        // two untracked files at different depths, and a path with a space in it.
+        let text = " M tracked.txt\0A  staged.txt\0?? new.txt\0!! ignored.log\0\
+                    ?? src/nested/deep.rs\0?? with space.txt\0";
+        assert_eq!(
+            parse_untracked(text),
+            vec![
+                "new.txt".to_string(),
+                "src/nested/deep.rs".to_string(),
+                "with space.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untracked_list_is_empty_for_a_clean_repository() {
+        use super::parse_untracked;
+        assert_eq!(parse_untracked(""), Vec::<String>::new());
+        assert_eq!(parse_untracked(" M tracked.txt\0"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_untracked_list_skips_an_empty_or_escaping_path() {
+        use super::parse_untracked;
+        let text = "?? ../escape.txt\0?? H:/abs.txt\0?? \0?? ok.txt\0";
+        assert_eq!(parse_untracked(text), vec!["ok.txt".to_string()]);
+    }
+
+    #[test]
+    fn a_rename_does_not_desynchronize_the_untracked_list() {
+        use super::parse_untracked;
+        // A rename occupies two NUL fields, and the source field here is a path that itself
+        // starts with `??`, so reading it as an entry would invent an untracked file.
+        let text = "R  renamed.txt\0?? source-looking.txt\0?? real.txt\0";
+        assert_eq!(parse_untracked(text), vec!["real.txt".to_string()]);
+    }
+
+    #[test]
+    fn the_untracked_status_read_is_one_exact_argv() {
+        let read = argv(
+            Path::new("H:/ws"),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .expect("the untracked listing is an allowed read");
+        assert_eq!(
+            read,
+            vec![
+                OsString::from("-C"),
+                OsString::from("H:/ws"),
+                OsString::from("status"),
+                OsString::from("--porcelain=v1"),
+                OsString::from("-z"),
+                OsString::from("--untracked-files=all"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_prune_write_is_one_exact_shape_and_stays_read_forbidden() {
+        // Accepted by the write surface, with its exact tail after `-C <root>`.
+        assert_eq!(
+            write_argv(Path::new("H:/ws"), &["worktree", "prune"]),
+            vec![
+                "-C".to_string(),
+                "H:/ws".to_string(),
+                "worktree".to_string(),
+                "prune".to_string(),
+            ]
+        );
+        for shape in [
+            vec!["worktree", "prune", "--expire", "now"],
+            vec!["worktree", "prune", "-v"],
+            vec!["worktree", "prune", "--dry-run"],
+            vec!["worktree", "list"],
+            vec!["worktree", "move", "H:/a", "H:/b"],
+            vec!["worktree", "lock", "H:/ws"],
+        ] {
+            let error = argv_write(Path::new("H:/ws"), &shape)
+                .expect_err("this write shape must not be runnable");
+            assert!(
+                matches!(error, GitError::Forbidden { .. }),
+                "{shape:?}: {error:?}"
+            );
+        }
+        // Prune is a write, never a read.
+        assert!(matches!(
+            argv(Path::new("H:/ws"), &["worktree", "prune"]),
+            Err(GitError::Forbidden { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn a_revision_resolves_to_its_commit_id_and_an_unknown_one_to_none() {
         let root = repository("rev-sha");
         let git = Git::default();
@@ -1721,6 +1911,7 @@ mod tests {
                 vec![p, "status", "--porcelain=v1", "-z", "--", "a.txt"],
                 vec![p, "status", "--porcelain=v1", "-z", "--", "a.txt"],
             ),
+            (vec!["worktree", "prune"], vec!["worktree", "prune"]),
         ]
     }
 

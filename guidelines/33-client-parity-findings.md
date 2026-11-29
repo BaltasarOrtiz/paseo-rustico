@@ -2045,3 +2045,69 @@ base with a merge commit and the branch restored, a merge from base, a push that
 that fast-forwarded a clone's commit, a conflicted merge answered `MERGE_CONFLICT` with the tree aborted and the
 branch restored, and a push without origin refused with `Remote 'origin' is not configured.`.
 
+
+### P5.2 Forge and pull-request metadata (`odd/tasks/client-parity-p52-forge-pr.md`)
+
+The app can read the pull request of a workspace and the forge web address behind it. Two messages and one new
+checkout-status key; 601 tests green (535 before), four work units, two seam fixes and one probe. This phase is
+read-only: it never creates, merges or edits a pull request and never runs a mutating `gh`.
+
+- **Wire shapes.** `checkout_pr_status_request { cwd, requestId }` answers `checkout_pr_status_response
+  { payload }`. The payload carries `cwd`, `status: CheckoutPrStatus | null`, `githubFeaturesEnabled`,
+  `authState`, an optional `forge`, `error` (always written, `null` on success) and `requestId`. A status
+  carries `forge`, `projectPath`, `number`, `url`, `title`, `state`, `baseRefName`, `headRefName`, `isMerged`,
+  `isDraft` (default false), `mergeable` (MERGEABLE | CONFLICTING | UNKNOWN, default UNKNOWN), `checks[]`
+  (`{name,status,url}`), `checksStatus`, `reviewDecision`, `repoOwner` and `repoName`. `checkout_status` gains
+  `forgeWeb?: { host }`.
+- **Adapter.** `gh.rs` accepts exactly three argv shapes: `gh pr view --json <FIELDS>`, `gh pr list --state all
+  --head <head> --limit 10 --json <FIELDS>` and `gh auth status --hostname <host>`. There is no builder for
+  `create`, `merge`, `edit`, `api` or `-X`, and tests assert it. The program is `gh` from `PATH`, 30 s timeout,
+  `GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`, askpass cleared, no shell. `PrView` and every parser are
+  pure; the PR routes sit behind `GhApi`, so handler tests inject a fake and never spawn `gh`.
+- **Confinement.** The handler anchors `cwd` before any process; an unregistered directory is `NOT_ALLOWED`
+  with no remote read. A client branch reaches only the validated `--head` slot (no leading `-`, no `..`, no
+  whitespace), and the host is the literal `github.com`.
+- **Auth states.** No remote or no parseable origin: `no_remote`, `status: null`, no `forge` on the wire.
+  A non-GitHub host: its brand (gitlab, gitea, codeberg) or the bare hostname, `unauthenticated`, no probe.
+  A missing program: `cli_missing`; a non-zero probe: `unauthenticated`; a probe error: `error` with `UNKNOWN`;
+  authenticated with no PR: `status: null` and `error: null`; a `gh` failure: `status: null` with `UNKNOWN`;
+  a detached head asks nothing.
+- **forgeWeb.** Parsed from `origin` (scp-like first, then https/http/ssh, `git://` rejected), the host
+  lowercased, trailing dots stripped, default ports dropped, `ssh.github.com` mapped to `github.com`. The key is
+  absent when `origin` does not parse. `referenceRepository` needs a network `gh repo view` and is omitted.
+- **No cache.** One git read and, on github.com, one `gh` probe per request. The app's own query is
+  `staleTime: Infinity`, so nothing polls.
+
+Divergences from upstream, all deliberate and recorded in the feature document:
+
+1. No GraphQL merge facts: `github` and `forgeSpecific` are absent. `mergeable` still carries the `gh pr view`
+   value; both missing keys are optional on the wire.
+2. No `referenceRepository` in `forgeWeb`.
+3. No `glab`/`tea` support: a non-GitHub forge answers `unauthenticated` without a probe.
+4. No 30 s snapshot cache.
+5. No `statusCheckRollup` permission retry: a `gh` failure is `UNKNOWN` with `status: null`.
+6. Checks carry `name`, `status` and `url`; `workflow`, `duration`, `checkRunId`, `workflowRunId` and `traits`
+   are omitted (all optional).
+7. An unregistered `cwd` is `NOT_ALLOWED` instead of upstream's auto-created target.
+
+#### Probe evidence
+
+`parity-probe-pr-status.mjs` passed all 22 checks against the real client with a fake `gh` and the fake
+`claude`, on a temp repository and a dedicated `PASEO_HOME`: no origin and a non-git workspace are `no_remote`;
+an unregistered directory is `NOT_ALLOWED`; gitlab and an unknown host never run `gh`; an unauthenticated CLI;
+authenticated with no PR; a full open PR with two checks, owner/name and `projectPath`; a merged PR; a duplicate
+check keeping the newest failure; the list fallback preferring the open PR; a failed `gh` as `UNKNOWN`; a
+detached head asking nothing; `forgeWeb` for github.com and gitlab.com; and a fake-`gh` log containing only the
+three read shapes.
+
+
+Advisories:
+
+1. A branch name the S5 charset rejects answers a silent no PR; the charset is narrower than git's own branch
+   grammar. It is the mandated gate, not a bug.
+2. `is_merged` also requires a non-empty `mergedAt`; gh never sends an empty one, so the stricter check is inert.
+3. A non-default port stays in the `forge` of an unknown host.
+4. `workflowRunId` is usually absent from `statusCheckRollup`, so duplicate checks fall back to timestamps.
+5. Worst-case latency is the 30 s probe plus 30 s view plus 30 s list, and `gh` does not receive
+   `GIT_OPTIONAL_LOCKS=0`.
+6. The daemon tests name a GitHub URL as parse input only; no remote is reachable and no network call exists.

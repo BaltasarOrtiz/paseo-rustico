@@ -180,7 +180,7 @@ T3. Pure forge derivation and status mapping. S3, S6, S8. Route: delegated (writ
     Files: crates/paseo-daemon/src/forge.rs (new), crates/paseo-daemon/src/lib.rs.
 
 T4. Handler, routing and forgeWeb. S4, S6, S7, S9. Route: delegated (writer), sequential after T3.
-    Status: done (`T4_COMMIT`).
+    Status: done (`81709f3e9`).
     Files: crates/paseo-daemon/src/checkout_pr.rs (new), crates/paseo-daemon/src/ws.rs,
     crates/paseo-daemon/src/checkout.rs, crates/paseo-daemon/src/lib.rs,
     crates/paseo-daemon/tests/checkout_pr.rs (new), crates/paseo-daemon/tests/checkout_status.rs.
@@ -188,6 +188,7 @@ T4. Handler, routing and forgeWeb. S4, S6, S7, S9. Route: delegated (writer), se
 T5. Docs, probe and review. Route: inline (parent). guidelines/33-client-parity-findings.md section P5.2,
     parity-probe-pr-status.mjs in the upstream checkout, and an independent read-only review of the diff
     because the Risk line names items 2 and 3.
+    Status: done (this commit).
 
 ## Log
 
@@ -213,6 +214,21 @@ packages/protocol/src/git-remote.ts (55-135) and packages/server/src/services/gi
 (545-547, 4384-4630).
 
 L4 (deliberate divergences): S10 items 1-7. No mutation, no PR create, no network in tests.
+
+L5 (commits and checks): `6aa9b50af` opened the document; `7e2efd760` the proto types; `0e33f02d9` the
+empty forgeWeb literal that unblocked the workspace; `5d2cc36a5` the gh adapter; `17e5d8145` the detached-head
+fallback fix; `6f76dc1e8` the derivation; `81709f3e9` the handler and routing. `cargo fmt --all --check` clean,
+clippy 0 warnings, `cargo test --workspace --no-fail-fast` 601 passed / 0 failed (535 before).
+
+L6 (probe and review): `parity-probe-pr-status.mjs` with `run-pr-status-probe.ps1` passed 22 of 22 checks
+against the real client with a fake `gh` and the fake `claude`, on a temp repository and a dedicated
+`PASEO_HOME`; no real `gh`, no network, the daemon stopped by the pid that owned port 6874, and no
+`fake-claude` survived. The independent read-only review found no blockers. Advisories recorded: a branch the
+S5 charset rejects answers a silent no PR; `is_merged` also requires a non-empty `mergedAt`; a non-default
+port stays in the `forge` of an unknown host; `workflowRunId` is usually absent from the rollup, so duplicate
+checks fall back to timestamps; worst-case latency is the 30 s probe plus 30 s view plus 30 s list, and `gh`
+does not receive `GIT_OPTIONAL_LOCKS=0`; the tests name a GitHub URL as parse input only, with no reachable
+remote.
 
 Risk: item 2 (a client-supplied cwd and branch reach a credential-bearing CLI; prompt suppression and a closed
 argv whitelist are the control) and item 3 (two new messages and a new forgeWeb key on the checkout status

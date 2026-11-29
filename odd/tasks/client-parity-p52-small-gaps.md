@@ -162,12 +162,13 @@ T7. Close items. S4, S9. Route: delegated (writer), sequential after T1.
 
 T8. Directory sync metadata and the feature claim. S8, S9. Route: delegated (writer), sequential after T7
     (shares ws.rs).
-    Status: done (`T8_COMMIT`).
+    Status: done (`d7ec981c8`).
     Files: crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/src/state.rs, crates/paseo-daemon/tests/directory.rs.
 
 T9. Docs, probe and review. Route: inline (parent). guidelines/33 section P5.2b, a probe under
     H:/GitHub Projects/paseo-upstream-client, and an independent read-only review because the Risk line names
     items 1, 2 and 3.
+    Status: done (this commit).
 
 ## Log
 
@@ -185,6 +186,29 @@ L3 (scope decisions): all seven gaps. Untracked only for `uncommitted`. director
 claims the flag only with this metadata. Terminals answer `success: false` because there is no PTY.
 
 L4 (deliberate divergences): S11 items 1-7.
+
+L5 (commits and checks): `bfa9132dd` opened the document; `5484d30e1` the git adapter; `88e6b1b1c` the proto
+contract; `ffd3a8316` untracked in the legacy diff; `5c891a36e` clear attention; `e8456fa1f` custom icons;
+`b610281de` prune and the archive broadcast; `34e1ce092` close items; `d7ec981c8` directory sync. Two review
+blockers were fixed: `2d4d00b34` (claim `projectCustomIcon` and fall back to the automatic icon) and
+`22331a3e3` (untracked files in the modern diff stream). Small corrections: `0fbca4ca3` (ICO test fixture) and
+`e6bea9f1e` (clear attention even without a requestId). Final: `cargo fmt --all --check` clean, clippy
+0 warnings, `cargo test --workspace --no-fail-fast` 684 passed / 0 failed (601 before).
+
+L6 (probe and review): `parity-probe-p52b-gaps.mjs` with `run-p52b-probe.ps1` passed 22 of 22 checks against
+the real client with the fake `claude`, on a temp repository and a dedicated `PASEO_HOME`: both new feature
+claims, an untracked file in the legacy and the modern diff (and not in `base`), the ignored file absent, a
+stored icon served back, the three upload refusals with upstream's exact messages, automatic clearing, the
+snapshot/generation/cursor reasons on all three directory RPCs, a real permission attention that
+`clear_agent_attention` clears, and `close_items` archiving the agent and reporting both terminals unsupported.
+The independent review found two blockers (the missing `projectCustomIcon` claim with no automatic fallback, and
+untracked files absent from the modern stream the panel actually reads); both were fixed and a recheck limited to
+them answered BLOCKER FIXED for each, with no new severe issue.
+
+L7 (advisories after the recheck): the modern untracked text gets its own total budget on top of the tracked
+patch (bounded, up to ~4 MiB); every worktree subscription now runs one `git status` and reads up to the budget
+per second; the combined order is byte order rather than upstream's locale compare; a stored icon is checked for
+magic bytes only (the square rule runs at set time, and tampering is the only way around it).
 
 Risk: item 1 (the project registry and its icons are persisted and rewritten; agent archive/attention mutate
 stored records), item 2 (base64 upload bytes reach the filesystem, the icon path and the registry writes are

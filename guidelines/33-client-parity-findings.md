@@ -2111,3 +2111,52 @@ Advisories:
 5. Worst-case latency is the 30 s probe plus 30 s view plus 30 s list, and `gh` does not receive
    `GIT_OPTIONAL_LOCKS=0`.
 6. The daemon tests name a GitHub URL as parse input only; no remote is reachable and no network call exists.
+
+### P5.2b The smaller client gaps (`odd/tasks/client-parity-p52-small-gaps.md`)
+
+Seven remaining P5 gaps are closed: untracked files in the working-tree diff, `clear_agent_attention`,
+`close_items_request`, `directorySync`, `workspace_update` to every socket, `git worktree prune` and custom
+project icons. Eight work units, two review blockers fixed, one probe; 684 tests green (601 before).
+
+- **Untracked diff.** `git status --porcelain=v1 -z --untracked-files=all` names the `??` entries. Each becomes
+  an added `ParsedDiffFile` with a synthesized `@@ -0,0 +1,N @@` hunk; 1 MiB per file, binary and over-cap files
+  are marked, the shared total cap truncates the list. The legacy `uncommitted` path and the modern worktree
+  stream both include them; a revision head and `base` do not. The legacy `all` comparison stays refused.
+- **`clear_agent_attention`.** `agentId` is one id or an array; the three attention fields are cleared and
+  persisted; an unknown id is skipped, an archived agent is untouched, and a request without `requestId` clears
+  but emits no answer (upstream's own behaviour).
+- **`close_items_request`.** Agents are archived through `removal::archive` and listed with `archivedAt`;
+  failures are omitted, never a top-level error. There is no PTY, so every terminal answers `success: false`.
+- **`workspace_update` audience.** Archive/remove is broadcast on `push_events` to every legacy socket, in
+  addition to the asker's after-answer notice; create/update/switch stay asker-only, as upstream does.
+- **Worktree prune.** After a successful removal (the `git worktree remove` path or the directory fallback),
+  `git worktree prune` runs in the main repository, best effort, errors swallowed. Only that exact shape is
+  admitted by the write whitelist.
+- **Custom icons.** `project.icon.set/get` with upstream's shapes. Uploads are base64, at most 512 KiB, PNG,
+  JPEG, GIF, WebP or ICO, square and at most 1024x1024, with upstream's exact refusal strings. The bytes live
+  under `PASEO_HOME/projects/icons/` and the project's `customIconRevision` is rewritten atomically under
+  `workspace_write`; an unreadable registry is never overwritten. `automatic` clears it, and `get` falls back to
+  the project's automatic favicon. `projectCustomIcon` is claimed, so the app renders the icon field and takes
+  the project-scoped endpoint.
+- **`directorySync`.** Snapshot-only metadata on `fetch_agents`, `fetch_workspaces` and `project.list` when the
+  request carries `sync`: a per-process `generation`, `headSeq: 0`, `mode: "snapshot"` and `no_cursor`,
+  `generation_changed` or `cursor_expired`. The feature is claimed only with this metadata.
+
+Divergences (S11): `all` stays refused; untracked overflow truncates instead of failing the snapshot;
+`clear_agent_attention` answers unknown ids and sends an empty `agents` array; every terminal is
+`success: false`; the archive broadcast can duplicate the asker's notice; `directorySync` has no delta log,
+`syncSeq` or live `generation`/`seq`; the icon file is named by a hex of the project id, not a SHA-256.
+
+#### Probe evidence
+
+`parity-probe-p52b-gaps.mjs` passed all 22 checks against the real client with the fake `claude`, on a temp
+repository and a dedicated `PASEO_HOME`: `directorySync` and `projectCustomIcon` claimed; an untracked file in
+the legacy and the modern diff (and never in `base`); the ignored file absent; a stored icon served back; the
+three upload refusals exact; automatic clearing; the three sync reasons on all three RPCs; a real permission
+attention cleared by `clear_agent_attention`; and `close_items` archiving the agent while both terminals answer
+`success: false`. No real `gh`, no network, and the daemon stopped by the pid that owned its port.
+
+Review: the first pass found two blockers, both real: the icon feature was not claimed and `get` had no
+automatic fallback, so the app never rendered or called it; and untracked files were added only to
+`checkout.diff.get`, which the app never calls, while its panel reads the modern stream. Both were fixed and a
+recheck limited to them answered BLOCKER FIXED for each, with no new severe issue.

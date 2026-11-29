@@ -114,8 +114,8 @@ async fn a_staged_new_file_is_reported_as_new() {
     let repo = Repo::new("new-file");
     repo.write("a.txt", "hello\n");
     repo.commit("one");
-    // `git diff HEAD` compares the index too, so the file must be staged to appear: an untracked
-    // file is not part of the comparison this request asks for.
+    // `git diff HEAD` compares the index too, so the file must be staged to appear, while an
+    // untracked file is added to the comparison by the untracked walk instead of by the patch.
     repo.write("b.txt", "fresh\n");
     repo.git(&["add", "b.txt"]);
 
@@ -414,5 +414,243 @@ async fn a_patch_past_the_total_cap_stops_and_says_it_is_short() {
         payload["files"],
         json!([]),
         "the file the cap cut is not a patch and is dropped"
+    );
+}
+
+#[tokio::test]
+async fn an_untracked_text_file_is_part_of_the_uncommitted_comparison() {
+    let repo = Repo::new("untracked-text");
+    repo.write("a.txt", "before\n");
+    repo.commit("one");
+    repo.write("a.txt", "after\n");
+    repo.write("b.txt", "one\ntwo\n");
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked",
+    )
+    .await;
+
+    assert_eq!(payload["error"], json!(null));
+    // The tracked change is still there, and the untracked file follows it.
+    assert_eq!(by_path(&payload), ["a.txt", "b.txt"]);
+
+    let untracked = file(&payload, "b.txt");
+    assert_eq!(untracked["isNew"], json!(true));
+    assert_eq!(untracked["isDeleted"], json!(false));
+    assert_eq!(untracked["additions"], json!(2));
+    assert_eq!(untracked["deletions"], json!(0));
+    assert_eq!(untracked["status"], json!("ok"));
+    assert!(
+        untracked.get("oldPath").is_none(),
+        "an untracked file came from nowhere: {untracked}"
+    );
+    assert_eq!(
+        untracked["hunks"],
+        json!([{
+            "oldStart": 0,
+            "oldCount": 0,
+            "newStart": 1,
+            "newCount": 2,
+            "lines": [
+                { "type": "header", "content": "@@ -0,0 +1,2 @@" },
+                { "type": "add", "content": "one" },
+                { "type": "add", "content": "two" }
+            ]
+        }])
+    );
+}
+
+#[tokio::test]
+async fn an_ignored_file_is_not_an_untracked_change() {
+    let repo = Repo::new("untracked-ignored");
+    repo.write(".gitignore", "ignored.txt\n");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    repo.write("ignored.txt", "not for the panel\n");
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-ignored",
+    )
+    .await;
+
+    assert_eq!(payload["error"], json!(null));
+    assert_eq!(
+        by_path(&payload),
+        Vec::<String>::new(),
+        "an ignored file is not a change: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn the_base_comparison_never_includes_an_untracked_file() {
+    let repo = Repo::new("untracked-base");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    repo.write("untracked.txt", "fresh\n");
+
+    let (_harness, mut ws) = daemon_over(repo.root(), Some("main")).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "base", "baseRef": "main" }),
+        "d-base-untracked",
+    )
+    .await;
+
+    assert_eq!(payload["error"], json!(null));
+    assert_eq!(
+        by_path(&payload),
+        Vec::<String>::new(),
+        "a base comparison is between commits: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn an_untracked_binary_file_is_reported_without_hunks() {
+    let repo = Repo::new("untracked-binary");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    repo.write_bytes("image.bin", &[0x00, 0x01, 0x02, 0xff, 0x7f]);
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked-binary",
+    )
+    .await;
+
+    let binary = file(&payload, "image.bin");
+    assert_eq!(binary["isNew"], json!(true));
+    assert_eq!(binary["status"], json!("binary"));
+    assert_eq!(binary["hunks"], json!([]));
+    assert_eq!(binary["additions"], json!(0));
+    assert_eq!(binary["deletions"], json!(0));
+}
+
+#[tokio::test]
+async fn an_untracked_file_over_the_cap_is_too_large() {
+    let repo = Repo::new("untracked-cap");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    // One byte past the per-file cap, so the file is not read as text.
+    repo.write("big.txt", &"x".repeat(1024 * 1024 + 1));
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked-cap",
+    )
+    .await;
+
+    assert_eq!(payload["error"], json!(null));
+    let capped = file(&payload, "big.txt");
+    assert_eq!(capped["isNew"], json!(true));
+    assert_eq!(capped["status"], json!("too_large"));
+    assert_eq!(capped["hunks"], json!([]));
+    assert_eq!(capped["additions"], json!(0));
+    assert_eq!(capped["deletions"], json!(0));
+}
+
+#[tokio::test]
+async fn a_nested_untracked_path_and_a_path_with_a_space_appear_as_they_are() {
+    let repo = Repo::new("untracked-paths");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    repo.write("nested/deep/file.txt", "one\n");
+    repo.write("with space.txt", "only line\n");
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked-paths",
+    )
+    .await;
+
+    assert_eq!(
+        by_path(&payload),
+        ["nested/deep/file.txt", "with space.txt"]
+    );
+    assert_eq!(
+        file(&payload, "nested/deep/file.txt")["additions"],
+        json!(1)
+    );
+    let spaced = file(&payload, "with space.txt");
+    assert_eq!(spaced["additions"], json!(1));
+    // A one-line region omits the count, which is what git writes for a new file too.
+    assert_eq!(
+        spaced["hunks"][0]["lines"],
+        json!([
+            { "type": "header", "content": "@@ -0,0 +1 @@" },
+            { "type": "add", "content": "only line" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_empty_untracked_file_reports_no_additions() {
+    let repo = Repo::new("untracked-empty");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    repo.write("empty.txt", "");
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked-empty",
+    )
+    .await;
+
+    assert_eq!(payload["error"], json!(null));
+    let empty = file(&payload, "empty.txt");
+    assert_eq!(empty["isNew"], json!(true));
+    assert_eq!(empty["status"], json!("ok"));
+    assert_eq!(empty["additions"], json!(0));
+    assert_eq!(empty["deletions"], json!(0));
+    // No line, so no hunk: the file is new and holds nothing.
+    assert_eq!(empty["hunks"], json!([]));
+}
+
+#[tokio::test]
+async fn the_untracked_list_stops_when_the_total_budget_is_spent() {
+    let repo = Repo::new("untracked-budget");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    // Three files of 900 KiB each: the first two fit under the total cap, the rest cannot.
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        repo.write(&format!("big-{name}"), &"x".repeat(900 * 1024));
+    }
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = diff(
+        &mut ws,
+        repo.root(),
+        json!({ "mode": "uncommitted" }),
+        "d-untracked-budget",
+    )
+    .await;
+
+    // An overflowing untracked list is truncated, not a failed snapshot.
+    assert_eq!(payload["error"], json!(null));
+    assert!(payload.get("diffTooLarge").is_none());
+    let paths = by_path(&payload);
+    assert!(
+        paths.iter().any(|path| path == "big-a.txt"),
+        "the first files survive the cut: {paths:?}"
     );
 }

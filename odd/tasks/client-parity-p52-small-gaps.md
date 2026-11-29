@@ -127,7 +127,7 @@ S11. Deliberate divergences:
 
 T1. Wire contract and session wiring for clear-attention, close-items, project icons and directory sync.
     S3, S4, S7, S8, S9. Route: delegated (writer), parallel with T2.
-    Status: done (`T1_COMMIT`).
+    Status: done (`88e6b1b1c`).
     Files: crates/paseo-proto/src/attention.rs, crates/paseo-proto/src/project.rs,
     crates/paseo-proto/src/agents.rs, crates/paseo-proto/src/workspaces.rs,
     crates/paseo-proto/src/session.rs (and a new crates/paseo-proto/src/directory.rs if it keeps the sync types
@@ -139,6 +139,7 @@ T2. Git adapter: untracked listing and the worktree-prune write shape. S2, S6, S
     Files: crates/paseo-daemon/src/git.rs only.
 
 T3. Untracked files in the uncommitted diff. S2, S9. Route: delegated (writer), parallel with T4 and T5.
+    Status: done (`T3_COMMIT`).
     Files: crates/paseo-daemon/src/checkout.rs, crates/paseo-daemon/tests/checkout_diff.rs.
 
 T4. Clear agent attention. S3, S9. Route: delegated (writer), parallel with T3 and T5.

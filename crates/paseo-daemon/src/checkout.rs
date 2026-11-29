@@ -8,13 +8,15 @@
 //! payload's own `error` field, so the panel stays on screen with a reason instead of losing the
 //! request, and a workspace that is not a repository is a report rather than a failure.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use paseo_model::workspace::Workspace;
 use paseo_proto::checkout::{
     CheckoutDiffCompare, CheckoutDiffGetPayload, CheckoutDiffGetRequest, CheckoutDiffGetResponse,
     CheckoutDiffMode, CheckoutError, CheckoutErrorCode, CheckoutStatusGit, CheckoutStatusNotGit,
-    CheckoutStatusPayload, CheckoutStatusRequest, CheckoutStatusResponse, ParsedDiffFile,
+    CheckoutStatusPayload, CheckoutStatusRequest, CheckoutStatusResponse, DiffFileStatus, DiffHunk,
+    DiffLine, DiffLineKind, ParsedDiffFile,
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
@@ -137,7 +139,158 @@ async fn diff_files(
         Err(error) => return Err(failed(git, &anchor.cwd, error).await),
     };
     let parsed = patch::parse(&patch.text, patch.truncated);
-    Ok((parsed.files, parsed.too_large.then_some(true)))
+    let mut files = parsed.files;
+    // Only the panel's default view shows the working tree as it is, so only it sees files git
+    // does not track yet (S2). A base comparison stays a comparison between commits.
+    if compare.mode == CheckoutDiffMode::Uncommitted {
+        append_untracked(git, &anchor, &mut files, patch.text.len()).await;
+    }
+    Ok((files, parsed.too_large.then_some(true)))
+}
+
+/// Appends the working tree's untracked files to an `uncommitted` comparison.
+///
+/// `used` is how much of [`patch::TOTAL_CAP`] the tracked patch already took. The rest of the cap
+/// bounds the synthesized text: the first untracked file that would not fit ends the list instead
+/// of failing the whole snapshot (S11.2). A listing git cannot produce leaves the answer as the
+/// tracked patch alone, which is what this daemon reported before untracked files were added.
+async fn append_untracked(
+    git: &Git,
+    anchor: &Anchor,
+    files: &mut Vec<ParsedDiffFile>,
+    used: usize,
+) {
+    let Ok(paths) = git.list_untracked(&anchor.cwd).await else {
+        return;
+    };
+    // `git status` names each path from the repository root, which is not the workspace directory
+    // when the workspace is a subdirectory of it.
+    let root = match git.rev_parse_toplevel(&anchor.cwd).await {
+        Ok(root) => PathBuf::from(root),
+        Err(_) => anchor.cwd.clone(),
+    };
+    let mut budget = used.min(patch::TOTAL_CAP);
+    for path in paths {
+        let Some(file) = untracked_file(&root, &path) else {
+            continue;
+        };
+        let cost = synthesized_len(&file);
+        if budget.saturating_add(cost) > patch::TOTAL_CAP {
+            break;
+        }
+        budget += cost;
+        files.push(file);
+    }
+}
+
+/// Bytes of one untracked file this daemon reads before calling it `too_large`.
+const UNTRACKED_CAP: u64 = 1024 * 1024;
+
+/// Bytes of an untracked file scanned for a NUL, which makes it binary.
+const BINARY_SCAN: usize = 8 * 1024;
+
+/// One untracked file as the comparison reports it.
+///
+/// `None` for anything that is not a readable regular file under `root`: a directory, a symlink, a
+/// path git named but the filesystem no longer holds, or anything else that is not a file.
+fn untracked_file(root: &Path, path: &str) -> Option<ParsedDiffFile> {
+    let full = root.join(path);
+    if !std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+
+    let bytes = read_prefix(&full, UNTRACKED_CAP + 1)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > UNTRACKED_CAP {
+        return Some(untracked_without_text(path, DiffFileStatus::TooLarge));
+    }
+    if bytes.iter().take(BINARY_SCAN).any(|byte| *byte == 0) {
+        return Some(untracked_without_text(path, DiffFileStatus::Binary));
+    }
+    // A path is not a promise that the bytes are text, so an invalid sequence must not panic.
+    Some(untracked_text(path, &String::from_utf8_lossy(&bytes)))
+}
+
+/// At most `cap` bytes of `path`, or `None` when it cannot be read.
+fn read_prefix(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// An untracked file that carries no text, because it is binary or was not read.
+fn untracked_without_text(path: &str, status: DiffFileStatus) -> ParsedDiffFile {
+    ParsedDiffFile {
+        path: path.to_string(),
+        old_path: None,
+        is_new: true,
+        is_deleted: false,
+        additions: 0,
+        deletions: 0,
+        hunks: Vec::new(),
+        status,
+    }
+}
+
+/// A text untracked file as one hunk of additions.
+///
+/// A trailing newline ends the last line instead of adding an empty one, so an empty file is zero
+/// lines and carries no hunk at all. The header follows git's own shape for a new file, which
+/// omits the count when the region holds one line.
+fn untracked_text(path: &str, text: &str) -> ParsedDiffFile {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').collect()
+    };
+    let count = u64::try_from(lines.len()).unwrap_or(u64::MAX);
+
+    let hunks = if lines.is_empty() {
+        Vec::new()
+    } else {
+        let header = if count == 1 {
+            "@@ -0,0 +1 @@".to_string()
+        } else {
+            format!("@@ -0,0 +1,{count} @@")
+        };
+        let mut hunk_lines = Vec::with_capacity(lines.len() + 1);
+        hunk_lines.push(DiffLine {
+            kind: DiffLineKind::Header,
+            content: header,
+        });
+        hunk_lines.extend(lines.into_iter().map(|line| DiffLine {
+            kind: DiffLineKind::Add,
+            content: line.to_string(),
+        }));
+        vec![DiffHunk {
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: count,
+            lines: hunk_lines,
+        }]
+    };
+
+    ParsedDiffFile {
+        path: path.to_string(),
+        old_path: None,
+        is_new: true,
+        is_deleted: false,
+        additions: count,
+        deletions: 0,
+        hunks,
+        status: DiffFileStatus::Ok,
+    }
+}
+
+/// How much of the total budget one untracked file's synthesized text takes.
+fn synthesized_len(file: &ParsedDiffFile) -> usize {
+    file.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.content.len() + 1)
+        .sum()
 }
 
 /// What the requested comparison compares against, or why it cannot be asked for.

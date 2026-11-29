@@ -88,7 +88,9 @@ S8. Merge and merge-from-base.
     when the operation ran in the same checkout. A conflict is detected from `diff --name-only
     --diff-filter=U`, `status --porcelain`, or git's `CONFLICT|Automatic merge failed` text (`ls-files` is
     not in the read whitelist and is not added);
-    `git merge --abort` runs, then `MERGE_CONFLICT`. If the base's worktree path does not anchor to a
+    `git merge --abort` runs, then `MERGE_CONFLICT`; when the abort reports nothing to abort (a squash
+    merge leaves no `MERGE_HEAD`), `git reset --merge` clears the unmerged index, a deliberate improvement over
+    upstream. If the base's worktree path does not anchor to a
     registered workspace, refuse `NOT_ALLOWED` and run nothing.
     merge-from-base: same clean check (message `Working directory has uncommitted changes.`), resolve the base
     as above, pick the local or `origin/<name>` ref that is furthest ahead (`rev-list --left-right --count`),
@@ -111,7 +113,8 @@ S10. Adapter and confinement (mandatory architecture).
        element.
      - `git::anchor` stays the only entry: every handler anchors `cwd` first and answers `NOT_ALLOWED` for
        `AnchorError`.
-     - Client paths go through `files::confine` before the adapter and are re-validated structurally there.
+     - Client paths are validated by `guarded_paths` (relative, no `..`, no `.git`) and re-validated
+       structurally by the adapter's `path_name`.
      - Mutations serialize on a new `DaemonState::git_write` mutex, held for one request and never across a
        nested acquisition. Worktree create/archive keep `worktree_write`.
      - New daemon module `checkout_write.rs` holds the handlers; `ws.rs` routes it from `dispatch_reads` after
@@ -130,6 +133,7 @@ S12. Tests. RED first: the test that pins each rule is written and observed fail
 ## Tasks
 
 T1. Wire types and session wiring. S3, S4, S11. Route: delegated (writer), parallel with T2 and T3.
+    Status: done (`7f23acb9b`).
     Files: `crates/paseo-proto/src/checkout_write.rs` (new), `crates/paseo-proto/src/lib.rs`,
     `crates/paseo-proto/src/session.rs`. Four wiring points per message: the `KnownMessage` variant with an
     explicit `#[serde(rename)]`, the `TYPES` entry, `later_type` and `later_request_id`. Box the response
@@ -137,25 +141,30 @@ T1. Wire types and session wiring. S3, S4, S11. Route: delegated (writer), paral
     `error: null`, and `request_id` extraction for every request.
 
 T2. Adapter write surface. S10, S2, S11. Route: delegated (writer), parallel with T1 and T3.
+    Status: done (`56628941a`).
     Files: `crates/paseo-daemon/src/git.rs` only. Add `WRITE_TIMEOUT`, `argv_write`, `run_write`, the typed
     helpers (add_all, commit, checkout, checkout_new_tracking, merge, merge_squash, merge_abort, pull, push,
     reset_paths, rm_cached, checkout_paths, clean_paths, status_paths) and unit tests that pin every accepted
     shape and every refused one (unknown verb, extra flag, absolute path, `..`, `.git`, leading `-`).
 
 T3. Test fixtures. S12. Route: delegated (writer), parallel with T1 and T2.
+    Status: done (`dcd24d0ab`).
     Files: `crates/paseo-daemon/tests/common/git_repo.rs` only. Add `add_remote`, `create_branch`,
     `checkout`, `push_branch`, `set_upstream`, `clone_from`, and a conflicting-commit helper. No production
     code, no behaviour change to existing helpers.
 
 T4. Handlers: discard, switch, commit. S5, S6, S9, S10. Route: delegated (writer), sequential after T1-T3.
+    Status: done (`4c38fa99e`).
     Files: `crates/paseo-daemon/src/checkout_write.rs` (new), `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/src/state.rs`, daemon module registration, new integration tests under
     `crates/paseo-daemon/tests/`. Includes the `workspace_update` notice on switch.
 
 T5. Handlers: pull and push. S7, S10. Route: delegated (writer), sequential after T4.
+    Status: done (`6dc012a63`).
     Same `checkout_write.rs` and tests; the push target resolution lives in one function under 100 lines.
 
 T6. Handlers: merge and merge-from-base. S8, S10. Route: delegated (writer), sequential after T5.
+    Status: done (`efaa092ec`).
     Same `checkout_write.rs` and tests; conflict detection is one helper reused by both.
 
 T7. Docs, probe and review. Route: inline (parent). `guidelines/33-client-parity-findings.md` section M19,
@@ -193,9 +202,31 @@ L5 (deliberate divergences):
     and its descriptor carries no branch: the client reads the branch from `checkout_status`.
  4. Diff refresh is the next `push_diffs` tick, not an immediate scheduled refresh.
  5. Merge-to-base refuses `NOT_ALLOWED` when the base's worktree is not a registered workspace.
+ 6. A conflicted squash merge is reset with `git reset --merge` after `merge --abort` reports nothing to
+    abort; upstream leaves the index unmerged and the branch switched.
 
 L6 (delivery): forecast is above 400 authored lines, so the work is committed per task and the chain strategy is
 asked once before any pull request; no push, PR or merge runs without the user's word.
+
+L7 (commits): `f6c46d09c` opened the document; `7f23acb9b` the proto types; `56628941a` the adapter write
+surface; `dcd24d0ab` the fixtures; `4c38fa99e` discard, switch and commit; `6dc012a63` pull and push;
+`efaa092ec` merge and merge-from-base; `3ccbde3b9` and `c0afc6741` corrected the document.
+
+L8 (evidence): `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets` 0 warnings;
+`cargo test --workspace --no-fail-fast` 535 passed / 0 failed (490 before). RED was observed per unit: 12
+reversible tests against the missing module, 9 remote tests, 11 merge tests and 1 fixture smoke test.
+
+L9 (corrections found before the unit's first commit of each affected task): the linked-worktree pull abort
+(`.git` is a file there, so the abort was skipped) reproduced as a leftover `UU` entry and was fixed by
+resolving `rev-parse --git-dir`; the dead `%(push)` arm was proven unreachable against real git and removed.
+
+L10 (review and probe): an independent read-only review found one blocker - a conflicted `merge --squash`
+leaves no `MERGE_HEAD`, so `merge --abort` failed and the index stayed unmerged with the base checked out -
+and `git reset --merge` now clears it and lets the branch be restored, with a regression test. The probe
+`parity-probe-git-writes.mjs` passed all 30 checks against the real client with the fake provider, on a temp
+repository and a local bare remote. Final: `cargo fmt --check` clean, clippy 0 warnings, 535 passed / 0 failed.
+
+T7. Status: done (the guideline section, `parity-probe-git-writes.mjs` and the final documentation commit).
 
 Risk: item 1 (discard resets the index and working tree and deletes untracked files; merge/pull rewrite refs and
 can abort a conflicted state), item 2 (client-supplied refs, remotes and paths reach git argv and the filesystem;

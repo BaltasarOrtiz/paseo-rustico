@@ -1952,3 +1952,96 @@ Advisories:
 answering as such with its directory on disk, a repeated slug taking `-1` with branch `-2`, both listed with a
 branch and a head, one archived by workspace id with its directory gone, the other archived by path with
 `scope: worktree`, the list empty again, and a plain checkout refused as `NOT_ALLOWED`.
+
+### M19 The app's git writes (`odd/tasks/client-parity-m19-git-writes.md`)
+
+The app can commit, merge, pull, push, switch branches and discard changes in a registered workspace. Seven
+request families and fourteen messages; 535 tests green (490 before), six work units, one review-driven fix
+and four documentation commits. This is the daemon's first general mutating git: every verb is confined to a registered workspace and
+to an exact argument shape.
+
+- **Wire shapes.** Requests carry their fields at the root, responses nest them under `payload`, and `error`
+  is always written: `null` on success or `{code, message}` with `NOT_GIT_REPO | NOT_ALLOWED |
+  MERGE_CONFLICT | UNKNOWN`. `checkout_merge_from_base_request` is served too because the app calls it; it is
+  the seventh family.
+- **Adapter.** `git.rs` keeps its read whitelist untouched and gains a separate write surface: `argv_write`
+  accepts only literal shapes (`add -A`, `commit -m`, `checkout`, `checkout -b ... --track`, `merge`,
+  `merge --squash`, `merge --abort`, `rebase --abort`, `reset --merge`, `pull`, the three push forms and the five
+  `--literal-pathspecs ... -- <paths>` forms). Refs, branches, remotes and paths are checked structurally before
+  a process exists; no shell is used. Writes run with `GIT_TERMINAL_PROMPT=0` and the 120 s timeout, and
+  deliberately without `GIT_OPTIONAL_LOCKS=0` because a write needs its mandatory locks.
+- **Confinement.** Every handler anchors `cwd` through `git::anchor` first; anything outside a registered
+  workspace is `NOT_ALLOWED`. Mutations serialize on `DaemonState::git_write`, acquired after the anchor and
+  dropped before the answer.
+- **Commit.** `git add -A` when `addAll` is not false, then `git commit -m`. A missing or blank message
+  commits `Update files`: this daemon has no LLM generator, and that constant is upstream's own generation
+  fallback. A non-repository is `NOT_GIT_REPO`.
+- **Switch.** `safe_ref` first; an unknown branch is `Branch not found: {branch}`, a dirty tree is
+  `Working directory has uncommitted changes. Commit or stash before switching branches.` A local branch runs
+  `checkout` (nothing when it is already current); a remote-only one runs `checkout -b <branch> --track
+  <remote>/<branch>` and answers `source: "remote"`. Success queues a caller-only `workspace_update` after
+  the answer.
+- **Discard.** The upstream sequence: `reset -q HEAD -- <paths>` (or `rm --cached` on an unborn HEAD),
+  classify `status --porcelain=v1 -z`, then `checkout -q -- <tracked>` and `clean -fd -q -- <untracked>`.
+  Absolute paths, `..` and any `.git` component are `NOT_ALLOWED`; an empty list is a success no-op.
+- **Pull.** The current branch is required, then exactly `git pull`. A failure aborts the state git left behind
+  (`merge --abort` when `MERGE_HEAD` exists, `rebase --abort` for a rebase) and answers `UNKNOWN`: a
+  conflicted pull is never `MERGE_CONFLICT`. The git dir comes from `rev-parse --git-dir`, so a linked
+  worktree is aborted too.
+- **Push.** The current branch is required, then the target is resolved from `for-each-ref` atoms (no
+  `git config`): the branch's upstream first (`push -u <remote> HEAD:refs/heads/<head>`), then a first publish
+  to origin (`push -u origin <branch>`), then `Remote 'origin' is not configured.` Without origin and with a
+  differently named upstream: `Push did not send '{branch}' to '{remote}/{head}' because the branch names
+  differ. Push it from a terminal instead.`
+- **Merge.** The current branch merges into its base, in the checkout that holds the base when that path anchors
+  to a registered workspace (otherwise `NOT_ALLOWED` and nothing runs). It runs `checkout <base>`, `merge
+  <current>` (or `--squash` plus `Squash merge {current} into {base}`), and restores the original branch when
+  the merge ran in the request's own checkout. A conflict is detected from `diff --diff-filter=U`, porcelain
+  unmerged states or git's `CONFLICT|Automatic merge failed` text, aborted with `merge --abort`, and answered
+  `MERGE_CONFLICT` `Merge conflict while merging {current} into {base}`. A conflicted squash leaves no
+  `MERGE_HEAD`, so the abort falls back to `git reset --merge`, which clears the index and lets the branch be
+  restored; upstream leaves that state behind.
+- **Merge from base.** After the clean check (default true), it picks the local or `origin/<name>` ref that is
+  further ahead and runs `merge <best>` in the request's checkout without checking out the base. A conflict
+  answers `Merge conflict while merging {base} into {current}. Please merge manually.`
+
+Advisories:
+
+1. No LLM commit-message generation: a blank message always commits `Update files`, upstream's own fallback.
+   The app's commit action sends no message, so every commit from the app gets that subject.
+2. A custom `remote.<name>.push` refspec is not honoured. `%(push)` resolves to a remote-tracking ref, not a
+   refspec, and `git config` is not in the read whitelist; Push follows the upstream (always with `-u`) or
+   publishes to origin under the branch's own name.
+3. `git pull` and `git push` reach the network in production. Tests use only temp bare repositories; a
+   repository with no configured remote answers the named refusal.
+4. The switch `workspace_update` is caller-only and its descriptor has no branch field (upstream's descriptor
+   has none either); the client reads the branch from `checkout_status`.
+5. Diff streams refresh on the next `push_diffs` tick, not immediately after the mutation.
+6. `git_write` is one global mutex, not one per repository. Worktree create and archive keep
+   `worktree_write`, so a merge and a worktree create can still interleave in one repository; git's own locks
+   decide.
+7. Merge-to-base reads the current branch, the base and the worktree list before it takes `git_write`; upstream
+   takes no lock at all, but a concurrent switch can make those reads stale.
+8. A squash merge with nothing to commit fails as upstream's does, because `git commit` exits non-zero.
+9. `checkout_switch_branch` treats untracked files as dirty, as upstream's `--untracked-files=normal` does.
+10. Merge-to-base answers `UNKNOWN` `Not a git repository: {cwd}`; merge-from-base reaches `NOT_GIT_REPO`
+    through the shared git mapping, as upstream does.
+11. `ls-files` is not in the read whitelist and was not added; conflict detection uses `diff` and porcelain.
+12. `add -A` respects `.gitignore`, as upstream's does.
+13. A merged base that is checked out in a worktree outside every registered workspace is refused rather than
+    written through.
+14. The registry is never written by these handlers; the branch lives in git, and the persisted record is not
+    refreshed on a switch.
+15. A conflicted squash merge is reset with `git reset --merge`; the review reproduced upstream leaving the
+    index unmerged and the checkout on the base branch.
+
+#### Probe evidence
+
+`parity-probe-git-writes.mjs` passed all 30 checks against a daemon with the fake `claude`, on a temp
+repository with a local bare remote: a commit with no message landing `Update files`, a trimmed message, a
+local switch, a dirty refusal with the exact message, an unknown branch, a discard that restored a tracked file
+and removed an untracked one while leaving an unnamed staged path alone, `.git` and `../` refusals, a merge to
+base with a merge commit and the branch restored, a merge from base, a push that reached the bare remote, a pull
+that fast-forwarded a clone's commit, a conflicted merge answered `MERGE_CONFLICT` with the tree aborted and the
+branch restored, and a push without origin refused with `Remote 'origin' is not configured.`.
+

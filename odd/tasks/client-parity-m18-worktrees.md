@@ -99,7 +99,7 @@ S18. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | --- | --- | --- | --- | --- |
 | T24.1 | Wire types, `workspace_update`, and the worktree list | S2-S4 | inline | done |
 | T24.2 | Create: slug, path, branch, record and the push | S5-S10 | inline | done |
-| T24.3 | Archive: records, agents and the directory | S11-S14 | inline | pending |
+| T24.3 | Archive: records, agents and the directory | S11-S14 | inline | done |
 
 Route declaration: three sequential slices, each one module plus its wiring and tests, all inline. The Writer
 trigger does not hold: the slices build on the same module in order, so there is no independent pair. Forecast:
@@ -125,6 +125,14 @@ L5 (2026-11-29): T24.2 RED observed with the create arm disabled: two tests answ
     `workspace_write` lock, and a failed write undoes the worktree. The `workspace_update` upsert rides a new
     socket `notices` queue so it always follows the answer. Upstream's errorCode vocabulary is kept
     (`unknown`, `unknown_branch`); this unit adds no code of its own because the client only displays it.
+L6 (2026-11-29): T24.3 RED observed with the archive arm disabled: the archive tests answered
+    `unsupported_request`. GREEN: the target resolves from the path, the id or the branch; ownership needs a
+    `.worktrees` component and a Paseo-owned record; the last reference removes the directory and a second
+    record keeps it. Two real defects surfaced while probing. (1) `for agent in state.agents.read().await.clone()`
+    kept the read guard alive for the whole loop, so the write inside deadlocked the socket: the clone is now
+    bound to a variable first. (2) Ownership demanded a resolvable repository root before refusing a directory,
+    so a plain checkout answered `UNKNOWN` instead of `NOT_ALLOWED`; the root is now optional and only removal
+    needs it.
 Risk: item 1 (the persisted workspace registry is written and directories are deleted), item 3 (six new messages
 are contract, including `workspace_update`, which M13 recorded as never pushed) and item 5 (git gains its first
 mutating verbs, `worktree add` and `worktree remove`).

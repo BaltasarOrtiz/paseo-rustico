@@ -6,6 +6,7 @@
 //! repository's own `.worktrees` directory.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use paseo_model::project::Project;
 use paseo_model::workspace::{Workspace, WorkspaceKind};
@@ -14,8 +15,10 @@ use paseo_proto::project::ProjectDescriptor;
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdate, WorkspaceUpdatePayload};
 use paseo_proto::worktrees::{
-    CreatePaseoWorktreePayload, CreatePaseoWorktreeRequest, CreatePaseoWorktreeResponse,
-    PaseoWorktree, PaseoWorktreeListPayload, PaseoWorktreeListRequest, PaseoWorktreeListResponse,
+    ArchiveScope, CreatePaseoWorktreePayload, CreatePaseoWorktreeRequest,
+    CreatePaseoWorktreeResponse, PaseoWorktree, PaseoWorktreeArchivePayload,
+    PaseoWorktreeArchiveRequest, PaseoWorktreeArchiveResponse, PaseoWorktreeListPayload,
+    PaseoWorktreeListRequest, PaseoWorktreeListResponse,
 };
 use serde_json::Map;
 
@@ -387,8 +390,304 @@ async fn available_branch(
     Ok(candidate)
 }
 
+/// One archive's target: the directory and the repository it belongs to.
+struct Target {
+    /// The worktree directory, as stored.
+    path: String,
+    /// The main repository's root, when it can be proven.
+    repo_root: Option<String>,
+}
+
+/// Answers one `paseo_worktree_archive_request`.
+async fn archive(state: &Arc<DaemonState>, request: &PaseoWorktreeArchiveRequest) -> Answered {
+    let mut notices = Vec::new();
+    let outcome = run_archive(state, request, &mut notices).await;
+    let payload = match outcome {
+        Ok(removed) => PaseoWorktreeArchivePayload {
+            success: true,
+            removed_agents: Some(removed),
+            error: None,
+            request_id: request.request_id.clone(),
+        },
+        Err(error) => PaseoWorktreeArchivePayload {
+            success: false,
+            removed_agents: Some(Vec::new()),
+            error: Some(error),
+            request_id: request.request_id.clone(),
+        },
+    };
+    Answered {
+        answer: SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveResponse(Box::new(
+            PaseoWorktreeArchiveResponse { payload },
+        ))),
+        notices,
+    }
+}
+
+/// The archive itself: resolve, archive the records, the agents, and the directory.
+async fn run_archive(
+    state: &Arc<DaemonState>,
+    request: &PaseoWorktreeArchiveRequest,
+    notices: &mut Vec<SessionMessage>,
+) -> Result<Vec<String>, CheckoutError> {
+    let workspaces = state.workspaces.read().await.clone();
+    let target = target_of(&workspaces, request).await?;
+    let scope = request.scope.unwrap_or(ArchiveScope::Workspace);
+    let owned = owned(&workspaces, &target);
+    if scope == ArchiveScope::Worktree && !owned {
+        return Err(not_allowed("Worktree is not a Paseo-owned worktree"));
+    }
+
+    let chosen = choose_records(&workspaces, &target, request, scope)?;
+    let remove = owned
+        && (scope == ArchiveScope::Worktree || !other_active(&workspaces, &chosen, &target.path));
+    let agents = archived_agents(state, &chosen).await;
+    if !chosen.is_empty() {
+        archive_registry(state, &chosen)
+            .await
+            .map_err(|error| unknown(error.to_string()))?;
+        for id in &chosen {
+            notices.push(remove_update(id));
+        }
+    }
+    if let (true, Some(root)) = (remove, &target.repo_root) {
+        remove_directory(root, &target.path).await;
+    }
+    Ok(agents)
+}
+
+/// Resolves what the request names to a directory and its repository.
+async fn target_of(
+    workspaces: &[Workspace],
+    request: &PaseoWorktreeArchiveRequest,
+) -> Result<Target, CheckoutError> {
+    if let Some(path) = &request.worktree_path {
+        return Ok(Target {
+            path: forward(Path::new(path)),
+            repo_root: repo_root_for(workspaces, request, path),
+        });
+    }
+    if let Some(id) = &request.workspace_id {
+        let record = workspaces
+            .iter()
+            .find(|workspace| &workspace.workspace_id == id)
+            .ok_or_else(|| unknown(format!("Workspace not found: {id}")))?;
+        let repo_root = match (&record.main_repo_root, &request.repo_root) {
+            (Some(root), _) | (None, Some(root)) => Some(forward(Path::new(root))),
+            (None, None) => None,
+        };
+        return Ok(Target {
+            path: forward(Path::new(&record.cwd)),
+            repo_root,
+        });
+    }
+    if let (Some(root), Some(branch)) = (&request.repo_root, &request.branch_name) {
+        let anchored = anchor(workspaces, root).map_err(|error| not_allowed(error.to_string()))?;
+        let git = Git::new();
+        let listed = git
+            .worktrees(&anchored.cwd)
+            .await
+            .map_err(|error| unknown(error.to_string()))?;
+        let found = listed
+            .into_iter()
+            .find(|entry| entry.branch.as_deref() == Some(branch.as_str()))
+            .ok_or_else(|| unknown(format!("Paseo worktree not found for branch {branch}")))?;
+        return Ok(Target {
+            path: forward(Path::new(&found.path)),
+            repo_root: Some(forward(&main_root(&anchored.cwd))),
+        });
+    }
+    Err(unknown(
+        "worktreePath, worktreeSlug, or repoRoot+branchName is required",
+    ))
+}
+
+/// The repository a named worktree belongs to: the request's, else the record's, else the path's own
+/// `.worktrees` parent.
+fn repo_root_for(
+    workspaces: &[Workspace],
+    request: &PaseoWorktreeArchiveRequest,
+    path: &str,
+) -> Option<String> {
+    if let Some(root) = &request.repo_root {
+        return Some(forward(Path::new(root)));
+    }
+    let target = forward(Path::new(path));
+    if let Some(root) = workspaces
+        .iter()
+        .find(|workspace| forward(Path::new(&workspace.cwd)) == target)
+        .and_then(|workspace| workspace.main_repo_root.as_deref())
+    {
+        return Some(forward(Path::new(root)));
+    }
+    target
+        .find(&format!("/{WORKTREES_DIR}/"))
+        .map(|at| target[..at].to_string())
+}
+
+/// Whether this daemon created the directory: it sits under the repository's `.worktrees` and a record
+/// names it.
+fn owned(workspaces: &[Workspace], target: &Target) -> bool {
+    let under_worktrees = target.path.split('/').any(|part| part == WORKTREES_DIR);
+    under_worktrees
+        && workspaces.iter().any(|workspace| {
+            workspace.is_paseo_owned_worktree && forward(Path::new(&workspace.cwd)) == target.path
+        })
+}
+
+/// The records an archive covers.
+fn choose_records(
+    workspaces: &[Workspace],
+    target: &Target,
+    request: &PaseoWorktreeArchiveRequest,
+    scope: ArchiveScope,
+) -> Result<Vec<String>, CheckoutError> {
+    if let Some(id) = &request.workspace_id {
+        let record = workspaces
+            .iter()
+            .find(|workspace| &workspace.workspace_id == id)
+            .ok_or_else(|| unknown(format!("Workspace not found: {id}")))?;
+        return Ok(if record.archived_at.is_some() {
+            Vec::new()
+        } else {
+            vec![id.clone()]
+        });
+    }
+    let matching: Vec<&Workspace> = workspaces
+        .iter()
+        .filter(|workspace| workspace.archived_at.is_none())
+        .filter(|workspace| forward(Path::new(&workspace.cwd)) == target.path)
+        .collect();
+    let chosen: Vec<&Workspace> = if scope == ArchiveScope::Worktree {
+        matching
+    } else {
+        matching
+            .iter()
+            .copied()
+            .find(|workspace| workspace.kind == WorkspaceKind::Worktree)
+            .or_else(|| matching.first().copied())
+            .into_iter()
+            .collect()
+    };
+    Ok(chosen
+        .into_iter()
+        .map(|workspace| workspace.workspace_id.clone())
+        .collect())
+}
+
+/// Whether an active record this archive does not touch still uses the directory.
+fn other_active(workspaces: &[Workspace], chosen: &[String], path: &str) -> bool {
+    workspaces.iter().any(|workspace| {
+        workspace.archived_at.is_none()
+            && !chosen.contains(&workspace.workspace_id)
+            && forward(Path::new(&workspace.cwd)) == path
+    })
+}
+
+/// Archives the agents of the archived workspaces, returning their ids.
+async fn archived_agents(state: &Arc<DaemonState>, workspace_ids: &[String]) -> Vec<String> {
+    let mut removed = Vec::new();
+    let now = now_rfc3339();
+    // The read guard must not outlive this statement: the loop below takes the write lock.
+    let agents = state.agents.read().await.clone();
+    for agent in agents {
+        let archived = agent.archived_at.is_some();
+        let mine = agent
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| workspace_ids.contains(id));
+        if archived || !mine {
+            continue;
+        }
+        crate::runner::cancel_turn(state, &agent.id).await;
+        if crate::records::update_agent(state, &agent.id, |record| {
+            crate::removal::archive_record(record, &now);
+        })
+        .await
+        .is_some()
+        {
+            removed.push(agent.id);
+        }
+    }
+    removed
+}
+
+/// Marks the records archived, on disk first and then in memory.
+async fn archive_registry(state: &Arc<DaemonState>, ids: &[String]) -> std::io::Result<()> {
+    let _serial = state.workspace_write.lock().await;
+    let path = state.home.workspaces_path();
+    let mut records: Vec<Workspace> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let now = now_rfc3339();
+    for record in &mut records {
+        if ids.contains(&record.workspace_id) && record.archived_at.is_none() {
+            record.archived_at = Some(now.clone());
+            record.updated_at.clone_from(&now);
+        }
+    }
+    paseo_store::write_json_atomic(&path, &records)?;
+    for record in state.workspaces.write().await.iter_mut() {
+        if ids.contains(&record.workspace_id) && record.archived_at.is_none() {
+            record.archived_at = Some(now.clone());
+            record.updated_at.clone_from(&now);
+        }
+    }
+    Ok(())
+}
+
+/// Removes the directory: git first, then a recursive delete only inside `.worktrees`.
+async fn remove_directory(repo_root: &str, path: &str) {
+    let root = PathBuf::from(repo_root);
+    let target = PathBuf::from(path);
+    let git = Git::new();
+    if git.worktree_remove(&root, &target).await.is_ok() {
+        return;
+    }
+    if safe_to_remove(&root, &target) {
+        let _ = std::fs::remove_dir_all(&target);
+    }
+}
+
+/// Whether a directory is a strict child of a repository's `.worktrees` directory, after resolving both.
+fn safe_to_remove(root: &Path, target: &Path) -> bool {
+    let Ok(base) = std::fs::canonicalize(root.join(WORKTREES_DIR)) else {
+        return false;
+    };
+    let Ok(target) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    target != base && target.starts_with(&base)
+}
+
+/// The sidebar notice for a workspace that went away.
+fn remove_update(id: &str) -> SessionMessage {
+    SessionMessage::Known(KnownMessage::WorkspaceUpdate(Box::new(WorkspaceUpdate {
+        payload: WorkspaceUpdatePayload::Remove {
+            id: id.to_string(),
+            subscription_id: None,
+        },
+    })))
+}
+
+/// A refusal with the checkout code the payload carries.
+fn not_allowed(message: impl Into<String>) -> CheckoutError {
+    CheckoutError {
+        code: CheckoutErrorCode::NotAllowed,
+        message: message.into(),
+    }
+}
+
+/// Anything else, with the message that names it.
+fn unknown(message: impl Into<String>) -> CheckoutError {
+    CheckoutError {
+        code: CheckoutErrorCode::Unknown,
+        message: message.into(),
+    }
+}
 /// Answers the worktree requests this module serves, or `None` when the message is not one.
-pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<Answered> {
+pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<Answered> {
     let workspaces = state.workspaces.read().await.clone();
     match message {
         SessionMessage::Known(KnownMessage::PaseoWorktreeListRequest(request)) => Some(Answered {
@@ -399,6 +698,9 @@ pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<Answ
         }),
         SessionMessage::Known(KnownMessage::CreatePaseoWorktreeRequest(request)) => {
             Some(create(state, &workspaces, request).await)
+        }
+        SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveRequest(request)) => {
+            Some(archive(state, request).await)
         }
         _ => None,
     }

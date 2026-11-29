@@ -334,3 +334,244 @@ async fn a_create_outside_every_workspace_is_refused() {
     assert_eq!(answer["workspace"], Value::Null);
     assert_eq!(answer["errorCode"], "unknown");
 }
+
+// ------------------------------------------------------------------ archive
+
+/// Adds a worktree record to the registry the daemon read at start.
+fn seed_worktree(
+    home: &paseo_store::PaseoHome,
+    path: &Path,
+    branch: &str,
+    id: &str,
+    repo_root: &Path,
+) {
+    let file = home.workspaces_path();
+    let mut records: Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("registry")).expect("json");
+    let path = forwarded(path);
+    records.as_array_mut().expect("array").push(json!({
+        "workspaceId": id,
+        "projectId": "prj_1",
+        "cwd": path,
+        "kind": "worktree",
+        "displayName": branch,
+        "title": null,
+        "branch": branch,
+        "worktreeRoot": path,
+        "baseBranch": "main",
+        "isPaseoOwnedWorktree": true,
+        "mainRepoRoot": forwarded(repo_root),
+        "createdAt": "2026-11-29T00:00:00Z",
+        "updatedAt": "2026-11-29T00:00:00Z",
+        "archivedAt": null
+    }));
+    std::fs::write(&file, records.to_string()).expect("write registry");
+}
+
+/// Adds an agent record owned by a workspace, so an archive can report it.
+fn seed_agent(home: &paseo_store::PaseoHome, cwd: &Path, workspace_id: &str, id: &str) {
+    std::fs::create_dir_all(home.agents_path()).expect("agents dir");
+    std::fs::write(
+        home.agents_path().join(format!("{id}.json")),
+        json!({
+            "id": id,
+            "provider": "claude",
+            "cwd": forwarded(cwd),
+            "workspaceId": workspace_id,
+            "createdAt": "2026-11-29T00:00:00Z",
+            "updatedAt": "2026-11-29T00:00:00Z",
+            "lastStatus": "idle"
+        })
+        .to_string(),
+    )
+    .expect("write agent");
+}
+
+/// A repository with a commit and one worktree record at .worktrees/<branch>.
+fn repo_with_record(label: &str, id: &str) -> (Repo, PathBuf, paseo_store::PaseoHome) {
+    let repo = Repo::new(label);
+    repo.write("README.md", "hello\n");
+    repo.commit("init");
+    let path = repo.root().join(".worktrees").join("wt-archive");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "wt-archive",
+        path.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let home = Harness::scratch_home();
+    register_workspace(&home, repo.root(), None);
+    seed_worktree(&home, &path, "wt-archive", id, repo.root());
+    (repo, path, home)
+}
+
+async fn archive(ws: &mut Ws, request: Value) -> Value {
+    ask(ws, request, "paseo_worktree_archive_response").await
+}
+
+#[tokio::test]
+async fn archiving_a_workspace_removes_its_directory_and_reports_its_agents() {
+    let (_repo, path, home) = repo_with_record("wt-archive-one", "wks_archive");
+    seed_agent(&home, &path, "wks_archive", "agt_archive");
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-1",
+                "worktreePath": path.to_string_lossy(), "scope": "workspace" }),
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+    assert_eq!(answer["error"], Value::Null);
+    assert_eq!(answer["removedAgents"], json!(["agt_archive"]));
+    assert!(!path.exists(), "the directory is gone");
+
+    let update = ws.next_json().await;
+    assert_eq!(
+        update["message"]["type"], "workspace_update",
+        "got {update}"
+    );
+    assert_eq!(update["message"]["payload"]["kind"], "remove");
+    assert_eq!(update["message"]["payload"]["id"], "wks_archive");
+
+    let registry: Value = serde_json::from_str(
+        &std::fs::read_to_string(harness.home.root().join("projects/workspaces.json")).unwrap(),
+    )
+    .unwrap();
+    let records = registry.as_array().unwrap();
+    let archived = records
+        .iter()
+        .find(|record| record["workspaceId"] == "wks_archive")
+        .unwrap();
+    assert!(archived["archivedAt"].is_string() || archived["archivedAt"].is_null());
+    assert!(
+        archived["archivedAt"].as_str().is_some(),
+        "record = {archived}"
+    );
+    let checkout = records
+        .iter()
+        .find(|record| record["workspaceId"] == "wks_checkout")
+        .unwrap();
+    assert_eq!(checkout["archivedAt"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_worktree_scope_archives_every_record_at_the_path() {
+    let (repo, path, home) = repo_with_record("wt-archive-scope", "wks_a");
+    seed_worktree(&home, &path, "wt-archive", "wks_b", repo.root());
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-2",
+                "worktreePath": path.to_string_lossy(), "scope": "worktree" }),
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+    assert!(!path.exists());
+    let mut removed = Vec::new();
+    for _ in 0..2 {
+        let update = ws.next_json().await;
+        assert_eq!(update["message"]["payload"]["kind"], "remove");
+        removed.push(update["message"]["payload"]["id"].clone());
+    }
+    assert!(removed.contains(&json!("wks_a")), "removed = {removed:?}");
+    assert!(removed.contains(&json!("wks_b")), "removed = {removed:?}");
+}
+
+#[tokio::test]
+async fn a_directory_that_is_not_a_paseo_worktree_is_refused() {
+    let repo = Repo::new("wt-archive-refused");
+    repo.write("README.md", "hello\n");
+    repo.commit("init");
+    let home = Harness::scratch_home();
+    register_workspace(&home, repo.root(), None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-3",
+                "worktreePath": repo.root().to_string_lossy(), "scope": "worktree" }),
+    )
+    .await;
+    assert_eq!(answer["success"], false);
+    assert_eq!(answer["error"]["code"], "NOT_ALLOWED");
+    assert_eq!(
+        answer["error"]["message"],
+        "Worktree is not a Paseo-owned worktree"
+    );
+    assert!(repo.root().exists(), "nothing is deleted");
+}
+
+#[tokio::test]
+async fn an_unknown_workspace_id_is_refused() {
+    let (repo, path, home) = repo_with_record("wt-archive-unknown", "wks_known");
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-4",
+                "workspaceId": "wks_nope" }),
+    )
+    .await;
+    assert_eq!(answer["success"], false);
+    assert_eq!(answer["error"]["code"], "UNKNOWN");
+    assert_eq!(answer["error"]["message"], "Workspace not found: wks_nope");
+    assert!(path.exists());
+    assert!(repo.root().exists());
+}
+
+#[tokio::test]
+async fn archiving_by_branch_finds_the_worktree() {
+    let (repo, path, home) = repo_with_record("wt-archive-branch", "wks_branch");
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let answer = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-5",
+                "repoRoot": repo.root().to_string_lossy(), "branchName": "wt-archive" }),
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_second_record_keeps_the_directory_until_it_is_archived_too() {
+    let (repo, path, home) = repo_with_record("wt-archive-last", "wks_first");
+    seed_worktree(&home, &path, "wt-archive", "wks_second", repo.root());
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let first = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-6",
+                "workspaceId": "wks_first" }),
+    )
+    .await;
+    assert_eq!(first["success"], true, "answer = {first}");
+    assert!(path.exists(), "a live record still uses it");
+    let _ = ws.next_json().await;
+
+    let second = archive(
+        &mut ws,
+        json!({ "type": "paseo_worktree_archive_request", "requestId": "a-7",
+                "workspaceId": "wks_second" }),
+    )
+    .await;
+    assert_eq!(second["success"], true, "answer = {second}");
+    assert!(!path.exists(), "the last record took the directory with it");
+}

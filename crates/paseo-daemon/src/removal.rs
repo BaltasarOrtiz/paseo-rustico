@@ -73,7 +73,7 @@ async fn known(state: &DaemonState, agent_id: &str) -> bool {
 }
 
 /// The record change an archive makes, applied to `agent` for the instant `now`.
-fn archive_record(agent: &mut StoredAgent, now: &str) {
+pub(crate) fn archive_record(agent: &mut StoredAgent, now: &str) {
     // Re-archiving keeps the original instant: it is the one the app shows.
     if agent.archived_at.is_none() {
         agent.archived_at = Some(now.to_string());

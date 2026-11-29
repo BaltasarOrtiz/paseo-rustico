@@ -143,7 +143,9 @@ S8. Architecture and build rules.
     - Rust MSRV 1.89, lints `all` + `pedantic` as warnings, max 100 lines per function, no `unsafe`, no shell.
 
 S9. Tests. RED first, every named success and refusal covered. Tests use temp `PASEO_HOME` and temp
-    repositories only; no network, no real `claude`, no real provider.
+    repositories only; no network, no real `claude`, no real provider. A test that builds a `DaemonState`
+    on a temp home removes that home when it finishes, the way `tests/common/mod.rs` already does in its
+    `Drop`; an integration test uses the harness, which cleans itself.
     Transport: `initialize`, the initialized notification, `ping`, `tools/list`, `tools/call`, a missing
     token, a wrong token, a malformed frame, an unsupported method, `GET` and `POST`, and the session header
     echo.
@@ -185,6 +187,33 @@ S10. Deliberate divergences, each with the upstream evidence and the reason.
         always been flat (`listen`, `hostnames`, `relay`, ...), so nesting only `mcp` would be worse. The wire
         payload is unchanged and still carries `mcp.{enabled,injectIntoAgents}`.
 
+S11. Known gaps in the catalog, each one a place where this daemon has less than upstream serves. None is
+     silent: the call answers `isError` with a message naming what is unsupported.
+     1. `create_workspace` cannot default `path` to the caller's workspace, because a family receives only the
+        daemon state. `path` or `projectId` is therefore required. The same seam gap makes `create_agent` require
+        an explicit `workspaceId` and `list_agents` list across every `cwd` when none is given.
+     2. `create_workspace` serves the branch-off worktree it can actually build: `isolation: "local"` and the
+        `checkout-branch`/`checkout-pr` modes are refused by name, and `title`, `branchName` and
+        `background: true` are refused because the ws create request cannot carry them.
+     3. `create_agent` refuses `settings.systemPrompt` and `settings.features`: the stored request has no field
+        for either.
+     4. `send_agent_prompt` honours only omission and `interrupt` for `activeTurnBehavior`; `steer` and `queue`
+        are refused. Its answer is the dispatch shape `{success, disposition, status, guidance}`, not upstream's
+        `{deliveryStatus, messageId}`, because this daemon has no message queue.
+     5. `notifyOnFinish` is accepted and ignored on both prompt tools: there is no finish subscription, so the
+        answer always points at `get_agent_status` and `get_agent_activity` instead of promising a notification.
+     6. `serverId` is refused on every host-routed tool: this daemon has no remote hosts, and it never claims one.
+     7. `cancel_agent` answers `success: true` only when a turn was actually in flight; the shared ws function
+        answers the agent, not that fact, so the turn is read first.
+     8. `get_agent_activity` projects the rows this daemon records, with upstream's prefixes for the ones that map
+        one to one. External tool input JSON is not echoed and there is no `error` row kind, because
+        `TimelineItem` has none.
+     9. `inspect_provider` always returns `features: []`: there is no draft-control catalog here.
+     10. On Windows the per-turn config file takes the default ACL of the config tree. The `0600`/`0700` code is
+         `#[cfg(unix)]` and is therefore not compiled on this machine.
+     11. An unwritable per-turn config fails the turn rather than launching without the server: an agent that
+         silently loses its tools is worse than a turn that does not start.
+
 ## Tasks
 
 T1. MCP transport: the `/mcp/agents` route, the capability token and the tool interface.
@@ -197,17 +226,18 @@ T2. Config persistence and the daemon-config response. S6, S8. Route: delegated 
     Files: crates/paseo-store/src/config.rs, crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/tests/daemon_config.rs.
 
 T3. The core tool catalog. S4, S8. Route: delegated (two writers, disjoint family files), sequential after T1.
-    Status: in progress (the scaffolding is committed; the four families are being written).
+    Status: done (the scaffolding commit plus this one).
     Files: crates/paseo-daemon/src/tools.rs (the seam), crates/paseo-daemon/src/tools/workspace.rs,
     crates/paseo-daemon/src/tools/agents.rs, crates/paseo-daemon/src/tools/permissions.rs,
     crates/paseo-daemon/src/tools/providers.rs.
 
-T4. Claude injection. S5, S8. Route: delegated (writer), sequential after T1 (needs the token). Status: pending.
+T4. Claude injection. S5, S8. Route: delegated (writer), sequential after T1 (needs the token). Status: done
+    (this commit).
     Files: crates/paseo-daemon/src/runner.rs, crates/paseo-daemon/tests/fixtures/fake_claude.rs,
     crates/paseo-daemon/tests/claude_runner.rs.
 
 T5. End-to-end endpoint tests over HTTP. S2, S3, S4, S9. Route: delegated (writer), sequential after T3.
-    Status: pending.
+    Status: done (this commit; the `serve` seam it needed landed just before it).
     Files: crates/paseo-daemon/tests/mcp.rs (new).
 
 T6. Docs, probe and independent review. Route: inline (parent). guidelines/33 section P6.1, a probe under
@@ -257,8 +287,18 @@ preapproval. Question put verbatim: "Upstream no preaprueba nada cuando el agent
 este daemon todavía no la persiste). ¿Qué hago con el preapproval de las tools de Paseo en el turno de
 Claude?"; answer: "Nada, como upstream". So a Paseo tool the agent calls reaches the user through the
 existing permission broker, and `archive_workspace`, `archive_agent` and `cancel_agent` keep requiring an
-approval. The mechanism that renders `mcp__<server>__<tool>` is still written so a future tool policy can
-feed it.
+approval. No preapproval helper is written at all: with no policy upstream's `applyClaudeToolPolicy`
+returns the options unchanged, so a function that takes an always-empty list would be dead code. When a
+policy source ever lands, the one-line `mcp__<server>__<tool>` rendering is the whole mechanism.
+
+L7 (T5 delivered): `crates/paseo-daemon/tests/mcp.rs`, fourteen end-to-end checks over a real loopback
+listener against a real `DaemonState`, with a deliberately minimal HTTP/1.1 client over `TcpStream` because
+the workspace has no client crate and none was added. The suite could not be honestly RED: T1-T4 already
+shipped the route and the catalog, so the writer proved the assertions bite with a negative control instead
+(pointing the helper at a wrong path made 9 of 14 fail), and said so rather than fabricating a failure.
+Two server facts it recorded: a successful `tools/call` always carries `content: []` alongside
+`structuredContent`, and gate order is disabled -> token -> method, so a `GET` with a bad token answers 401,
+never 405.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

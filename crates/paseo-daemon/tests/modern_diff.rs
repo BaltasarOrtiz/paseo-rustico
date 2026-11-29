@@ -527,3 +527,126 @@ async fn a_directory_that_stops_being_a_repository_ends_the_stream_with_its_erro
     assert_eq!(error.code, DiffErrorCode::NotGitRepo);
     assert_eq!(ended.entries, Vec::<Entry>::new());
 }
+
+#[tokio::test]
+async fn the_working_tree_head_carries_untracked_files_as_added_entries() {
+    let repo = Repo::new("modern-untracked");
+    repo.write(".gitignore", "*.log\n");
+    repo.write("a.txt", "one\n");
+    repo.commit("first");
+    repo.write("a.txt", "two\n");
+    // Files git does not track yet, and one it will never report.
+    repo.write("0-first.txt", "early\n");
+    repo.write("b.txt", "one\ntwo\n");
+    repo.write("noise.log", "ignored\n");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let answer = subscribe(
+        &mut ws,
+        repo.root(),
+        rev("HEAD"),
+        json!({ "kind": "worktree" }),
+        json!({}),
+    )
+    .await;
+    assert_eq!(answer["error"], Value::Null, "answer = {answer}");
+    let revision = next_revision(&mut ws).await;
+
+    let paths: Vec<&str> = revision
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["0-first.txt", "a.txt", "b.txt"],
+        "the snapshot is sorted, and an ignored file is not in it: {:?}",
+        revision.entries
+    );
+
+    // The tracked change is still summarised as it was.
+    let tracked = revision
+        .entries
+        .iter()
+        .find(|entry| entry.path == "a.txt")
+        .expect("a.txt");
+    assert_eq!(tracked.change, Change::Modified);
+    assert_eq!((tracked.additions, tracked.deletions), (1, 1));
+
+    // An untracked file is a new file, and its lines travel in the bodies.
+    let untracked = revision
+        .entries
+        .iter()
+        .find(|entry| entry.path == "b.txt")
+        .expect("b.txt");
+    assert_eq!(untracked.change, Change::Added);
+    assert_eq!(untracked.content, Content::Text);
+    assert_eq!(untracked.old_path, None);
+    assert_eq!((untracked.additions, untracked.deletions), (2, 0));
+    assert!(untracked.body, "a text untracked file has a body");
+
+    let body = revision
+        .bodies
+        .iter()
+        .find(|body| body.path == "b.txt")
+        .expect("b.txt's hunks");
+    assert_eq!(body.hunks.len(), 1);
+    let hunk = &body.hunks[0];
+    assert_eq!(
+        (
+            hunk.old_start,
+            hunk.old_count,
+            hunk.new_start,
+            hunk.new_count
+        ),
+        (0, 0, 1, 2)
+    );
+    let lines: Vec<(LineKind, &str)> = hunk
+        .lines
+        .iter()
+        .map(|line| (line.kind, line.content.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (LineKind::Header, "@@ -0,0 +1,2 @@"),
+            (LineKind::Add, "one"),
+            (LineKind::Add, "two"),
+        ]
+    );
+    assert_eq!(revision.error, None);
+}
+
+#[tokio::test]
+async fn a_revision_head_never_includes_untracked_files() {
+    let repo = Repo::new("modern-untracked-rev");
+    repo.write("a.txt", "one\n");
+    repo.commit("first");
+    repo.write("a.txt", "two\n");
+    repo.write("b.txt", "not committed\n");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    subscribe(
+        &mut ws,
+        repo.root(),
+        json!({ "kind": "empty" }),
+        rev("HEAD"),
+        json!({}),
+    )
+    .await;
+    let revision = next_revision(&mut ws).await;
+
+    let paths: Vec<&str> = revision
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(paths, ["a.txt"], "a revision compares what git tracks");
+    let lines: Vec<&str> = revision.bodies[0].hunks[0]
+        .lines
+        .iter()
+        .filter(|line| line.kind == LineKind::Add)
+        .map(|line| line.content.as_str())
+        .collect();
+    assert_eq!(lines, ["one"], "the revision's content, not the worktree's");
+}

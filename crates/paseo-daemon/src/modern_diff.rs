@@ -13,6 +13,7 @@ use paseo_proto::diff_frame::{
     encode, Body, Change, Content, DiffErrorCode, DiffFrame, EndError, Entry, Hunk, Line, LineKind,
 };
 
+use crate::checkout;
 use crate::git::{anchor, Git, GitError};
 use crate::patch;
 use crate::state::DaemonState;
@@ -153,11 +154,19 @@ async fn read(
         .await
         .map_err(unknown)?;
     let parsed = patch::parse(&patch.text, patch.truncated);
+    let mut files = parsed.files;
+    // Upstream adds untracked files only when the new side is the working tree: a revision or the
+    // index compares what git already tracks. The snapshot is ordered by path, so the untracked
+    // files join it in that order instead of merely following the patch.
+    if matches!(head, Side::Worktree) {
+        files.extend(checkout::untracked_files(git, root).await);
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+    }
     Ok(Computed {
         base_sha,
         head_sha,
         merge_base_sha,
-        files: parsed.files,
+        files,
         too_large: parsed.too_large,
     })
 }

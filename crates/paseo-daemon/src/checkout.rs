@@ -150,28 +150,46 @@ async fn diff_files(
 
 /// Appends the working tree's untracked files to an `uncommitted` comparison.
 ///
-/// `used` is how much of [`patch::TOTAL_CAP`] the tracked patch already took. The rest of the cap
-/// bounds the synthesized text: the first untracked file that would not fit ends the list instead
-/// of failing the whole snapshot (S11.2). A listing git cannot produce leaves the answer as the
-/// tracked patch alone, which is what this daemon reported before untracked files were added.
+/// `used` is how much of [`patch::TOTAL_CAP`] the tracked patch already took, so the comparison
+/// keeps its own budget while the listing itself is shared with every other caller.
 async fn append_untracked(
     git: &Git,
     anchor: &Anchor,
     files: &mut Vec<ParsedDiffFile>,
     used: usize,
 ) {
-    let Ok(paths) = git.list_untracked(&anchor.cwd).await else {
-        return;
+    files.extend(untracked_within(git, &anchor.cwd, used).await);
+}
+
+/// The working tree's untracked files, ready to join a comparison (S2).
+///
+/// Both diff read paths report them, so the panel and the legacy view cannot disagree about a file
+/// git does not track yet. `root` is the comparison's directory; the paths git names are resolved
+/// against the repository top level above it. The listing is truncated to the total cap, so a
+/// generated directory cannot push the answer past it (S11.2).
+pub(crate) async fn untracked_files(git: &Git, root: &Path) -> Vec<ParsedDiffFile> {
+    untracked_within(git, root, 0).await
+}
+
+/// The untracked list, with `used` bytes of the total cap already spent.
+///
+/// The first file that would not fit ends the list instead of failing the whole snapshot
+/// (S11.2). A listing git cannot produce is an empty list, which is what this daemon reported
+/// before untracked files were added.
+async fn untracked_within(git: &Git, root: &Path, used: usize) -> Vec<ParsedDiffFile> {
+    let Ok(paths) = git.list_untracked(root).await else {
+        return Vec::new();
     };
     // `git status` names each path from the repository root, which is not the workspace directory
     // when the workspace is a subdirectory of it.
-    let root = match git.rev_parse_toplevel(&anchor.cwd).await {
-        Ok(root) => PathBuf::from(root),
-        Err(_) => anchor.cwd.clone(),
+    let repo_root = match git.rev_parse_toplevel(root).await {
+        Ok(toplevel) => PathBuf::from(toplevel),
+        Err(_) => root.to_path_buf(),
     };
     let mut budget = used.min(patch::TOTAL_CAP);
+    let mut files = Vec::new();
     for path in paths {
-        let Some(file) = untracked_file(&root, &path) else {
+        let Some(file) = untracked_file(&repo_root, &path) else {
             continue;
         };
         let cost = synthesized_len(&file);
@@ -181,6 +199,7 @@ async fn append_untracked(
         budget += cost;
         files.push(file);
     }
+    files
 }
 
 /// Bytes of one untracked file this daemon reads before calling it `too_large`.

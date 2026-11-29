@@ -338,8 +338,12 @@ impl GhApi for Gh {
                 return Ok(Some(view));
             }
             // The view answers nothing on a checkout whose branch has no PR record; list is the
-            // documented fallback, and a list failure is the failure the caller hears about.
-            let argv = list_argv(head)?;
+            // documented fallback, and a list failure is the failure the caller hears about. A
+            // detached head has no branch to list for, so the fallback is skipped instead of
+            // refusing a request that already has its answer.
+            let Ok(argv) = list_argv(head) else {
+                return Ok(None);
+            };
             match self.run(Some(cwd), &argv).await {
                 Ok(output) if output.success => {
                     parse_list(&output.stdout).map(|candidates| pick_candidate(candidates, head))

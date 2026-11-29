@@ -91,7 +91,6 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
     let SessionMessage::Known(KnownMessage::ClearAgentAttention(request)) = message else {
         return None;
     };
-    let request_id = request.request_id.clone()?;
     let ids: Vec<String> = match &request.agent_id {
         AgentIds::One(id) => vec![id.clone()],
         AgentIds::Many(ids) => ids.clone(),
@@ -99,6 +98,8 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
     for id in &ids {
         clear(state, id).await;
     }
+    // Upstream clears unconditionally and only suppresses the answer when nothing can correlate it.
+    let request_id = request.request_id.clone()?;
     Some(SessionMessage::Known(
         KnownMessage::ClearAgentAttentionResponse(ClearAgentAttentionResponse {
             payload: ClearAgentAttentionPayload {

@@ -483,7 +483,10 @@ async fn a_request_without_a_request_id_is_not_answered() {
 
     assert!(answer.is_none(), "no requestId means no response");
     let record = record_on_disk(&state, &agent);
-    assert_eq!(record["requiresAttention"], true, "record = {record}");
+    assert_eq!(
+        record["requiresAttention"], false,
+        "upstream still clears, it only withholds the answer: {record}"
+    );
 }
 /// Seeds a record where the daemon loads it at startup, and returns its path.
 fn seed(home: &PaseoHome, id: &str, archived_at: Option<&str>) -> PathBuf {

@@ -2160,3 +2160,104 @@ Review: the first pass found two blockers, both real: the icon feature was not c
 automatic fallback, so the app never rendered or called it; and untracked files were added only to
 `checkout.diff.get`, which the app never calls, while its panel reads the modern stream. Both were fixed and a
 recheck limited to them answered BLOCKER FIXED for each, with no new severe issue.
+
+### P6.1 The MCP server and the core tool catalog (`odd/tasks/client-parity-p61-mcp-tools.md`)
+
+The daemon exposes its own capabilities to an agent as MCP tools on `/mcp/agents`, behind a capability token
+generated once per run, and injects that server into a Claude turn. Sixteen tools, eight work units, one probe;
+766 tests green (684 before).
+
+- **Transport.** JSON-RPC 2.0 over HTTP on one route that accepts `POST` and, only to answer like upstream,
+  `GET`. `initialize` (echoing a supported `protocolVersion` and `2025-03-26` otherwise, `agent-mcp`/`2.0.0`),
+  `notifications/initialized`, `ping`, `tools/list` and `tools/call`. Stateless: **no `Mcp-Session-Id` is ever
+  issued**, because upstream serves it through `createMcpHandler(factory, { legacy: "stateless" })`
+  (`bootstrap.ts:1678-1701`). A notification is `202` with no body and no `Content-Type`. A frame that is not
+  JSON is `-32700`, valid JSON with no `method` is `-32600`, an unsupported method is `-32601`, an unknown tool
+  or an unknown caller is `-32602`. Those protocol errors travel in HTTP 200; only the gates and the `405` use a
+  status.
+- **Gates, in order.** Disabled (`404`, `{"error":"Agent MCP endpoint disabled"}`) → token (`401`,
+  `{"error":"Unauthorized"}`) → method (`405`, `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not
+  allowed"},"id":null}`). The order is upstream's and it matters: a `GET` with a bad token answers 401, never 405.
+- **The token.** One `uuid` v4 per daemon run, private in `DaemonState` with an accessor that documents it must
+  never be logged, projected or echoed, compared with the existing constant-time helper. It authorizes nothing
+  else, and the daemon password never authorizes this route — upstream accepts either
+  (`auth.ts:136-155`); this daemon is deliberately stricter. It reaches exactly one place: the per-turn config
+  file.
+- **The catalog.** `list_workspaces`, `create_workspace`, `archive_workspace`, `list_agents`, `create_agent`,
+  `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, `cancel_agent`, `archive_agent`,
+  `set_agent_mode`, `list_pending_permissions`, `respond_to_permission`, `list_providers`, `inspect_provider`,
+  `list_models`. Names, titles, descriptions and `inputSchema` are upstream's, checked by dumping upstream's own
+  catalog through its own schema conversion and diffing: 16 of 16 identical, including the `serverId` property
+  upstream injects into host-routed tools. `tools/list` never carries `outputSchema`, because upstream's server
+  never passes it to the SDK (`agent/mcp-server.ts:32-54`). Every family that has no backend here — terminals,
+  schedules, heartbeats, browser, speech, hosts, plugins — is **absent**, not stubbed, and `tools/call` for one
+  of those names is `-32602`, never `isError`.
+- **The seam.** `mcp.rs` owns the transport and the `ToolCatalog` trait; `tools.rs` is the seam that validates the
+  caller and dispatches by name; `tools/{workspace,agents,permissions,providers}.rs` own one family each, which
+  let two writers fill eight tools each without sharing a file. A tool that mutates calls the same free function
+  its ws counterpart calls (`lifecycle::create_agent`, `removal::archive`, `agent_config::set_mode`,
+  `permissions::resolve`, `worktrees::serve`), so validation, messages and locks cannot drift.
+- **Injection.** Only when `mcp.enabled` and `mcp.injectIntoAgents` are both true. The turn gets
+  `--mcp-config <file>` naming `<claude_config_dir>/paseo/<agent id>/<uuid>.json`, whose body is upstream's
+  `{"mcpServers":{"paseo":{"type":"http","url":"…/mcp/agents?callerAgentId=<id>","headers":{"Authorization":
+  "Bearer <token>"}}}}` (`runtime-mcp-config.ts:45-57`). A wildcard bind becomes `127.0.0.1`. The file is deleted
+  by a `Drop` guard held across the whole turn, so a clean, failed or cancelled turn all clean up.
+  `--strict-mcp-config` is not added (upstream uses it only for model discovery) and no preapproval is added: with
+  no per-agent tool policy upstream's `applyClaudeToolPolicy` changes nothing (`options.ts:96-106`), so a Paseo
+  tool call reaches the user through the existing permission broker.
+- **Config.** `mcp.enabled` and `mcp.injectIntoAgents` persisted in `config.json`, both defaulting to false, and
+  `get_daemon_config` reports the real pair instead of the hardcoded false/false.
+
+Divergences, all deliberate:
+
+1. No `Mcp-Session-Id` and no standalone SSE stream; responses are `application/json`, and a notification is
+   `202` with no body, which is what the SDK's stateless path does.
+2. The capability token is always required; upstream leaves the route open when the daemon has no password and
+   accepts a password bearer when it does.
+3. The MCP config reaches Claude as a file, not as upstream's inline JSON on argv, so the token never lands in the
+   process table.
+4. No default preapproval, so every Paseo tool call is answered through the permission broker.
+5. `callerAgentId` is validated against the agent registry; an unknown one refuses every call with `-32602`.
+6. A family receives only the daemon state, not the caller agent, so the caller-relative defaults do not apply:
+   `create_workspace` requires `path` or `projectId`, `create_agent` requires `workspaceId`, and `list_agents`
+   without `cwd` lists across every working directory. Every one of those refusals names what is missing.
+7. `create_workspace` serves only the branch-off worktree it can build: `isolation: "local"`,
+   `checkout-branch`, `checkout-pr`, `title`, `branchName` and `background: true` are refused by name.
+8. `create_agent` refuses `settings.systemPrompt` and `settings.features`; `send_agent_prompt` honours only
+   omission and `interrupt` for `activeTurnBehavior`, and answers the dispatch shape
+   `{success, disposition, status, guidance}` because this daemon has no message queue.
+9. `notifyOnFinish` is accepted and ignored on both prompt tools: the answer points at `get_agent_status` and
+   `get_agent_activity` instead of promising a notification that does not exist.
+10. `serverId` is refused on every host-routed tool: this daemon has no remote hosts.
+11. `cancel_agent` answers `success: true` only when a turn was actually in flight.
+12. `get_agent_activity` projects the rows this daemon records, with upstream's prefixes where they map one to
+    one; external tool input JSON is not echoed and there is no `error` row kind.
+13. `inspect_provider` returns `features: []`: there is no draft-control catalog.
+14. On Windows the per-turn file takes the config tree's default ACL; the `0600`/`0700` code is `#[cfg(unix)]`
+    and is not compiled on this machine.
+15. An unwritable per-turn config fails the turn instead of launching without the server.
+
+#### Probe evidence
+
+`parity-probe-p61-mcp.mjs` with `run-p61-probe.ps1` passed 29 of 29 checks against the real client on a temp
+repository, a dedicated `PASEO_HOME` and a dedicated `CLAUDE_CONFIG_DIR`, with the fake `claude` and every other
+`CLAUDE*` variable removed: the turn was handed an `http` `paseo` server whose url names the caller agent, its
+bearer is a 36-character token, `initialize` answers `agent-mcp`/`2.0.0` and echoes `2025-06-18` while an
+unsupported version falls back to `2025-03-26`, no session header is issued, a non-JSON frame is `-32700` and a
+methodless frame is `-32600`, a notification is `202` with no body, `ping` answers `{}`, `tools/list` carries all
+sixteen core tools with a title, a description and an object schema and no `outputSchema`, no deferred family
+leaks in, `list_workspaces` sees the seeded workspace, `get_agent_status` names the agent, `speak` is `-32602`
+rather than `isError`, an unknown agent is `isError` with a text content, `resources/list` is `-32601`, a missing
+and a wrong bearer are both `401`, `GET` is `405` with `-32000`, and an unknown `callerAgentId` is refused. The
+runner also proved the per-turn config file did not survive the turn.
+
+Advisories:
+
+1. The unit tests that build a `DaemonState` on a scratch home leave that directory behind; `tests/common/mod.rs`
+   removes its own in `Drop`, and the new `tests/mcp.rs` follows it, but the `src` test modules do not.
+2. A family cannot see the caller agent, so the caller-relative defaults in divergence 6 wait for a seam change.
+3. `create_workspace` re-publishes the backend's notices on `push_events` while the ws path answers the asking
+   socket only, so a socket may see the same upsert twice.
+4. The provider family knows only `claude`; another id answers upstream's snapshot-manager text rather than
+   pretending the provider exists.
+5. `mcp` is persisted flat in `config.json`; upstream nests the same pair under `daemon.mcp`.

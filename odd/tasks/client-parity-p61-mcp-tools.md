@@ -242,7 +242,7 @@ T5. End-to-end endpoint tests over HTTP. S2, S3, S4, S9. Route: delegated (write
 
 T6. Docs, probe and independent review. Route: inline (parent). guidelines/33 section P6.1, a probe under
     H:/GitHub Projects/paseo-upstream-client, and an independent read-only review because the Risk line names
-    items 1, 2 and 3. Status: pending.
+    items 1, 2 and 3. Status: in progress (guideline and probe written; review running).
 
 ## Log
 
@@ -299,6 +299,17 @@ shipped the route and the catalog, so the writer proved the assertions bite with
 Two server facts it recorded: a successful `tools/call` always carries `content: []` alongside
 `structuredContent`, and gate order is disabled -> token -> method, so a `GET` with a bad token answers 401,
 never 405.
+
+L8 (probe): `parity-probe-p61-mcp.mjs` with `run-p61-probe.ps1`, against the real client on a temp repository,
+a dedicated `PASEO_HOME` and a dedicated `CLAUDE_CONFIG_DIR`, with `PASEO_CLAUDE_BINARY` pointing at
+`target/debug/fake-claude.exe` and every other `CLAUDE*` variable removed. 29 of 29 checks passed, plus the
+runner's own check that no per-turn config survived the turn. The daemon was stopped by the pid owning its
+port and no `fake-claude` survived. Real `claude` was never run.
+
+L9 (the read-the-whole-file trap, hit and recovered): `guidelines/33-client-parity-findings.md` is 2162 lines,
+so a whole-file `read` returned only its first 2000 and writing that back truncated the tail. It was restored
+with `git checkout --`, and the new section was appended with a real append (2162 -> 2263 lines). The lesson
+belongs in the phase report: never read a large file and write it back.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

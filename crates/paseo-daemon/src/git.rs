@@ -1,16 +1,16 @@
-//! A read-only `git`.
+//! A `git` that reads through one whitelist and writes through a second, narrower one.
 //!
 //! The changes panel is the first surface that runs `git`, so the shape of the safety rule matters
 //! more than the coverage. Three things are true by construction here:
 //!
 //! * git is never run through a shell: the binary is executed with an argument vector, and every
 //!   invocation starts with `-C <root>`.
-//! * only the reads are reachable. [`argv`] accepts `rev-parse`, `status`, `diff`, `rev-list` and
-//!   `remote`, so nothing that writes the index, the working tree, refs, stashes or configuration
-//!   can be spelled, and no `-c` override can reconfigure one invocation.
-//! * every invocation is bounded. `GIT_OPTIONAL_LOCKS=0` keeps a status read from taking the index
-//!   lock a running agent might need, prompting is disabled, and a timeout is an error rather than
-//!   an empty answer.
+//! * the reads are reachable only through [`argv`], a closed whitelist of read verbs, and the writes
+//!   only through [`argv_write`], which accepts a short list of exact argument shapes. Nothing that
+//!   is not one of those shapes can be spelled, and no `-c` override can reconfigure one invocation.
+//! * the two surfaces never share a process setting. A read sets `GIT_OPTIONAL_LOCKS=0` so it cannot
+//!   take the index lock a running agent might need; a write keeps its mandatory locks and only turns
+//!   prompting off. Both are bounded, and a timeout is an error rather than an empty answer.
 //!
 //! The other half of the rule is the anchor: a request names a `cwd`, and a `cwd` that is not a
 //! registered workspace directory is refused before git runs at all. An unanchored
@@ -20,7 +20,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -37,8 +37,8 @@ const DEFAULT_STDOUT_LIMIT: usize = 1024 * 1024;
 /// Bytes of stderr kept for the error message.
 const STDERR_LIMIT: usize = 8 * 1024;
 
-/// The subcommands the daemon runs. Anything else is a write, or a question this adapter has no
-/// business asking.
+/// The subcommands the read surface runs. Anything else is either a write, which has its own
+/// whitelist in [`argv_write`], or a question this adapter has no business asking.
 const ALLOWED: [&str; 9] = [
     "rev-parse",
     "status",
@@ -56,11 +56,30 @@ const ALLOWED: [&str; 9] = [
 /// Nothing inherited may re-enable a prompt: a daemon has no terminal to answer one.
 pub const CLEARED_ENV: [&str; 3] = ["GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SSH_ASKPASS"];
 
-/// Variables the daemon sets on every invocation.
+/// Variables the daemon sets on every read invocation.
 ///
 /// `GIT_OPTIONAL_LOCKS=0` is the important one: without it `git status` refreshes the index and
 /// takes `.git/index.lock`, which a running agent may be holding.
 pub const SET_ENV: [(&str, &str); 2] = [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")];
+
+/// How long one write may take before it is killed.
+///
+/// A write is slower than a read because it may fetch, resolve and apply a merge or wait on a local
+/// remote, so it gets its own, longer bound.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Variables the daemon sets on every write invocation.
+///
+/// Deliberately **not** `SET_ENV`: a mutating command needs its mandatory locks, and
+/// `GIT_OPTIONAL_LOCKS=0` must not be inherited into one. Prompting is still disabled, because a
+/// daemon has no terminal to answer on.
+pub const WRITE_ENV: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
+
+/// The prefix every path-scoped write shares.
+const PATHSPECS: &str = "--literal-pathspecs";
+
+/// The name of the metadata directory no client path may name.
+const GIT_DIR_NAME: &str = ".git";
 
 /// Why a git invocation produced no usable answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -84,8 +103,8 @@ pub enum GitError {
         /// What it wrote to stderr, trimmed.
         stderr: String,
     },
-    /// The subcommand is not a read this adapter runs.
-    #[error("{subcommand} is not a git read this daemon runs")]
+    /// The subcommand is not one of the reads or writes this adapter pins.
+    #[error("{subcommand} is not a git command this daemon runs")]
     Forbidden {
         /// What the caller asked for.
         subcommand: String,
@@ -109,7 +128,7 @@ pub struct Patch {
     pub truncated: bool,
 }
 
-/// A git executed as a reader.
+/// A git executed with an argument vector, as a reader or behind the write whitelist.
 #[derive(Debug, Clone)]
 pub struct Git {
     program: PathBuf,
@@ -416,6 +435,122 @@ impl Git {
         })
     }
 
+    // ------------------------------------------------------------------ writes
+
+    /// `git add -A`: stage every change, deletions and untracked files included.
+    pub async fn add_all(&self, root: &Path) -> Result<(), GitError> {
+        self.run_write(root, &["add", "-A"]).await.map(|_| ())
+    }
+
+    /// `git commit -m <message>`: commit what is staged.
+    pub async fn commit(&self, root: &Path, message: &str) -> Result<(), GitError> {
+        self.run_write(root, &["commit", "-m", message])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git checkout <ref>`: move the working tree to a branch or commit.
+    pub async fn checkout(&self, root: &Path, reference: &str) -> Result<(), GitError> {
+        self.run_write(root, &["checkout", reference])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git checkout -b <branch> --track <remote-ref>`: create a branch from a remote-tracking ref.
+    pub async fn checkout_new_tracking(
+        &self,
+        root: &Path,
+        branch: &str,
+        remote_ref: &str,
+    ) -> Result<(), GitError> {
+        self.run_write(root, &["checkout", "-b", branch, "--track", remote_ref])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git merge <ref>`.
+    pub async fn merge(&self, root: &Path, reference: &str) -> Result<(), GitError> {
+        self.run_write(root, &["merge", reference])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git merge --squash <ref>`: apply the changes without recording a merge commit.
+    pub async fn merge_squash(&self, root: &Path, reference: &str) -> Result<(), GitError> {
+        self.run_write(root, &["merge", "--squash", reference])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git merge --abort`: put a conflicted merge back the way it was.
+    pub async fn merge_abort(&self, root: &Path) -> Result<(), GitError> {
+        self.run_write(root, &["merge", "--abort"])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git pull`: fetch and integrate the current branch's upstream.
+    pub async fn pull(&self, root: &Path) -> Result<(), GitError> {
+        self.run_write(root, &["pull"]).await.map(|_| ())
+    }
+
+    /// `git push <tail>`, where `tail` is the already validated part after `push`, such as
+    /// `["-u", "origin", "HEAD:refs/heads/main"]`.
+    pub async fn push(&self, root: &Path, args: &[&str]) -> Result<(), GitError> {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push("push");
+        full.extend_from_slice(args);
+        self.run_write(root, &full).await.map(|_| ())
+    }
+
+    /// `git --literal-pathspecs reset -q HEAD -- <paths>`: unstage the paths.
+    pub async fn reset_paths(&self, root: &Path, paths: &[&str]) -> Result<(), GitError> {
+        self.run_write(root, &with_paths(&["reset", "-q", "HEAD"], paths))
+            .await
+            .map(|_| ())
+    }
+
+    /// `git --literal-pathspecs rm --cached -r -q --ignore-unmatch -- <paths>`: unstage on an
+    /// unborn head, where there is no commit to reset to.
+    pub async fn rm_cached(&self, root: &Path, paths: &[&str]) -> Result<(), GitError> {
+        let head = ["rm", "--cached", "-r", "-q", "--ignore-unmatch"];
+        self.run_write(root, &with_paths(&head, paths))
+            .await
+            .map(|_| ())
+    }
+
+    /// `git --literal-pathspecs checkout -q -- <paths>`: restore the paths from the index.
+    pub async fn checkout_paths(&self, root: &Path, paths: &[&str]) -> Result<(), GitError> {
+        self.run_write(root, &with_paths(&["checkout", "-q"], paths))
+            .await
+            .map(|_| ())
+    }
+
+    /// `git --literal-pathspecs clean -fd -q -- <paths>`: delete the untracked paths.
+    pub async fn clean_paths(&self, root: &Path, paths: &[&str]) -> Result<(), GitError> {
+        self.run_write(root, &with_paths(&["clean", "-fd", "-q"], paths))
+            .await
+            .map(|_| ())
+    }
+
+    /// `git --literal-pathspecs status --porcelain=v1 -z -- <paths>`: their status, NUL separated.
+    pub async fn status_paths(&self, root: &Path, paths: &[&str]) -> Result<String, GitError> {
+        let args = with_paths(&["status", "--porcelain=v1", "-z"], paths);
+        let stdout = self.run_write(root, &args).await?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// Runs one allowed write and returns its raw stdout.
+    ///
+    /// The shape is checked by [`argv_write`] before a process exists, so a refused shape costs no
+    /// spawn, and a write's own environment keeps the mandatory locks.
+    pub async fn run_write(&self, root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        let child = self.spawn_write(root, args)?;
+        let output = collect(child, subcommand, DEFAULT_STDOUT_LIMIT, WRITE_TIMEOUT).await?;
+        Ok(output.stdout)
+    }
+
     /// Runs one allowed read and returns its stdout.
     async fn run(&self, root: &Path, args: &[&str]) -> Result<String, GitError> {
         let output = self.run_raw(root, args, self.stdout_limit).await?;
@@ -430,54 +565,35 @@ impl Git {
         limit: usize,
     ) -> Result<RawOutput, GitError> {
         let subcommand = args.first().copied().unwrap_or_default().to_string();
-        let mut child = self.spawn(root, args)?;
-        let mut stdout = child.stdout.take().expect("stdout is piped");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let read = async move {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let truncated = read_capped(&mut stdout, &mut out, limit).await?;
-            if truncated {
-                // The cap is the answer: stop the walk rather than let git run on. stderr is not
-                // read first, because a child blocked on a full stdout pipe never closes it.
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Ok::<_, io::Error>((true, None, out, err));
-            }
-            read_capped(&mut stderr, &mut err, STDERR_LIMIT).await?;
-            let status = child.wait().await?;
-            Ok((false, Some(status), out, err))
-        };
-
-        let (truncated, status, stdout, stderr) = tokio::time::timeout(self.timeout, read)
-            .await
-            .map_err(|_| GitError::Timeout {
-                seconds: self.timeout.as_secs(),
-            })?
-            .map_err(|error| GitError::Io {
-                subcommand: subcommand.clone(),
-                message: error.to_string(),
-            })?;
-
-        // A killed read has no meaningful status; the cap already decided the answer.
-        if let Some(status) = status {
-            if !status.success() {
-                return Err(GitError::Failed {
-                    subcommand,
-                    status: status.code(),
-                    stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
-                });
-            }
-        }
-        Ok(RawOutput { stdout, truncated })
+        let child = self.spawn(root, args)?;
+        collect(child, subcommand, limit, self.timeout).await
     }
 
-    /// Builds the process, without running it.
+    /// Builds a read process, without running it.
     fn spawn(&self, root: &Path, args: &[&str]) -> Result<tokio::process::Child, GitError> {
         let subcommand = args.first().copied().unwrap_or_default().to_string();
+        self.spawn_argv(argv(root, args)?, subcommand, &SET_ENV)
+    }
+
+    /// Builds a write process, without running it.
+    ///
+    /// Same binary, same no-shell argv, different environment: [`WRITE_ENV`] leaves the mandatory
+    /// locks alone.
+    fn spawn_write(&self, root: &Path, args: &[&str]) -> Result<tokio::process::Child, GitError> {
+        let subcommand = args.first().copied().unwrap_or_default().to_string();
+        self.spawn_argv(argv_write(root, args)?, subcommand, &WRITE_ENV)
+    }
+
+    /// Builds the process with one argv and one environment.
+    fn spawn_argv(
+        &self,
+        argv: Vec<OsString>,
+        subcommand: String,
+        env: &[(&str, &str)],
+    ) -> Result<tokio::process::Child, GitError> {
         let mut command = tokio::process::Command::new(&self.program);
         command
-            .args(argv(root, args)?)
+            .args(argv)
             // No terminal to answer a prompt on, and no orphan if the daemon goes away.
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -486,7 +602,7 @@ impl Git {
         for name in CLEARED_ENV {
             command.env_remove(name);
         }
-        for (name, value) in SET_ENV {
+        for (name, value) in env {
             command.env(name, value);
         }
         command.spawn().map_err(|error| match error.kind() {
@@ -503,6 +619,55 @@ impl Git {
 struct RawOutput {
     stdout: Vec<u8>,
     truncated: bool,
+}
+
+/// Collects one child's output under `timeout`, failing on a non-zero exit.
+///
+/// The cap is the answer: when stdout fills it, the child is killed rather than let run on, and
+/// stderr is not read first because a child blocked on a full stdout pipe never closes it.
+async fn collect(
+    mut child: tokio::process::Child,
+    subcommand: String,
+    limit: usize,
+    timeout: Duration,
+) -> Result<RawOutput, GitError> {
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let read = async move {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let truncated = read_capped(&mut stdout, &mut out, limit).await?;
+        if truncated {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok::<_, io::Error>((true, None, out, err));
+        }
+        read_capped(&mut stderr, &mut err, STDERR_LIMIT).await?;
+        let status = child.wait().await?;
+        Ok((false, Some(status), out, err))
+    };
+
+    let (truncated, status, stdout, stderr) = tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| GitError::Timeout {
+            seconds: timeout.as_secs(),
+        })?
+        .map_err(|error| GitError::Io {
+            subcommand: subcommand.clone(),
+            message: error.to_string(),
+        })?;
+
+    // A killed read has no meaningful status; the cap already decided the answer.
+    if let Some(status) = status {
+        if !status.success() {
+            return Err(GitError::Failed {
+                subcommand,
+                status: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+            });
+        }
+    }
+    Ok(RawOutput { stdout, truncated })
 }
 
 /// The argv git is invoked with: `-C <root>`, then one allowed read.
@@ -545,6 +710,129 @@ fn worktree_allowed(args: &[&str]) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// The argv git is invoked with for a write: `-C <root>`, then exactly one allowed shape.
+///
+/// The write surface is deliberately separate from [`argv`]. A read verb cannot be spelled here and
+/// a write verb cannot be spelled there, so neither list has to be trusted for the other's question.
+/// Each accepted shape is the literal argument vector the daemon itself builds; every ref, remote and
+/// path is also checked structurally, so nothing that looks like an option, a range, a network address
+/// or an escape from the working tree can reach git.
+pub fn argv_write(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
+    if !write_allowed(args) {
+        return Err(GitError::Forbidden {
+            subcommand: write_shape(args),
+        });
+    }
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push(OsString::from("-C"));
+    full.push(root.as_os_str().to_os_string());
+    full.extend(args.iter().map(OsString::from));
+    Ok(full)
+}
+
+/// Whether `args` is one of the exact write shapes this daemon runs.
+///
+/// The or-patterns below keep every shape literal: a missing flag or an extra one matches nothing, so
+/// the list cannot be widened by accident.
+fn write_allowed(args: &[&str]) -> bool {
+    match args {
+        ["add", "-A"] | ["merge", "--abort"] | ["pull"] => true,
+        ["commit", "-m", message] => commit_message(message),
+        ["checkout" | "merge", reference] | ["merge", "--squash", reference] => ref_name(reference),
+        ["checkout", "-b", branch, "--track", remote_ref] => {
+            ref_name(branch) && ref_name(remote_ref)
+        }
+        ["push", remote, head] => remote_name(remote) && head_ref(head),
+        // The upstream form publishes a bare branch, so only `origin` may name that remote.
+        ["push", "-u", remote, head] => {
+            remote_name(remote) && (head_ref(head) || (*remote == "origin" && ref_name(head)))
+        }
+        [PATHSPECS, "reset", "-q", "HEAD", "--", paths @ ..]
+        | [PATHSPECS, "rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", paths @ ..]
+        | [PATHSPECS, "checkout", "-q", "--", paths @ ..]
+        | [PATHSPECS, "clean", "-fd", "-q", "--", paths @ ..]
+        | [PATHSPECS, "status", "--porcelain=v1", "-z", "--", paths @ ..] => paths_allowed(paths),
+        _ => false,
+    }
+}
+
+/// A ref, branch, remote-tracking ref or head branch that may be handed to git.
+///
+/// Never an option, never a range, never a name that addresses another repository through a colon,
+/// never whitespace and never a NUL. Upstream's `assertSafeGitRef` makes the same refusal.
+fn ref_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && !value.contains(':')
+        && !value.contains('\0')
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A remote *name*: a ref-shaped word that cannot be a URL, a host or a path.
+fn remote_name(value: &str) -> bool {
+    ref_name(value) && !value.contains(['/', '\\', '@'])
+}
+
+/// `HEAD:refs/heads/<branch>`, with a branch that passes [`ref_name`].
+fn head_ref(value: &str) -> bool {
+    value.strip_prefix("HEAD:refs/heads/").is_some_and(ref_name)
+}
+
+/// A commit message: something to say, with no NUL and not only whitespace.
+///
+/// A leading dash is fine: `-m` consumes its value, so it can never be read as an option.
+fn commit_message(value: &str) -> bool {
+    !value.is_empty() && !value.contains('\0') && !value.chars().all(char::is_whitespace)
+}
+
+/// At least one path, each of them a confined working-tree path.
+fn paths_allowed(paths: &[&str]) -> bool {
+    !paths.is_empty() && paths.iter().all(|path| path_name(path))
+}
+
+/// A client path that may reach git: relative, non-empty, with no `..` and no `.git` component.
+fn path_name(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') || value.starts_with('-') {
+        return false;
+    }
+    let path = Path::new(value);
+    !path.is_absolute()
+        && path.components().all(|component| match component {
+            // Git on Windows ignores the case of the metadata directory, so this does too.
+            Component::Normal(name) => !name.to_string_lossy().eq_ignore_ascii_case(GIT_DIR_NAME),
+            Component::CurDir => true,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => false,
+        })
+}
+
+/// The argv of one path-scoped write: the literal-pathspecs prefix, the subcommand and `-- <paths>`.
+fn with_paths<'a>(head: &[&'a str], paths: &'a [&'a str]) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(head.len() + paths.len() + 2);
+    args.push(PATHSPECS);
+    args.extend_from_slice(head);
+    args.push("--");
+    args.extend_from_slice(paths);
+    args
+}
+
+/// The leading words of a refused shape, so the error names what was attempted without echoing a
+/// message or a path.
+fn write_shape(args: &[&str]) -> String {
+    let words: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|word| *word != PATHSPECS)
+        .collect();
+    match words.as_slice() {
+        [] => String::new(),
+        [verb, object, ..] if !object.starts_with('-') && *object != "--" => {
+            format!("{verb} {object}")
+        }
+        [verb, ..] => (*verb).to_string(),
     }
 }
 
@@ -804,7 +1092,10 @@ mod tests {
     use paseo_model::workspace::Workspace;
     use serde_json::json;
 
-    use super::{anchor, argv, AnchorError, Git, GitError, CLEARED_ENV, SET_ENV};
+    use super::{
+        anchor, argv, argv_write, AnchorError, Git, GitError, CLEARED_ENV, SET_ENV, WRITE_ENV,
+        WRITE_TIMEOUT,
+    };
 
     /// A fresh directory under the system temp directory, removed by the caller.
     fn scratch(label: &str) -> PathBuf {
@@ -1192,6 +1483,319 @@ mod tests {
 
         let error = anchor(&workspaces, &missing.to_string_lossy()).expect_err("no such path");
         assert!(matches!(error, AnchorError::Unresolved { .. }), "{error:?}");
+    }
+
+    /// The argv a write would be invoked with, as plain strings.
+    fn write_argv(root: &Path, args: &[&str]) -> Vec<String> {
+        super::argv_write(root, args)
+            .expect("an allowed write")
+            .into_iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Every accepted write shape, and the exact tail that must follow `-C <root>`.
+    fn accepted_write_cases() -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
+        let p = "--literal-pathspecs";
+        vec![
+            (vec!["add", "-A"], vec!["add", "-A"]),
+            (
+                vec!["commit", "-m", "Update files"],
+                vec!["commit", "-m", "Update files"],
+            ),
+            (
+                vec!["commit", "-m", "two\nlines"],
+                vec!["commit", "-m", "two\nlines"],
+            ),
+            (vec!["checkout", "main"], vec!["checkout", "main"]),
+            (
+                vec!["checkout", "-b", "feature/x", "--track", "origin/feature/x"],
+                vec!["checkout", "-b", "feature/x", "--track", "origin/feature/x"],
+            ),
+            (vec!["merge", "main"], vec!["merge", "main"]),
+            (
+                vec!["merge", "--squash", "main"],
+                vec!["merge", "--squash", "main"],
+            ),
+            (vec!["merge", "--abort"], vec!["merge", "--abort"]),
+            (vec!["pull"], vec!["pull"]),
+            (
+                vec!["push", "origin", "HEAD:refs/heads/main"],
+                vec!["push", "origin", "HEAD:refs/heads/main"],
+            ),
+            (
+                vec!["push", "-u", "origin", "HEAD:refs/heads/main"],
+                vec!["push", "-u", "origin", "HEAD:refs/heads/main"],
+            ),
+            (
+                vec!["push", "-u", "origin", "main"],
+                vec!["push", "-u", "origin", "main"],
+            ),
+            (
+                vec![p, "reset", "-q", "HEAD", "--", "a.txt", "src/b.txt"],
+                vec![p, "reset", "-q", "HEAD", "--", "a.txt", "src/b.txt"],
+            ),
+            (
+                vec![
+                    p,
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--",
+                    "a.txt",
+                ],
+                vec![
+                    p,
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--",
+                    "a.txt",
+                ],
+            ),
+            (
+                vec![p, "checkout", "-q", "--", "a.txt"],
+                vec![p, "checkout", "-q", "--", "a.txt"],
+            ),
+            (
+                vec![p, "clean", "-fd", "-q", "--", "a.txt"],
+                vec![p, "clean", "-fd", "-q", "--", "a.txt"],
+            ),
+            (
+                vec![p, "status", "--porcelain=v1", "-z", "--", "a.txt"],
+                vec![p, "status", "--porcelain=v1", "-z", "--", "a.txt"],
+            ),
+        ]
+    }
+
+    /// The shapes the write whitelist refuses on their verb, flags, refs, remotes or message.
+    fn refused_write_cases() -> Vec<Vec<&'static str>> {
+        vec![
+            // Unknown verbs, and reads reached through the write surface.
+            vec![],
+            vec![""],
+            vec!["checkout"],
+            vec!["reset", "-q", "HEAD", "--", "a.txt"],
+            vec!["status", "--porcelain"],
+            vec!["worktree", "list"],
+            vec!["-c", "core.pager=cat"],
+            vec!["--literal-pathspecs", "push"],
+            // add: one exact shape.
+            vec!["add"],
+            vec!["add", "-A", "extra"],
+            vec!["add", "-u"],
+            // commit: a message is required and may not be blank or carry a NUL.
+            vec!["commit", "-m", ""],
+            vec!["commit", "-m", "\n\n"],
+            vec!["commit", "-m", "null\0byte"],
+            vec!["commit", "--amend"],
+            vec!["commit", "-m", "a", "b"],
+            // checkout: no option but the one tracked-branch shape.
+            vec!["checkout", "-B", "main"],
+            vec!["checkout", ""],
+            vec!["checkout", "-"],
+            vec!["checkout", "../escape"],
+            vec!["checkout", "a..b"],
+            vec!["checkout", "ma in"],
+            vec!["checkout", "a:b"],
+            vec!["checkout", "-b", "x", "--track"],
+            vec!["checkout", "-b", "x", "--track", "origin/a b"],
+            vec!["checkout", "-b", "-x", "--track", "origin/x"],
+            // merge: no extra flags, no option-looking ref.
+            vec!["merge", "--no-ff", "main"],
+            vec!["merge", "-"],
+            vec!["merge", "--squash"],
+            vec!["merge", "--squash", "a..b"],
+            // pull takes no arguments.
+            vec!["pull", "--rebase"],
+            vec!["pull", "origin"],
+            // push: no network-looking remote, no force, one exact head form.
+            vec![
+                "push",
+                "https://example.com/repo.git",
+                "HEAD:refs/heads/main",
+            ],
+            vec![
+                "push",
+                "git@github.com:owner/repo.git",
+                "HEAD:refs/heads/main",
+            ],
+            vec!["push", "ssh://host/repo", "HEAD:refs/heads/main"],
+            vec!["push", "/tmp/remote.git", "HEAD:refs/heads/main"],
+            vec!["push", "origin", "main"],
+            vec!["push", "", "HEAD:refs/heads/main"],
+            vec!["push", "-f", "origin", "HEAD:refs/heads/main"],
+            vec!["push", "-u", "origin", "HEAD:refs/heads/a..b"],
+            vec!["push", "-u", "upstream", "main"],
+            vec!["push", "-u", "origin"],
+        ]
+    }
+
+    /// The path shapes that must be refused: no list at all, or a path that escapes.
+    fn refused_path_cases() -> Vec<Vec<&'static str>> {
+        let p = "--literal-pathspecs";
+        vec![
+            vec![p, "reset", "-q", "HEAD", "--"],
+            vec![p, "reset", "-q", "HEAD", "--", ""],
+            vec![p, "reset", "-q", "HEAD", "--", "H:/abs.txt"],
+            vec![p, "reset", "-q", "HEAD", "--", "../escape.txt"],
+            vec![p, "reset", "-q", "HEAD", "--", "a/../escape.txt"],
+            vec![p, "reset", "-q", "HEAD", "--", ".git/config"],
+            vec![p, "reset", "-q", "HEAD", "--", "a/.git/x"],
+            vec![p, "reset", "-q", "HEAD", "--", "-a.txt"],
+            vec![p, "reset", "-q", "HEAD"],
+            vec![p, "reset", "-q", "HEAD", "a.txt"],
+            vec![p, "rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"],
+            vec![p, "checkout", "-q", "--"],
+            vec![p, "clean", "-fdx", "-q", "--", "a.txt"],
+            vec![p, "clean", "-fd", "-q"],
+            vec![p, "status", "--porcelain=v1", "-z", "--"],
+            vec![p, "status", "--porcelain=v1", "-z", "--", "a\0b"],
+        ]
+    }
+
+    #[test]
+    fn a_write_argv_puts_the_root_first_and_pins_every_accepted_shape() {
+        for (args, tail) in accepted_write_cases() {
+            let mut expected = vec!["-C".to_string(), "H:/ws".to_string()];
+            expected.extend(tail.iter().map(|value| (*value).to_string()));
+            assert_eq!(
+                write_argv(Path::new("H:/ws"), &args),
+                expected,
+                "{args:?} must build its exact argv"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_argv_refuses_every_other_shape() {
+        let shapes = refused_write_cases()
+            .into_iter()
+            .chain(refused_path_cases());
+        for shape in shapes {
+            let error = argv_write(Path::new("H:/ws"), &shape)
+                .expect_err("this shape must not be runnable");
+            assert!(
+                matches!(error, GitError::Forbidden { .. }),
+                "{shape:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_keeps_its_mandatory_locks_and_still_disables_prompting() {
+        assert_eq!(WRITE_TIMEOUT, Duration::from_secs(120));
+        assert!(WRITE_ENV.contains(&("GIT_TERMINAL_PROMPT", "0")));
+        assert!(
+            !WRITE_ENV
+                .iter()
+                .any(|(name, _)| *name == "GIT_OPTIONAL_LOCKS"),
+            "a write needs its mandatory locks: {WRITE_ENV:?}"
+        );
+        // A prompt is still impossible, and the askpass helpers stay removed.
+        assert!(
+            !WRITE_ENV
+                .iter()
+                .any(|(name, _)| *name == "GIT_ASKPASS" || *name == "SSH_ASKPASS"),
+            "the askpass helpers must be cleared, not set: {WRITE_ENV:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typed_helper_refuses_before_git_can_run() {
+        let git = Git::default();
+        let root = Path::new("H:/ws");
+        assert!(matches!(
+            git.checkout(root, "bad ref").await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.checkout_new_tracking(root, "x", "origin/../x").await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.commit(root, "  ").await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.merge(root, "-").await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.push(root, &["origin", "main"]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.reset_paths(root, &[]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.rm_cached(root, &["/etc/passwd"]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.checkout_paths(root, &["a/.git/b"]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.clean_paths(root, &[".."]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+        assert!(matches!(
+            git.status_paths(root, &[""]).await,
+            Err(GitError::Forbidden { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_write_stages_commits_unstages_restores_and_cleans_a_real_repository() {
+        let root = repository("write");
+        let git = Git::default();
+
+        // add_all plus commit creates a commit and leaves the tree clean.
+        std::fs::write(root.join("b.txt"), "b\n").expect("write the new file");
+        git.add_all(&root).await.expect("stage everything");
+        let staged = git.status_paths(&root, &["b.txt"]).await.expect("a read");
+        assert!(staged.starts_with("A  b.txt"), "staged = {staged:?}");
+        git.commit(&root, "two").await.expect("commit");
+        assert_eq!(
+            super::tests::git(&root, &["log", "-1", "--format=%s"]).trim(),
+            "two"
+        );
+        assert_eq!(
+            git.status_porcelain(&root).await.expect("a read").trim(),
+            ""
+        );
+
+        // reset_paths unstages a staged addition.
+        std::fs::write(root.join("c.txt"), "c\n").expect("write the second file");
+        git.add_all(&root).await.expect("stage everything");
+        assert!(git
+            .status_paths(&root, &["c.txt"])
+            .await
+            .expect("a read")
+            .starts_with("A  c.txt"));
+        git.reset_paths(&root, &["c.txt"]).await.expect("unstage");
+        let unstaged = git.status_paths(&root, &["c.txt"]).await.expect("a read");
+        assert!(unstaged.starts_with("?? c.txt"), "unstaged = {unstaged:?}");
+
+        // checkout_paths restores a modified tracked file.
+        std::fs::write(root.join("a.txt"), "changed\n").expect("modify the tracked file");
+        git.checkout_paths(&root, &["a.txt"])
+            .await
+            .expect("restore the file");
+        // `core.autocrlf` may hand the file back with CRLF on Windows; the content is what matters.
+        let restored = std::fs::read_to_string(root.join("a.txt")).expect("read the file");
+        assert_eq!(restored.replace("\r\n", "\n"), "hello\n");
+
+        // clean_paths removes an untracked file.
+        assert!(root.join("c.txt").exists());
+        git.clean_paths(&root, &["c.txt"]).await.expect("clean");
+        assert!(!root.join("c.txt").exists(), "clean must delete it");
     }
 
     #[test]

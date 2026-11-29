@@ -114,6 +114,14 @@ pub struct AgentChanged {
     pub before: Option<Box<StoredAgent>>,
 }
 
+/// The feature flag that says subscriptions are named by the host and released by id.
+///
+/// The client enters owned mode only when this is claimed **and** it sent the `owned_subscriptions`
+/// capability. This daemon claims it unconditionally, so the capability alone decides a socket; a
+/// daemon that stopped claiming it would have to stop reading the capability too, or its sockets would
+/// name subscriptions the client then ignores.
+pub const OWNED_SUBSCRIPTIONS: &str = "ownedSubscriptions";
+
 /// Everything a request handler may read.
 pub struct DaemonState {
     /// Where state lives.
@@ -235,6 +243,8 @@ impl DaemonState {
         // The client sends the timeline subscription only to a daemon that claims this.
         features.claim("selectiveAgentTimeline");
         features.claim("providersSnapshot");
+        // Every subscription kind this daemon serves is named by the host and released by id.
+        features.claim(OWNED_SUBSCRIPTIONS);
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

@@ -1618,3 +1618,59 @@ Advisories:
 `parity-probe-files.mjs` passed against a daemon with the fake `claude`: a ready file, a change pushed to
 the subscriber, a deleted file reported `missing`, a climbing path, an absolute path and a foreign
 directory each refused, the label list answering a snapshot, and `observeWorkspaceLabels` becoming ready.
+
+### M13 Owned subscriptions (`odd/tasks/client-parity-m13-owned-subscriptions.md`)
+
+`features.ownedSubscriptions` is claimed, so the real client now subscribes, is pushed and releases the owned
+way. 362 tests green (338 before, 24 new). Five slices, one commit each; the first four are not safe to run a
+real client against until the fifth claims the flag (see the finding below).
+
+- **Why.** In legacy mode the client's `release()` of a `diff.subscribe.request` sends nothing, so the modern
+  diff stream could never be released. Owned mode releases every family through
+  `subscription.release.request`.
+- **Owned or legacy is decided per socket**, by the hello's `owned_subscriptions` capability, and the daemon
+  claims the flag unconditionally. A legacy socket is unchanged and pinned by control tests.
+- **Naming.** On an owned socket the host names every subscription (`sub-<uuid>`, `file-<uuid>`, `diff-<uuid>`,
+  `labels-<uuid>`) and ignores an id the client proposes. Several coexist: every subscribing
+  `fetch_agents_request` keeps its own scope, every `agent.timeline.set_subscription.request` is its own
+  subscription (an agent held by two is streamed to both, one tagged message each), where a legacy socket keeps
+  only the latest.
+- **Tagging.** `agent_update`, `agent_stream`, `agent.timeline.replacement`, `fs.file.update`,
+  `checkout_diff_update` and the three broadcasts carry the id of the subscription they serve. The client
+  drops a push whose id it does not hold, silently.
+- **Events.** `session.events.set_subscription.request` names the broadcasts a subscription wants. On an owned
+  socket `agent_attention_required`, `agent_permission_request` and `agent_permission_resolved` reach only a
+  subscription that named them; a legacy socket is answered without an id and keeps hearing everything.
+- **Release.** `subscription.release.request` removes the id from whatever family holds it and is answered
+  **including for an unknown id**: an error there makes the client drop its transport and reconnect.
+
+#### The finding that cost a regression
+
+The real client sends `owned_subscriptions: true` in every hello, but enters owned mode only when the server
+also claims the flag. Slices 1–4 decided "owned" from the capability alone, so a real client was owned for the
+daemon and legacy for itself: the daemon named `sub-…`, the client waited for its own `legacy:…`, and the
+pushes were dropped without an error. No integration test could see it, because those tests send the
+capability to a daemon they know is owned. A baseline run of an old probe did (`fs.file.update` never
+arrived), which is the second time a probe against the real client has paid for itself. Claiming the flag
+makes both sides agree. The lesson: a capability handshake has two halves, and a test that sets only one
+half proves nothing about the other.
+
+Advisories:
+
+1. directorySync (`generation`, `seq`, `sync`) is not served: every field is optional for the app, and
+   omitting them costs a full snapshot on every connect.
+2. `workspace_update` is never pushed, so an owned workspace subscription is named and released but has
+   nothing to deliver.
+3. `notifications: true` on an events subscription is accepted and ignored; `shouldNotify` stays `true`.
+4. An owned socket drops any broadcast no events subscription named, including ones this daemon may add later.
+5. The timeline response does not sort or dedupe `agentIds`, as upstream does.
+6. `parity-probe-permissions`, `-models`, `-paging`, `-stream` and `-timeline` were not re-run in owned mode:
+   they need fixtures this environment does not build.
+7. The modern `diff.subscribe.request` is the next unit, and releases now work for it.
+
+#### Probe evidence
+
+`parity-probe-owned.mjs` passed against a daemon with the fake `claude`: the directory and timeline
+subscriptions named by the host and distinct, the upsert and the stream tagged with their own ids, both
+released, then a file stream and a label list released, with the connection never dropped. `changes`,
+`advisories`, `lifecycle`, `run`, `plan-question`, `files` and `attention` pass in owned mode too.

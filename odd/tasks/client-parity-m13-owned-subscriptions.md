@@ -57,7 +57,7 @@ S11. Conventional commits, no `Co-Authored-By`; no push or PR.
 | T18.2 | Agents and workspaces: server-assigned id, tagged `agent_update` | S4, S6 | inline | done |
 | T18.3 | Timeline: one subscription per request, tagged `agent_stream` | S4, S6 | inline | done |
 | T18.4 | Session events and owned-only routing of the broadcasts | S6, S7 | inline | done |
-| T18.5 | Claim `ownedSubscriptions`, re-run every earlier probe with the real client, record | S3 | inline | pending |
+| T18.5 | Claim `ownedSubscriptions`, re-run every earlier probe with the real client, record | S3 | inline | done |
 
 Route declaration: the slices share `ws.rs` and `session.rs`, so they cannot run as parallel writers, and each is
 under about 400 lines with its tests, so they run inline, one commit each.
@@ -95,6 +95,23 @@ L8 (2026-11-28): slice 4 RED observed: all 4 events tests failed on `unsupported
 L9 (2026-11-28): the full runs exposed two flaky M12 tests, both the test's fault, not the daemon's: a rewrite
     can be polled half done (size 0 after the truncate, or briefly unreadable while a file is replaced), and the
     stream correctly reports what the file is at each poll. They now wait for the state they care about.
+L10 (2026-11-28): slice 5, and the finding that matters. Before claiming the flag I ran the earlier probes as a
+    baseline, and `parity-probe-files.mjs` failed with the legacy path untouched. Cause: the real client sends
+    `owned_subscriptions: true` in its hello **always**, and my slices decided "owned" from that capability
+    alone, while the client enters owned mode only when the server also claims the flag. So between slice 1 and
+    this slice a real client was treated as owned by the daemon and legacy by itself: the daemon named a
+    subscription `sub-...`, the client waited for its own `legacy:...` id, and pushes were dropped. The
+    integration tests could not see it, because they send the capability to a daemon they know is owned. The
+    flag is now claimed (`OWNED_SUBSCRIPTIONS` in `state.rs`), which makes both sides agree, and the commits
+    between slice 1 and this one are not safe to run a real client against. Nothing is pushed.
+L11 (2026-11-28): the probes, owned mode, real client, fake provider: `changes`, `advisories`, `lifecycle`, `run`,
+    `plan-question`, `files` pass as before; `attention` passes after its subscription line was added and one
+    assertion that claimed "this daemon owns no subscriptions" was replaced by its opposite; the new
+    `parity-probe-owned.mjs` passes (directory, timeline, file and label subscriptions named and released with
+    the connection intact). `permissions`, `models`, `paging`, `stream` and `timeline` need fixtures this
+    environment does not build (a `ws_real` workspace, a 3.4 MB session, a transcript path) and were not run.
+    The app listens through `observeEvents` (`session-context.tsx:378`), so what the attention probe did
+    before, listening with no events subscription, is not what the app does.
 
 Risk: item 3 (new request/answer pairs and, in the last slice, a flag that changes which mode the real client
 uses) and item 6 for the routing change: a mistake there is silent, since an untagged push is ignored by the

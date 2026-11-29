@@ -44,6 +44,17 @@ async fn server_info_claims_only_implemented_rpcs() {
         claimed(features, "selectiveAgentTimeline"),
         "the timeline subscription is implemented and must be claimed; features = {features}"
     );
+    // Every subscription kind is named by the host and released by id; a client that sees this flag
+    // and sends the capability switches to owned mode.
+    assert!(
+        claimed(features, "ownedSubscriptions"),
+        "owned subscriptions are implemented for every kind served; features = {features}"
+    );
+    // `diffSubscription` makes the client prefer the modern diff protocol, which is not served yet.
+    assert!(
+        !claimed(features, "diffSubscription"),
+        "the modern diff protocol is not implemented; features = {features}"
+    );
     for unimplemented in ["wholeTurnTimeline", "timelineFreshnessCheck"] {
         assert!(
             !claimed(features, unimplemented),

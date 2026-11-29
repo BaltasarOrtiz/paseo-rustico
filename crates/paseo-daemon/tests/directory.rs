@@ -556,11 +556,8 @@ async fn server_info_claims_workspace_multiplicity_only() {
     let frame = ws.next_json().await;
     let features = &frame["message"]["payload"]["features"];
     assert_eq!(features["workspaceMultiplicity"], json!(true));
-    for unclaimed in [
-        "directorySync",
-        "ownedSubscriptions",
-        "explicitEventSubscriptions",
-    ] {
+    // `ownedSubscriptions` is claimed since M13; `tests/features.rs` pins it.
+    for unclaimed in ["directorySync", "explicitEventSubscriptions"] {
         assert!(
             features.get(unclaimed).is_none(),
             "{unclaimed} must not be claimed: {features}"

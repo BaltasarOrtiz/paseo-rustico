@@ -61,6 +61,7 @@ pub enum ToolOutcome {
 }
 
 /// Why a call never reached the tool.
+#[derive(Debug)]
 pub enum CallError {
     /// No tool of that name is registered.
     UnknownTool,

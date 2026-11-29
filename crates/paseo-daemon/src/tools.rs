@@ -38,16 +38,45 @@ pub fn catalog(state: &Arc<DaemonState>, caller_agent_id: Option<&str>) -> CoreC
     }
 }
 
-/// Every tool this daemon registers, in upstream's registration order.
+/// Upstream's registration order in `paseo-tools.ts`, for the sixteen tools this daemon serves.
 ///
-/// The order is the one `paseo-tools.ts` registers them in, because an agent's cached tool list
-/// reads better in it and a reordering is a needless diff for the client.
+/// The families are written independently, so the assembled list is ordered here instead. The
+/// order is not semantically meaningful to a client, but matching upstream keeps a catalog diff
+/// readable and costs one stable sort.
+const REGISTRATION_ORDER: &[&str] = &[
+    "create_workspace",
+    "list_workspaces",
+    "archive_workspace",
+    "create_agent",
+    "send_agent_prompt",
+    "get_agent_status",
+    "list_agents",
+    "cancel_agent",
+    "archive_agent",
+    "list_providers",
+    "list_models",
+    "inspect_provider",
+    "get_agent_activity",
+    "set_agent_mode",
+    "list_pending_permissions",
+    "respond_to_permission",
+];
+
+/// Every tool this daemon registers, in upstream's registration order.
+#[must_use]
 fn definitions() -> Vec<ToolDef> {
     let mut all = Vec::new();
     all.extend(workspace::definitions());
     all.extend(agents::definitions());
     all.extend(permissions::definitions());
     all.extend(providers::definitions());
+    // A name outside the list keeps its family order at the end instead of being dropped.
+    all.sort_by_key(|tool| {
+        REGISTRATION_ORDER
+            .iter()
+            .position(|name| *name == tool.name)
+            .unwrap_or(REGISTRATION_ORDER.len())
+    });
     all
 }
 
@@ -93,5 +122,50 @@ impl ToolCatalog for CoreCatalog {
             }
             Err(CallError::UnknownTool)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use paseo_store::PaseoHome;
+
+    use super::*;
+
+    fn state() -> Arc<DaemonState> {
+        let home = PaseoHome::at(
+            std::env::temp_dir().join(format!("paseo-tools-{}", uuid::Uuid::new_v4())),
+        );
+        DaemonState::new(
+            home,
+            paseo_store::DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_unknown_caller_agent_refuses_every_call() {
+        let state = state();
+        let catalog = catalog(&state, Some("not an agent"));
+        let outcome = catalog.call("list_workspaces", Value::Null).await;
+        match outcome {
+            Err(CallError::InvalidArguments(message)) => {
+                assert!(message.contains("not an agent"), "{message}");
+            }
+            Err(other) => panic!("expected a refusal, got {other:?}"),
+            Ok(_) => panic!("expected a refusal, got a successful call"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_no_family_claims_is_an_unknown_tool() {
+        let state = state();
+        let catalog = catalog(&state, None);
+        assert!(matches!(
+            catalog.call("speak", Value::Null).await,
+            Err(CallError::UnknownTool)
+        ));
     }
 }

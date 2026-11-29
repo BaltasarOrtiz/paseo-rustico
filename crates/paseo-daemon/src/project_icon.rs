@@ -765,10 +765,11 @@ mod tests {
     }
 
     fn ico_bytes(width: u8, height: u8) -> Vec<u8> {
+        // A real ICO is a 6-byte header plus one 16-byte directory entry.
         let mut out = vec![0, 0, 1, 0, 1, 0];
         out.push(width);
         out.push(height);
-        out.extend_from_slice(&[0; 12]);
+        out.extend_from_slice(&[0; 14]);
         out
     }
 

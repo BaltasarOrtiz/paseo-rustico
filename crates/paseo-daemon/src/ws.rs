@@ -314,6 +314,7 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
                 }
             }
             _ = ticker.tick() => {
+                subscriptions.uploads.sweep();
                 if awaiting_pong {
                     misses += 1;
                     if misses >= LIVENESS_MAX_MISSES {
@@ -356,10 +357,10 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
                             break;
                         }
                     }
-                    Message::Binary(_) => {
-                        // No binary family is implemented yet; ignore rather than fail the
-                        // socket, because a client may open a terminal stream before one exists.
-                        tracing::debug!("ignoring binary frame: no binary family implemented yet");
+                    Message::Binary(bytes) => {
+                        if !handle_binary(socket, &mut subscriptions, &bytes).await {
+                            break;
+                        }
                     }
                     Message::Ping(_) | Message::Pong(_) => {}
                     Message::Close(_) => break,
@@ -450,6 +451,8 @@ struct SocketState {
     files: HashMap<String, WatchedFile>,
     /// Set by `diff.subscribe.request`, keyed by subscription id.
     modern_diffs: HashMap<String, WatchedModernDiff>,
+    /// Set by `file.upload.request`, keyed by the request id its frames carry.
+    uploads: transfer::Uploads,
     /// Binary frames a request earned, sent right after its answer: the client learns a stream's slot from
     /// the answer, so a frame that arrived before it would be dropped.
     outbox: Vec<Vec<u8>>,
@@ -509,6 +512,21 @@ async fn push_diffs(
     }
     let frames = modern_diff_updates(state, &mut subscriptions.modern_diffs).await;
     send_binary_all(socket, frames).await
+}
+
+/// Applies one inbound binary frame. `false` when the socket can no longer be written.
+///
+/// An upload's answer is sent from here, because the request that opened it is answered only when its last
+/// frame arrives.
+async fn handle_binary(
+    socket: &mut WebSocket,
+    subscriptions: &mut SocketState,
+    bytes: &[u8],
+) -> bool {
+    match subscriptions.uploads.receive(bytes) {
+        Some(answer) => send(socket, &answer.into()).await,
+        None => true,
+    }
 }
 
 /// Sends binary frames in order. `false` when the socket can no longer be written.
@@ -885,6 +903,11 @@ async fn dispatch_streams(
         }
         SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
             Some(release(request, subscriptions))
+        }
+        SessionMessage::Known(KnownMessage::FileUploadRequest(request)) => {
+            // The answer waits for the last frame, so nothing is sent here.
+            subscriptions.uploads.begin(&state.home, request);
+            None
         }
         other => dispatch_reads(state, other, subscriptions).await,
     }

@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::git_repo::{register_workspace, Repo};
 use common::{handshake, Harness, Ws};
@@ -449,4 +449,191 @@ async fn a_binary_read_of_an_image_declares_binary_bytes() {
     assert_eq!(metadata["mime"], "image/png");
     assert_eq!(metadata["encoding"], "binary");
     assert_eq!(bytes.len(), 12);
+}
+
+// ------------------------------------------------------------------ uploads
+
+fn upload_frame(id: &str, opcode: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![opcode, u8::try_from(id.len()).unwrap()];
+    out.extend_from_slice(id.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn begin_frame(id: &str, size: u64, encoding: &str) -> Vec<u8> {
+    let metadata = format!(
+        "{{\"mime\":\"text/plain\",\"size\":{size},\"encoding\":\"{encoding}\",\
+         \"modifiedAt\":\"2026-01-01T00:00:00Z\"}}"
+    );
+    let mut body = Vec::new();
+    body.extend_from_slice(&u16::try_from(metadata.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(metadata.as_bytes());
+    upload_frame(id, 0x10, &body)
+}
+
+async fn send_binary(ws: &mut Ws, bytes: Vec<u8>) {
+    use futures_util::SinkExt;
+    ws.socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            bytes.into(),
+        ))
+        .await
+        .expect("binary send");
+}
+
+async fn upload_request(ws: &mut Ws, id: &str, file_name: &str, size: u64) {
+    ws.send(json!({ "type": "session", "message": {
+        "type": "file.upload.request", "requestId": id,
+        "fileName": file_name, "mimeType": "text/plain", "size": size,
+        "modifiedAt": "2026-01-01T00:00:00Z" } }))
+        .await;
+}
+
+async fn assert_silent(ws: &mut Ws, millis: u64) {
+    use futures_util::StreamExt;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(millis);
+    loop {
+        match tokio::time::timeout_at(deadline, ws.socket.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(
+                tokio_tungstenite::tungstenite::Message::Ping(_)
+                | tokio_tungstenite::tungstenite::Message::Pong(_),
+            ))) => {}
+            other => panic!("expected no answer yet, got {other:?}"),
+        }
+    }
+}
+
+async fn upload_answer(ws: &mut Ws) -> Value {
+    let frame = ws.next_json().await;
+    assert_eq!(
+        frame["message"]["type"], "file.upload.response",
+        "got {frame}"
+    );
+    frame["message"]["payload"].clone()
+}
+
+#[tokio::test]
+async fn an_upload_is_answered_only_when_it_ends() {
+    let repo = Repo::new("upload-deferred");
+    let (harness, mut ws) = daemon_over(repo.root()).await;
+    let home = harness.home.root().to_path_buf();
+
+    upload_request(&mut ws, "u-1", "notes.txt", 5).await;
+    assert_silent(&mut ws, 300).await;
+
+    send_binary(&mut ws, begin_frame("u-1", 5, "binary")).await;
+    send_binary(&mut ws, upload_frame("u-1", 0x11, b"hel")).await;
+    assert_silent(&mut ws, 300).await;
+    send_binary(&mut ws, upload_frame("u-1", 0x11, b"lo")).await;
+    send_binary(&mut ws, upload_frame("u-1", 0x12, b"")).await;
+
+    let answer = upload_answer(&mut ws).await;
+    assert_eq!(answer["error"], Value::Null, "answer = {answer}");
+    assert_eq!(answer["requestId"], "u-1");
+    let file = &answer["file"];
+    assert_eq!(file["type"], "uploaded_file");
+    assert_eq!(file["fileName"], "notes.txt");
+    assert_eq!(file["mimeType"], "text/plain");
+    assert_eq!(file["size"], 5);
+    let stored = PathBuf::from(file["path"].as_str().expect("path"));
+    assert!(
+        stored.starts_with(home.join("uploads")),
+        "path = {stored:?}"
+    );
+    assert_eq!(std::fs::read(&stored).unwrap(), b"hello");
+    assert!(file["id"].as_str().unwrap().starts_with("upload_"));
+}
+
+#[tokio::test]
+async fn a_short_upload_is_a_size_mismatch_and_leaves_nothing_behind() {
+    let repo = Repo::new("upload-short");
+    let (harness, mut ws) = daemon_over(repo.root()).await;
+
+    upload_request(&mut ws, "u-2", "short.txt", 5).await;
+    send_binary(&mut ws, begin_frame("u-2", 5, "binary")).await;
+    send_binary(&mut ws, upload_frame("u-2", 0x11, b"hel")).await;
+    send_binary(&mut ws, upload_frame("u-2", 0x12, b"")).await;
+
+    let answer = upload_answer(&mut ws).await;
+    assert_eq!(
+        answer["error"],
+        "Upload size mismatch: expected 5, received 3."
+    );
+    assert_eq!(answer["file"], Value::Null);
+    assert!(!harness
+        .home
+        .root()
+        .join("uploads")
+        .join("upload_failed")
+        .exists());
+    let leftovers =
+        std::fs::read_dir(harness.home.root().join("uploads")).map_or(0, std::fs::ReadDir::count);
+    assert_eq!(leftovers, 0, "a failed upload removes its directory");
+}
+
+#[tokio::test]
+async fn a_chunk_before_begin_is_refused() {
+    let repo = Repo::new("upload-before-begin");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    upload_request(&mut ws, "u-3", "a.txt", 3).await;
+    send_binary(&mut ws, upload_frame("u-3", 0x11, b"abc")).await;
+
+    let answer = upload_answer(&mut ws).await;
+    assert_eq!(answer["error"], "Upload chunks arrived before file begin.");
+    assert_eq!(answer["file"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_upload_over_its_declared_size_is_refused() {
+    let repo = Repo::new("upload-too-big");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    upload_request(&mut ws, "u-4", "a.txt", 2).await;
+    send_binary(&mut ws, begin_frame("u-4", 2, "binary")).await;
+    send_binary(&mut ws, upload_frame("u-4", 0x11, b"abc")).await;
+
+    let answer = upload_answer(&mut ws).await;
+    assert_eq!(
+        answer["error"],
+        "Upload exceeded declared size: expected 2, received 3."
+    );
+}
+
+#[tokio::test]
+async fn an_uploaded_name_cannot_escape_its_directory() {
+    let repo = Repo::new("upload-name");
+    let (harness, mut ws) = daemon_over(repo.root()).await;
+
+    upload_request(&mut ws, "u-5", "../../evil.txt", 2).await;
+    send_binary(&mut ws, begin_frame("u-5", 2, "binary")).await;
+    send_binary(&mut ws, upload_frame("u-5", 0x11, b"hi")).await;
+    send_binary(&mut ws, upload_frame("u-5", 0x12, b"")).await;
+
+    let answer = upload_answer(&mut ws).await;
+    assert_eq!(answer["file"]["fileName"], "evil.txt", "answer = {answer}");
+    let stored = PathBuf::from(answer["file"]["path"].as_str().expect("path"));
+    assert_eq!(
+        stored.parent().unwrap().parent().unwrap(),
+        harness.home.root().join("uploads")
+    );
+    assert!(!harness.home.root().join("evil.txt").exists());
+    assert_eq!(std::fs::read(&stored).unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn frames_for_an_unknown_upload_are_ignored() {
+    let repo = Repo::new("upload-unknown");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    send_binary(&mut ws, begin_frame("nobody", 1, "binary")).await;
+    send_binary(&mut ws, upload_frame("nobody", 0x12, b"")).await;
+    assert_silent(&mut ws, 300).await;
+
+    ws.send(json!({ "type": "session", "message": {
+        "type": "ping", "requestId": "p-9", "clientSentAt": 1_730_000_000_000_i64 } }))
+        .await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "pong");
 }

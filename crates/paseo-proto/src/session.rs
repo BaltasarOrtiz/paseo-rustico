@@ -71,7 +71,9 @@ use crate::timeline::{
     AgentStreamMessage, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
     SetTimelineSubscriptionRequest, SetTimelineSubscriptionResponse, TimelineReplacementMessage,
 };
-use crate::transfer::{FileDownloadTokenRequest, FileDownloadTokenResponse};
+use crate::transfer::{
+    FileDownloadTokenRequest, FileDownloadTokenResponse, FileUploadRequest, FileUploadResponse,
+};
 use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse};
 
 /// One protocol message.
@@ -333,6 +335,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::FileDownloadTokenRequest`].
     #[serde(rename = "file_download_token_response")]
     FileDownloadTokenResponse(Box<FileDownloadTokenResponse>),
+    /// `file.upload.request`: the bytes follow as binary frames, and the answer waits for them.
+    #[serde(rename = "file.upload.request")]
+    FileUploadRequest(FileUploadRequest),
+    /// The answer to [`KnownMessage::FileUploadRequest`], sent when the transfer ends.
+    #[serde(rename = "file.upload.response")]
+    FileUploadResponse(Box<FileUploadResponse>),
     /// Watch a comparison in the modern protocol: the patch follows as binary frames.
     #[serde(rename = "diff.subscribe.request")]
     DiffSubscribeRequest(DiffSubscribeRequest),
@@ -462,6 +470,8 @@ impl KnownMessage {
         "fs.entry.delete.response",
         "file_download_token_request",
         "file_download_token_response",
+        "file.upload.request",
+        "file.upload.response",
         "diff.subscribe.request",
         "diff.subscribe.response",
         "diff.unsubscribe.request",
@@ -543,6 +553,8 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::FileEntryDeleteResponse(_) => "fs.entry.delete.response",
         KnownMessage::FileDownloadTokenRequest(_) => "file_download_token_request",
         KnownMessage::FileDownloadTokenResponse(_) => "file_download_token_response",
+        KnownMessage::FileUploadRequest(_) => "file.upload.request",
+        KnownMessage::FileUploadResponse(_) => "file.upload.response",
         KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
         KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
         KnownMessage::DiffUnsubscribeRequest(_) => "diff.unsubscribe.request",
@@ -580,6 +592,7 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::FileEntryDuplicateRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileEntryDeleteRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileDownloadTokenRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::FileUploadRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::DiffSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileUnsubscribeRequest(request) => Some(request.request_id.as_str()),

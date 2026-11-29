@@ -94,7 +94,7 @@ S12. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | T22.1 | The file-transfer codec in `paseo-proto` | S3 | inline | done (`a4de7dca1`) |
 | T22.2 | Download token, the store and the HTTP route | S2, S4, S5 | inline | done |
 | T22.3 | Binary file reads through `acceptBinary` | S6 | inline | done |
-| T22.4 | Uploads: the deferred answer and inbound frames | S7 | inline | pending |
+| T22.4 | Uploads: the deferred answer and inbound frames | S7 | inline | done |
 | T22.5 | The project icon | S8 | inline | pending |
 
 Route declaration: five slices, each one module plus its wiring and its tests, all inline. No writer trigger
@@ -125,6 +125,11 @@ L6 (2026-11-28): T22.3 RED, then two defects in the test itself: it sent the req
     distinguishes a JSON answer from a frame list, the frames ride the socket's `outbox`, and a size the frames
     cannot carry falls back to the inline answer and its verbatim error. A binary read is capped at 64 MiB
     because the whole transfer is buffered before it is written (advisory: upstream streams it frame by frame).
+L7 (2026-11-28): T22.4 RED observed: the request answered `unsupported_request` and the frames were dropped. GREEN:
+    the answer is deferred to the last frame, the store writes under `PASEO_HOME/uploads/upload_<uuid>/<name>`,
+    and dropping a pending upload removes its directory, so a disconnect leaves nothing. Two probes found real
+    defects in the tests, not the code: a name is split on \\ before sanitizing (a Windows path and a backslash
+    are separators), so `a\tb.txt` becomes `tb.txt` by design.
 Risk: item 2 (a token-bearing HTTP route and an unauthenticated-by-bearer file read; an upload path that writes
 client bytes to disk), item 3 (twelve new messages and the binary frame family are contract) and item 5 (one new
 dependency, `tokio-util`, for a streamed response body).

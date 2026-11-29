@@ -52,9 +52,73 @@ pub struct FileDownloadTokenPayload {
     pub request_id: String,
 }
 
+/// `file.upload.request`: names a transfer whose bytes follow as the binary frames of
+/// [`crate::transfer_frame`]. The answer waits for the end of those frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileUploadRequest {
+    /// Correlates the answer and the frames.
+    pub request_id: String,
+    /// The name the user's machine gave it.
+    pub file_name: String,
+    /// Its media type as the client understands it.
+    pub mime_type: String,
+    /// How many bytes the frames will carry, exactly.
+    pub size: u64,
+    /// When the client last saw it change.
+    pub modified_at: String,
+}
+
+/// `file.upload.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileUploadResponse {
+    /// The response body.
+    pub payload: FileUploadPayload,
+}
+
+/// The body of a `file.upload.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileUploadPayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// The stored file, or none when the transfer failed.
+    pub file: Option<UploadedFile>,
+    /// Why the transfer failed.
+    pub error: Option<String>,
+}
+
+/// A file the daemon now holds, ready to be attached to a prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedFile {
+    /// Always `uploaded_file`; the schema discriminates on it.
+    #[serde(rename = "type")]
+    pub kind: UploadedFileKind,
+    /// The store's id, `upload_<uuid>`.
+    pub id: String,
+    /// The name after the daemon sanitized it.
+    pub file_name: String,
+    /// The media type the client declared.
+    pub mime_type: String,
+    /// How many bytes were stored.
+    pub size: u64,
+    /// The absolute path on this machine.
+    pub path: String,
+}
+
+/// The one discriminator an uploaded file carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadedFileKind {
+    /// `"uploaded_file"`.
+    UploadedFile,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn a_request_reads_its_wire_fields() {
@@ -65,6 +129,28 @@ mod tests {
         assert_eq!(request.cwd, "/tmp");
         assert_eq!(request.path, "a.txt");
         assert_eq!(request.request_id, "r");
+    }
+
+    #[test]
+    fn an_uploaded_file_carries_its_discriminator() {
+        let response = FileUploadResponse {
+            payload: FileUploadPayload {
+                request_id: "u".into(),
+                file: Some(UploadedFile {
+                    kind: UploadedFileKind::UploadedFile,
+                    id: "upload_1".into(),
+                    file_name: "a.txt".into(),
+                    mime_type: "text/plain".into(),
+                    size: 2,
+                    path: "/home/uploads/upload_1/a.txt".into(),
+                }),
+                error: None,
+            },
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["payload"]["file"]["type"], "uploaded_file");
+        assert_eq!(value["payload"]["file"]["fileName"], "a.txt");
+        assert_eq!(value["payload"]["error"], Value::Null);
     }
 
     #[test]

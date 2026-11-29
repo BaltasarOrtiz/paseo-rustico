@@ -6,7 +6,7 @@
 //! came too late.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -16,8 +16,10 @@ use paseo_proto::explorer::{ExplorerMode, FileExplorerRequest};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::transfer::{
     FileDownloadTokenPayload, FileDownloadTokenRequest, FileDownloadTokenResponse,
+    FileUploadPayload, FileUploadRequest, FileUploadResponse, UploadedFile, UploadedFileKind,
 };
 use paseo_proto::transfer_frame::{self, Encoding, Frame, Metadata};
+use paseo_store::PaseoHome;
 
 use crate::files::{confine, display, media_type, MISSING};
 use crate::state::DaemonState;
@@ -255,6 +257,238 @@ pub(crate) fn read_frames(
     Some(frames)
 }
 
+/// How long an upload may sit without a frame before it is abandoned, upstream's timeout.
+const UPLOAD_STALE: Duration = Duration::from_secs(10 * 60);
+/// The most bytes one uploaded name may occupy, the file-system limit.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// One upload in progress on this socket.
+struct PendingUpload {
+    /// The id the client correlates with.
+    request_id: String,
+    /// The store's id, `upload_<uuid>`.
+    id: String,
+    /// The directory the transfer writes into.
+    dir: PathBuf,
+    /// Where the file lands inside it.
+    path: PathBuf,
+    /// The name after sanitizing.
+    file_name: String,
+    /// The media type the client declared.
+    mime_type: String,
+    /// The size it declared.
+    size: u64,
+    /// What has arrived so far.
+    received: u64,
+    /// Whether Begin was seen.
+    started: bool,
+    /// Whether the file was delivered, which is what keeps the directory on the way out.
+    completed: bool,
+    /// When the last frame arrived.
+    touched: Instant,
+}
+
+impl PendingUpload {
+    /// Whether the client went quiet for longer than upstream tolerates.
+    fn stale(&self) -> bool {
+        self.touched.elapsed() >= UPLOAD_STALE
+    }
+
+    /// Begin: creates the directory and truncates the file.
+    fn start(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
+        std::fs::File::create(&self.path).map_err(|error| error.to_string())?;
+        self.started = true;
+        Ok(())
+    }
+
+    /// Chunk: appends, refusing to go past the declared size.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if !self.started {
+            return Err("Upload chunks arrived before file begin.".to_string());
+        }
+        let next = self.received + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if next > self.size {
+            return Err(format!(
+                "Upload exceeded declared size: expected {}, received {next}.",
+                self.size
+            ));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
+        self.received = next;
+        Ok(())
+    }
+
+    /// End: the transfer is whole, or it is not.
+    fn finish(&mut self) -> Result<SessionMessage, String> {
+        if self.received != self.size {
+            return Err(format!(
+                "Upload size mismatch: expected {}, received {}.",
+                self.size, self.received
+            ));
+        }
+        self.completed = true;
+        Ok(self.response(None))
+    }
+
+    /// The answer, with the stored file unless there was an error.
+    fn response(&self, error: Option<String>) -> SessionMessage {
+        let file = error.is_none().then(|| UploadedFile {
+            kind: UploadedFileKind::UploadedFile,
+            id: self.id.clone(),
+            file_name: self.file_name.clone(),
+            mime_type: self.mime_type.clone(),
+            size: self.size,
+            path: self.path.to_string_lossy().into_owned(),
+        });
+        SessionMessage::Known(KnownMessage::FileUploadResponse(Box::new(
+            FileUploadResponse {
+                payload: FileUploadPayload {
+                    request_id: self.request_id.clone(),
+                    file,
+                    error,
+                },
+            },
+        )))
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        // A transfer that never completed leaves nothing behind, on a disconnect included.
+        if !self.completed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The uploads one socket has in flight, keyed by the request that opened them.
+#[derive(Default)]
+pub struct Uploads {
+    pending: HashMap<String, PendingUpload>,
+}
+
+impl Uploads {
+    /// Registers a `file.upload.request`. Nothing is written until Begin arrives.
+    pub fn begin(&mut self, home: &PaseoHome, request: &FileUploadRequest) {
+        // A repeated request id replaces the transfer it names, as upstream does.
+        self.pending.remove(&request.request_id);
+        let id = format!("upload_{}", uuid::Uuid::new_v4());
+        let dir = home.root().join("uploads").join(&id);
+        let file_name = sanitize_file_name(&request.file_name);
+        self.pending.insert(
+            request.request_id.clone(),
+            PendingUpload {
+                request_id: request.request_id.clone(),
+                path: dir.join(&file_name),
+                dir,
+                id,
+                file_name,
+                mime_type: request.mime_type.clone(),
+                size: request.size,
+                received: 0,
+                started: false,
+                completed: false,
+                touched: Instant::now(),
+            },
+        );
+    }
+
+    /// Applies one binary frame, answering when the transfer is over or broken.
+    pub fn receive(&mut self, bytes: &[u8]) -> Option<SessionMessage> {
+        let frame = transfer_frame::decode(bytes)?;
+        let request_id = match &frame {
+            Frame::Begin { request_id, .. }
+            | Frame::Chunk { request_id, .. }
+            | Frame::End { request_id } => request_id.clone(),
+        };
+        let (answer, ends) = {
+            let upload = self.pending.get_mut(&request_id)?;
+            if upload.stale() {
+                (None, true)
+            } else {
+                upload.touched = Instant::now();
+                match &frame {
+                    Frame::Begin { .. } => match upload.start() {
+                        Ok(()) => (None, false),
+                        Err(error) => (Some(upload.response(Some(error))), true),
+                    },
+                    Frame::Chunk { payload, .. } => match upload.write(payload) {
+                        Ok(()) => (None, false),
+                        Err(error) => (Some(upload.response(Some(error))), true),
+                    },
+                    Frame::End { .. } => match upload.finish() {
+                        Ok(answer) => (Some(answer), true),
+                        Err(error) => (Some(upload.response(Some(error))), true),
+                    },
+                }
+            }
+        };
+        if ends {
+            // Dropping a broken or stale upload removes whatever it wrote.
+            self.pending.remove(&request_id);
+        }
+        answer
+    }
+
+    /// Abandons the transfers that went quiet.
+    pub fn sweep(&mut self) {
+        self.pending.retain(|_, upload| !upload.stale());
+    }
+}
+
+/// Keeps the client's name as one safe, bounded path component.
+///
+/// A name is client input that reaches the filesystem, so only its last component survives: a separator
+/// cannot climb out of the upload's own directory.
+fn sanitize_file_name(value: &str) -> String {
+    let path = value.trim_end_matches(['/', '\\']);
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "upload"
+    } else {
+        trimmed
+    };
+    fit_file_name(name)
+}
+
+/// Cuts a name to the file-system limit, keeping its extension when that fits.
+fn fit_file_name(name: &str) -> String {
+    if name.len() <= MAX_FILE_NAME_BYTES {
+        return name.to_string();
+    }
+    let extension = name.rfind('.').map_or("", |at| &name[at..]);
+    let extension = if extension.len() < MAX_FILE_NAME_BYTES {
+        extension
+    } else {
+        ""
+    };
+    let stem = &name[..name.len() - extension.len()];
+    let mut kept = String::new();
+    for ch in stem.chars() {
+        if kept.len() + ch.len_utf8() + extension.len() > MAX_FILE_NAME_BYTES {
+            break;
+        }
+        kept.push(ch);
+    }
+    kept + extension
+}
 /// RFC 6266's attachment disposition for a download.
 ///
 /// A name that is not plain ASCII also gets `filename*=UTF-8''...`, because browsers do not read raw
@@ -336,6 +570,24 @@ mod tests {
             content_disposition("100%25.txt"),
             "attachment; filename=\"100%25.txt\"; filename*=UTF-8''100%2525.txt"
         );
+    }
+
+    #[test]
+    fn an_uploaded_name_keeps_one_component() {
+        assert_eq!(sanitize_file_name("../../a.txt"), "a.txt");
+        assert_eq!(sanitize_file_name("C:\\tmp\\b.txt"), "b.txt");
+        let control = format!("a{}b.txt", char::from(7));
+        assert_eq!(sanitize_file_name(&control), "a_b.txt");
+        assert_eq!(sanitize_file_name(".."), "upload");
+        assert_eq!(sanitize_file_name("   "), "upload");
+    }
+
+    #[test]
+    fn an_overlong_name_keeps_its_extension() {
+        let name = format!("{}.txt", "x".repeat(300));
+        let fitted = sanitize_file_name(&name);
+        assert!(fitted.len() <= 255, "{} bytes", fitted.len());
+        assert_eq!(&fitted[fitted.len() - 4..], ".txt");
     }
 
     #[test]

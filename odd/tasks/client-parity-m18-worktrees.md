@@ -35,7 +35,7 @@ S4. `paseo_worktree_list_request`: the repository root is `repoRoot` when sent, 
 
 S5. `create_paseo_worktree_request` serves `action: "branch-off"` only, which is what the app sends to create a
     worktree from the current branch. `action: "checkout"`, a `checkoutSource`, or a `githubPrNumber` is
-    `errorCode: "UNSUPPORTED"` with nothing run against git. `firstAgentContext`, `attachments` and
+    refused with `errorCode: "unknown"` and a message that says it, with nothing run against git. `firstAgentContext`, `attachments` and
     `nameContext` are accepted and not acted on: no agent is started and no branch is auto-named.
 
 S6. The slug is upstream's: lowercased, every run of characters outside `[a-z0-9]` becomes `-`, leading and
@@ -44,7 +44,8 @@ S6. The slug is upstream's: lowercased, every run of characters outside `[a-z0-9
     `worktree`. The slug is then validated with upstream's messages, verbatim: `Branch name cannot be empty`,
     `Branch name too long (max 100 characters)`, `Branch name must contain only lowercase letters, numbers,
     hyphens, and forward slashes`, `Branch name cannot start or end with a hyphen`, `Branch name cannot have
-    consecutive hyphens`. A refusal is `errorCode: "INVALID_NAME"` and touches nothing.
+    consecutive hyphens`. A refusal touches nothing and carries upstream's `errorCode` vocabulary: `unknown`` for everything upstream throws as a plain error, and `unknown_branch` for a base ref it does not
+    resolve.
 
 S7. The repository root is `git rev-parse --show-toplevel` at the anchored cwd. The worktree path is
     `<repoRoot>/.worktrees/<slug>`; when that exists, `<slug>-1`, `<slug>-2` and so on, as upstream does.
@@ -97,7 +98,7 @@ S18. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | ID | Task | Specs | Route | Status |
 | --- | --- | --- | --- | --- |
 | T24.1 | Wire types, `workspace_update`, and the worktree list | S2-S4 | inline | done |
-| T24.2 | Create: slug, path, branch, record and the push | S5-S10 | inline | pending |
+| T24.2 | Create: slug, path, branch, record and the push | S5-S10 | inline | done |
 | T24.3 | Archive: records, agents and the directory | S11-S14 | inline | pending |
 
 Route declaration: three sequential slices, each one module plus its wiring and tests, all inline. The Writer
@@ -119,6 +120,11 @@ L4 (2026-11-29): T24.1 RED observed with the family's dispatch disabled: five te
     keeps only the entries under `<repoRoot>/.worktrees`, and resolves a linked worktree's own root back to its
     main repository. `workspace_update` is modelled (upsert/remove, optional `subscriptionId`) but not pushed
     until creation needs it.
+L5 (2026-11-29): T24.2 RED observed with the create arm disabled: two tests answered `unsupported_request`.
+    GREEN: the slug, path and branch follow upstream's rules, the record is appended atomically under a new
+    `workspace_write` lock, and a failed write undoes the worktree. The `workspace_update` upsert rides a new
+    socket `notices` queue so it always follows the answer. Upstream's errorCode vocabulary is kept
+    (`unknown`, `unknown_branch`); this unit adds no code of its own because the client only displays it.
 Risk: item 1 (the persisted workspace registry is written and directories are deleted), item 3 (six new messages
 are contract, including `workspace_update`, which M13 recorded as never pushed) and item 5 (git gains its first
 mutating verbs, `worktree add` and `worktree remove`).

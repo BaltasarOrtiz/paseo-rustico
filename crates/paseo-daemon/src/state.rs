@@ -153,6 +153,8 @@ pub struct DaemonState {
     pub permissions: Mutex<HashMap<String, PendingPermission>>,
     /// Serializes every change to an agent record, and the store poller with it.
     pub agent_write: tokio::sync::Mutex<()>,
+    /// Serializes every change to the workspace registry.
+    pub workspace_write: tokio::sync::Mutex<()>,
     /// The turns in progress, by agent id.
     pub turns: Mutex<HashMap<String, RunningTurn>>,
     /// The ids callers sent with their messages, by agent id. In memory only: a restart forgets the
@@ -206,6 +208,7 @@ impl DaemonState {
             push_events: broadcast::channel(AGENT_CHANGE_BACKLOG).0,
             permissions: Mutex::new(HashMap::new()),
             agent_write: tokio::sync::Mutex::new(()),
+            workspace_write: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
             sent_messages: Mutex::new(HashMap::new()),
             message_receipts: Mutex::new(HashSet::new()),

@@ -453,6 +453,9 @@ struct SocketState {
     modern_diffs: HashMap<String, WatchedModernDiff>,
     /// Set by `file.upload.request`, keyed by the request id its frames carry.
     uploads: transfer::Uploads,
+    /// Messages a request earned besides its answer, sent right after it: a created workspace is announced
+    /// with a `workspace_update`, and the answer comes first.
+    notices: Vec<SessionMessage>,
     /// Binary frames a request earned, sent right after its answer: the client learns a stream's slot from
     /// the answer, so a frame that arrived before it would be dropped.
     outbox: Vec<Vec<u8>>,
@@ -746,7 +749,9 @@ async fn handle_text(
                     Some(response) => send(socket, &response.into()).await,
                     None => true,
                 };
-            answered && send_binary_all(socket, std::mem::take(&mut subscriptions.outbox)).await
+            answered
+                && send_all(socket, std::mem::take(&mut subscriptions.notices)).await
+                && send_binary_all(socket, std::mem::take(&mut subscriptions.outbox)).await
         }
     }
 }
@@ -938,8 +943,9 @@ async fn dispatch_reads(
     if let Some(answer) = project_icon::serve(state, message).await {
         return Some(answer);
     }
-    if let Some(answer) = worktrees::serve(state, message).await {
-        return Some(answer);
+    if let Some(answered) = worktrees::serve(state, message).await {
+        subscriptions.notices.extend(answered.notices);
+        return Some(answered.answer);
     }
     unanswered(message)
 }

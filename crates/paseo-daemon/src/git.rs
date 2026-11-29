@@ -283,6 +283,28 @@ impl Git {
         Ok(parse_worktrees(&text))
     }
 
+    /// `git worktree add -b <branch> <path> <base>`: cuts a new branch in a new worktree.
+    pub async fn worktree_add(
+        &self,
+        root: &Path,
+        branch: &str,
+        path: &Path,
+        base: &str,
+    ) -> Result<(), GitError> {
+        let path = path.to_string_lossy().into_owned();
+        self.run(root, &["worktree", "add", "-b", branch, &path, base])
+            .await
+            .map(|_| ())
+    }
+
+    /// `git worktree remove --force <path>`: unlinks a worktree and deletes its directory.
+    pub async fn worktree_remove(&self, root: &Path, path: &Path) -> Result<(), GitError> {
+        let path = path.to_string_lossy().into_owned();
+        self.run(root, &["worktree", "remove", "--force", &path])
+            .await
+            .map(|_| ())
+    }
+
     /// Every local branch and remote-tracking branch with the unix time of its tip.
     pub async fn branch_refs(&self, root: &Path) -> Result<Vec<BranchRef>, GitError> {
         let text = self
@@ -491,8 +513,9 @@ pub fn argv(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
             subcommand: subcommand.to_string(),
         });
     }
-    // `worktree` also adds, moves and removes worktrees, so only its read verb is allowed.
-    if subcommand == "worktree" && args.get(1).copied() != Some("list") {
+    // `worktree` also moves, prunes and locks worktrees. Only the list and the two shapes this
+    // daemon itself runs are allowed, so no flag can be slipped in.
+    if subcommand == "worktree" && !worktree_allowed(args) {
         return Err(GitError::Forbidden {
             subcommand: format!("worktree {}", args.get(1).copied().unwrap_or_default()),
         });
@@ -502,6 +525,27 @@ pub fn argv(root: &Path, args: &[&str]) -> Result<Vec<OsString>, GitError> {
     full.push(root.as_os_str().to_os_string());
     full.extend(args.iter().map(OsString::from));
     Ok(full)
+}
+
+/// The `worktree` invocations this daemon runs: `list`, `add -b <branch> <path> <base>`, and
+/// `remove [--force] <path>`.
+fn worktree_allowed(args: &[&str]) -> bool {
+    match args.get(1).copied() {
+        Some("list") => true,
+        Some("add") => {
+            args.len() == 6
+                && args[2] == "-b"
+                && !args[3].starts_with('-')
+                && !args[4].starts_with('-')
+                && !args[5].starts_with('-')
+        }
+        Some("remove") => match args.len() {
+            3 => !args[2].starts_with('-'),
+            4 => args[2] == "--force" && !args[3].starts_with('-'),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Reads `reader` into `buffer`, keeping at most `limit` bytes.
@@ -839,16 +883,38 @@ mod tests {
             assert!(argv(Path::new("H:/ws"), &[allowed]).is_ok(), "{allowed}");
         }
         assert!(argv(Path::new("H:/ws"), &["worktree", "list", "--porcelain"]).is_ok());
-        for verb in ["add", "remove", "move", "prune", "lock", ""] {
+        assert!(argv(
+            Path::new("H:/ws"),
+            &["worktree", "add", "-b", "x", "H:/ws/.worktrees/x", "HEAD"]
+        )
+        .is_ok());
+        assert!(argv(
+            Path::new("H:/ws"),
+            &["worktree", "remove", "--force", "H:/ws/.worktrees/x"]
+        )
+        .is_ok());
+        // Every other verb, every other flag and every other shape stays refused.
+        for args in [
+            vec!["worktree", "add", "-B", "x", "H:/ws/.worktrees/x", "HEAD"],
+            vec!["worktree", "add", "-b", "x", "H:/ws/.worktrees/x"],
+            vec!["worktree", "add", "-b", "x", "--force", "HEAD"],
+            vec!["worktree", "remove"],
+            vec!["worktree", "remove", "--force"],
+            vec!["worktree", "remove", "--force", "H:/ws", "extra"],
+            vec!["worktree", "move", "H:/a", "H:/b"],
+            vec!["worktree", "prune"],
+            vec!["worktree", "lock", "H:/ws"],
+            vec!["worktree", ""],
+            vec!["worktree"],
+        ] {
             assert!(
                 matches!(
-                    argv(Path::new("H:/ws"), &["worktree", verb]),
+                    argv(Path::new("H:/ws"), &args),
                     Err(GitError::Forbidden { .. })
                 ),
-                "worktree {verb} must not be runnable"
+                "{args:?} must not be runnable"
             );
         }
-        assert!(argv(Path::new("H:/ws"), &["worktree"]).is_err());
 
         for forbidden in [
             "checkout",

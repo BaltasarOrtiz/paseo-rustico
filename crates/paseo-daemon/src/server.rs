@@ -96,17 +96,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         "daemon listening"
     );
 
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/status", get(status))
-        .route("/api/files/download", get(download))
-        .route("/mcp/agents", get(mcp_get).post(mcp_post))
-        .route(paseo_proto::WS_PATH, get(ws_upgrade))
-        .with_state(state.clone());
-
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result = serve(listener, state.clone()).await;
 
     // Report the serve failure first; a pid cleanup failure must not hide it.
     let cleanup = PidRecord::remove(&state.home.pid_path());
@@ -114,6 +104,31 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
 
     result?;
     cleanup.map_err(Into::into)
+}
+
+/// Serves the daemon's routes on an already-bound listener until shutdown.
+///
+/// Split out of [`run`] so a test can bind its own listener and drive the real HTTP surface with
+/// the state it built, instead of reading a state it cannot reach.
+///
+/// # Errors
+/// Fails when the listener cannot be served.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: Arc<DaemonState>,
+) -> anyhow::Result<()> {
+    let app = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/status", get(status))
+        .route("/api/files/download", get(download))
+        .route("/mcp/agents", get(mcp_get).post(mcp_post))
+        .route(paseo_proto::WS_PATH, get(ws_upgrade))
+        .with_state(state);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
 }
 
 async fn load_projects(state: &Arc<DaemonState>) {

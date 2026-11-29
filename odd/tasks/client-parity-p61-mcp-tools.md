@@ -34,21 +34,37 @@ S1. Scope, quoted verbatim from the handoff:
 
     and the user's answer to the single scope question: "P6.1: MCP y catálogo core".
 
-S2. `/mcp/agents` is JSON-RPC 2.0 over streamable HTTP, not the ws protocol. There is no `SessionMessage`,
-    `KnownMessage` or `SocketState` anywhere in this path; the handler receives `&Arc<DaemonState>` and the
-    parsed caller id.
-    - One route serves `GET` and `POST`; axum 0.8 merges them with `.route(path, get(h).post(h))`.
+S2. `/mcp/agents` is JSON-RPC 2.0 over HTTP, stateless, not the ws protocol. There is no
+    `SessionMessage`, `KnownMessage` or `SocketState` anywhere in this path; the handler receives
+    `&Arc<DaemonState>` and the caller id.
+    Upstream serves it statelessly (`bootstrap.ts:1678-1701`, `createMcpHandler(() => server, {
+    legacy: "stateless" })`), so **no `Mcp-Session-Id` is ever issued** and no per-session state is kept
+    between requests. The handoff's trap about echoing `Mcp-Session-Id` describes the generic SDK path, not
+    this server; the divergence is recorded in S10.
+    - One route serves `GET` and `POST` (`bootstrap.ts:1789-1791` mounts post, get and delete). Only `POST`
+      carries JSON-RPC; any other method answers exactly upstream's
+      `405` with `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed"},"id":null}`
+      (`bootstrap.ts:1741-1751`).
+    - With `mcp.enabled` false the route answers `404` `{"error":"Agent MCP endpoint disabled"}`
+      (`bootstrap.ts:1703-1710`).
     - Served methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
-    - The client sends `Accept: application/json, text/event-stream`. `initialize` answers with an
-      `Mcp-Session-Id` response header; the value is echoed for later requests, never regenerated per request.
-      The protocol version and server name/version are whatever upstream pins and are echoed, not invented.
-    - `initialize` reports the capabilities upstream reports, and `tools` at least.
-    - A notification (no `id`) gets no JSON-RPC response: HTTP 202 with no body.
-    - A malformed JSON frame is a JSON-RPC `-32700`/`-32600` error object, never a panic and never a 500.
-    - An unsupported method is a JSON-RPC `-32601` error, and its HTTP framing is what upstream's SDK emits.
-    - `tools/call` failures are `{ content, isError: true }` inside HTTP 200. Transport and auth failures are
-      HTTP status codes. The two are never mixed.
-    - `tools/call` for a name that is not registered is a JSON-RPC error (unknown tool), not `isError`.
+    - `initialize` echoes the client's `protocolVersion` when it is one of the versions upstream's SDK
+      supports (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`, `2024-10-07`) and answers
+      `2025-03-26` otherwise; `serverInfo` is `{"name":"agent-mcp","version":"2.0.0"}` and capabilities
+      report `tools` (`mcp-server.ts:32-35`, SDK `_oninitialize`). The echoed value is never regenerated per
+      request.
+    - A notification (no `id`) gets `202` with an empty body and no JSON-RPC response.
+    - Errors use the JSON-RPC codes upstream's SDK emits: `-32700` parse, `-32600` invalid request,
+      `-32601` method not found, `-32602` invalid params (this includes an unknown tool name and a schema
+      violation, `server/dist/mcp-*.mjs:1603-1617`), `-32603` internal. A malformed frame is one of these
+      errors, never a panic and never an HTML 500.
+    - `tools/call` results: success is upstream's handler result — `content` plus `structuredContent`, with
+      `isError` omitted when it is not set (`mcp-server.ts:16-28`). A handler failure is
+      `{"content":[{"type":"text","text":<message>}],"isError":true}` inside HTTP 200
+      (`server/dist/mcp-*.mjs:1626-1634`). Transport and auth failures are HTTP status codes. The two are
+      never mixed.
+    - Responses are `application/json`. No SSE stream is produced for a request; the client may advertise
+      `Accept: application/json, text/event-stream` and a JSON body is a legal answer to it (S10).
 
 S3. Authentication is a capability token generated once per daemon run.
     - It is accepted only from `Authorization: Bearer <token>`; no query parameter, no cookie, no
@@ -56,6 +72,10 @@ S3. Authentication is a capability token generated once per daemon run.
     - The daemon password never authorizes this route; the route is exempt from the password gate exactly like
       `/api/files/download`, and useless without the token.
     - Compared in constant time, reusing the existing comparison rather than writing a second one.
+      Upstream compares with `timingSafeEqual` behind a length guard and, when the daemon has no password,
+      leaves the endpoint open (`auth.ts:136-155`). This daemon follows the handoff instead: the token is
+      always required and a daemon password never authorizes the route. Recorded as a deliberate, stricter
+      divergence in S10.
     - It lives only in `DaemonState` for the run and, per turn, in the injected config file. Never written to
       `projects.json`, `workspaces.json`, `agents.json`, `daemon.json`, a transcript, or any log line.
     - A missing or wrong token is HTTP 401 with no token echo.
@@ -82,8 +102,18 @@ S5. Claude injection.
     - The file is written per turn under the agent's private config directory, with the `paseo` server entry
       carrying the `/mcp/agents?callerAgentId=<agent id>` URL and the bearer token as an HTTP header, in the
       exact JSON shape upstream's `runtime-mcp-config.ts` produces for a Claude provider.
-    - Passed as `--mcp-config <file>` (and `--strict-mcp-config` only if upstream does), plus upstream's exact
-      preapproval. The token never appears in argv.
+    - Passed as `--mcp-config <file>`. The token never appears in argv: upstream's Claude SDK passes
+      `--mcp-config` as inline JSON (`providers/claude/query.ts:100-126`), which would put the token on the
+      command line, so this daemon uses the file form instead (S10). `--strict-mcp-config` appears only for
+      model discovery upstream and never on an agent launch (`providers/claude/model-discovery.ts:72-73`), so
+      it is not added here.
+    - Preapproval: upstream derives it from the agent's tool policy — `mcp__<server>__<tool>` for every grant in
+      `toolPolicy.preapproved`, with no wildcard and no built-in Paseo allowlist
+      (`providers/claude/options.ts:96-106`), and when no policy is present it adds nothing. This daemon has no
+      per-agent tool policy (S7 item 4), so the exact upstream result is an empty preapproval and no
+      `--allowedTools` flag; a Paseo tool the agent does call reaches the user through the existing permission
+      broker. The mechanism is implemented so a policy can feed it later; widening the default set is a
+      separate decision and is not taken here (S10).
     - The file is removed after the turn, including on a failed or cancelled turn.
     - `--dangerously-skip-permissions` is never added for this; that flag stays bound to the existing bypass
       mode.
@@ -122,8 +152,25 @@ S9. Tests. RED first, every named success and refusal covered. Tests use temp `P
     when disabled.
     End to end: the real route over HTTP against a started daemon.
 
-S10. Deliberate divergences are recorded here as they are found, each with the option or shape that differs and
-     why. A divergence is recorded, never silently accepted.
+S10. Deliberate divergences, each with the upstream evidence and the reason.
+     1. The handoff's trap says `initialize` answers with `Mcp-Session-Id`; upstream's server is stateless
+        (`bootstrap.ts:1678-1701`) and issues none. This daemon issues none either, and never reads the header.
+     2. Upstream's route accepts a valid daemon-password bearer and is open when no password is configured
+        (`auth.ts:136-155`); here the capability token is always required and the password never authorizes.
+        Stricter than upstream, on the handoff's instruction.
+     3. Upstream delivers the MCP config to Claude as inline JSON on argv (`providers/claude/query.ts:100-126`);
+        here it is a file, so the token never reaches argv.
+     4. No default preapproval: upstream's set comes from `toolPolicy.preapproved`, which this daemon does not
+        persist, so nothing is preapproved and a Paseo tool call is answered through the permission broker.
+     5. Responses are plain `application/json`; no SSE stream is served for a request, and notifications are
+        `202` with no body, as the SDK does in its stateless path (`server/dist/index.mjs:561`).
+     6. `GET` exists on the route only to answer `405` as upstream does (`bootstrap.ts:1741-1751`); no
+        standalone SSE stream is offered because there are no sessions.
+     7. `callerAgentId` is read from the query string like upstream (`bootstrap.ts:1752-1758`), but this daemon
+        validates it against the agent registry and refuses an unknown one; upstream merely forwards it.
+     8. The tool set is resolved per run from the two config toggles. Upstream resolves it per agent from
+        `providerSettings[providerId].paseoTools` (`paseo-tool-policy.ts:14-25`); a per-agent policy is out of
+        scope here, so the run-wide set is the whole catalog.
 
 ## Tasks
 
@@ -160,6 +207,25 @@ question: "P6.1: MCP y catálogo core".
 L2 (baseline evidence, verified not trusted): `rust-rewrite` at `8fbf6d437`, `.gitignore` modified and
 uncommitted. `cargo fmt --all --check` exit 0; `cargo clippy --workspace --all-targets` exit 0 with no
 warning lines; `cargo test --workspace --no-fail-fast` exit 0 with 684 passed and 0 failed.
+
+L3 (upstream evidence, read not remembered): MCP SDK pin `@modelcontextprotocol/sdk 1.29.0` plus
+`@modelcontextprotocol/server 2.4.0` (`packages/server/package.json:118-120`). Server info is
+`{name: "agent-mcp", version: "2.0.0"}` and each tool registers `title`, `description` and `inputSchema`
+only, never `outputSchema` (`agent/mcp-server.ts:32-54`). Route mounted at `bootstrap.ts:1789-1791`; the
+capability token is a per-run `randomUUID()` at `bootstrap.ts:699`; auth at `auth.ts:136-155`. Injected
+server name `paseo`, path `/mcp/agents`, shape
+`{type: "http", url: "<base>?callerAgentId=<id>", headers: {Authorization: "Bearer <token>"}}`
+(`agent/runtime-mcp-config.ts:45-57`). Claude preapproval is `mcp__<server>__<tool>` from
+`toolPolicy.preapproved` (`providers/claude/options.ts:96-106`), and `toolPolicy` is optional on the session
+config (`protocol/src/agent-types.ts:576`). Sixteen core registrations in `agent/tools/paseo-tools.ts`:
+`create_workspace` 1437-1578, `list_workspaces` 1579-1601, `archive_workspace` 1603-1645, `create_agent`
+1646-2005, `send_agent_prompt` 2010-2166, `get_agent_status` 2167-2209, `list_agents` 2210-2268,
+`cancel_agent` 2269-2292, `archive_agent` 2293-2321, `list_providers` 3175-3194, `list_models` 3196-3223,
+`inspect_provider` 3249-3309, `get_agent_activity` 3311-3349, `set_agent_mode` 3350-3373,
+`list_pending_permissions` 3374-3407, `respond_to_permission` 3408-3436.
+
+L4 (engram): no Engram memory tool is exposed in this session's catalog, so
+`odd/tasks/client-parity-p61-mcp-tools.md` is the single source of truth and the mirror stays pending.
 
 Risk: item 1 (the config file is persisted and the injected per-turn file is written and deleted), item 2 (a new
 unauthenticated HTTP route, a capability token, and a credential that must never reach argv, the registry or a

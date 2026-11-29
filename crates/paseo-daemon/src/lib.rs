@@ -14,6 +14,7 @@ pub mod checkout;
 pub mod checkout_history;
 pub mod checkout_pr;
 pub mod checkout_write;
+pub mod close_items;
 pub mod explorer;
 pub mod files;
 pub mod forge;

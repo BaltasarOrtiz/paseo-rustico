@@ -143,18 +143,20 @@ T3. Untracked files in the uncommitted diff. S2, S9. Route: delegated (writer), 
     Files: crates/paseo-daemon/src/checkout.rs, crates/paseo-daemon/tests/checkout_diff.rs.
 
 T4. Clear agent attention. S3, S9. Route: delegated (writer), parallel with T3 and T5.
-    Status: done (`T4_COMMIT`).
+    Status: done (`5c891a36e`).
     Files: crates/paseo-daemon/src/attention.rs, crates/paseo-daemon/src/ws.rs,
     crates/paseo-daemon/tests/attention.rs.
 
 T5. Custom project icons. S7, S9. Route: delegated (writer), parallel with T3 and T4.
-    Status: done (`T5_COMMIT`).
+    Status: done (`e8456fa1f`).
     Files: crates/paseo-daemon/src/project_icon.rs, crates/paseo-daemon/tests/project_icon.rs.
 
 T6. Worktree prune and the archive broadcast. S5, S6, S9. Route: delegated (writer), sequential after T2.
+    Status: done (`b610281de`).
     Files: crates/paseo-daemon/src/worktrees.rs, crates/paseo-daemon/tests/worktrees.rs.
 
 T7. Close items. S4, S9. Route: delegated (writer), sequential after T1.
+    Status: done (`T7_COMMIT`).
     Files: crates/paseo-daemon/src/close_items.rs (new), crates/paseo-daemon/src/lib.rs,
     crates/paseo-daemon/src/ws.rs, crates/paseo-daemon/tests/close_items.rs (new).
 

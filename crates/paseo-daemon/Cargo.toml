@@ -16,6 +16,7 @@ paseo-store.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 axum.workspace = true
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

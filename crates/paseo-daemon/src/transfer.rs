@@ -6,15 +6,18 @@
 //! came too late.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use paseo_model::workspace::Workspace;
+use paseo_proto::explorer::{ExplorerMode, FileExplorerRequest};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::transfer::{
     FileDownloadTokenPayload, FileDownloadTokenRequest, FileDownloadTokenResponse,
 };
+use paseo_proto::transfer_frame::{self, Encoding, Frame, Metadata};
 
 use crate::files::{confine, display, media_type, MISSING};
 use crate::state::DaemonState;
@@ -176,6 +179,80 @@ fn locate(workspaces: &[Workspace], request: &FileDownloadTokenRequest) -> Resul
         file_name,
         size: metadata.len(),
     })
+}
+
+/// The most a binary read may hold: the whole transfer is buffered before the socket writes it.
+const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+/// How much one chunk carries.
+const CHUNK_BYTES: usize = 256 * 1024;
+
+/// The frames a `file_explorer_request` answers when the client can take binary, or `None` when it must be
+/// answered inline.
+///
+/// The inline path also produces every refusal (a path outside the workspace, a non-file, a size over the
+/// request's cap), so this returns `None` for those and lets that answer be the one the client sees.
+pub(crate) fn read_frames(
+    workspaces: &[Workspace],
+    request: &FileExplorerRequest,
+) -> Option<Vec<Vec<u8>>> {
+    if request.mode != ExplorerMode::File || request.accept_binary != Some(true) {
+        return None;
+    }
+    let confined = confine(
+        workspaces,
+        &request.cwd,
+        request.path.as_deref().unwrap_or("."),
+    )
+    .ok()?;
+    let real = confined.real.clone()?;
+    let metadata = std::fs::metadata(&real).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let limit = request
+        .max_bytes
+        .unwrap_or(MAX_BINARY_BYTES)
+        .min(MAX_BINARY_BYTES);
+    if metadata.len() > limit {
+        return None;
+    }
+
+    let (modified_at, revision) = crate::files::stamp(&metadata)?;
+    let (kind, mime) = crate::files::classify(&real);
+    let begin = Frame::Begin {
+        request_id: request.request_id.clone(),
+        metadata: Metadata {
+            mime,
+            size: metadata.len(),
+            encoding: if matches!(kind, paseo_proto::files::FileKind::Text) {
+                Encoding::Utf8
+            } else {
+                Encoding::Binary
+            },
+            modified_at,
+            revision: Some(revision),
+            file_name: None,
+        },
+    };
+    let mut frames = vec![transfer_frame::encode(&begin).ok()?.to_vec()];
+    let mut file = std::fs::File::open(&real).ok()?;
+    let mut buffer = vec![0_u8; CHUNK_BYTES];
+    loop {
+        let taken = file.read(&mut buffer).ok()?;
+        if taken == 0 {
+            break;
+        }
+        let chunk = Frame::Chunk {
+            request_id: request.request_id.clone(),
+            payload: bytes::Bytes::copy_from_slice(&buffer[..taken]),
+        };
+        frames.push(transfer_frame::encode(&chunk).ok()?.to_vec());
+    }
+    let end = Frame::End {
+        request_id: request.request_id.clone(),
+    };
+    frames.push(transfer_frame::encode(&end).ok()?.to_vec());
+    Some(frames)
 }
 
 /// RFC 6266's attachment disposition for a download.

@@ -179,7 +179,7 @@ pub(crate) fn media_type(target: &Path) -> String {
 }
 
 /// How a client should open the file: the extension decides pictures, the first bytes decide the rest.
-fn classify(target: &Path) -> (FileKind, String) {
+pub(crate) fn classify(target: &Path) -> (FileKind, String) {
     let extension = target
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase())

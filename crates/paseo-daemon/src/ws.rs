@@ -886,7 +886,7 @@ async fn dispatch_streams(
         SessionMessage::Known(KnownMessage::SubscriptionReleaseRequest(request)) => {
             Some(release(request, subscriptions))
         }
-        other => dispatch_reads(state, other).await,
+        other => dispatch_reads(state, other, subscriptions).await,
     }
 }
 
@@ -894,9 +894,17 @@ async fn dispatch_streams(
 async fn dispatch_reads(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
+    subscriptions: &mut SocketState,
 ) -> Option<SessionMessage> {
-    if let Some(answer) = explorer::serve(state, message).await {
-        return Some(answer);
+    if let Some(served) = explorer::serve(state, message).await {
+        return match served {
+            explorer::Served::Answer(answer) => Some(answer),
+            explorer::Served::Frames(frames) => {
+                // A binary read answers with frames only: the client assembles them by request id.
+                subscriptions.outbox.extend(frames);
+                None
+            }
+        };
     }
     if let Some(answer) = checkout_history::serve(state, message).await {
         return Some(answer);

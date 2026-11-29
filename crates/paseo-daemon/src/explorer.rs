@@ -34,8 +34,16 @@ const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
 /// What every change inside `.git` is answered with.
 const GIT_GUARD: &str = "The .git directory cannot be changed from the file explorer";
 
+/// What a read of the filesystem produced.
+pub enum Served {
+    /// One JSON answer.
+    Answer(SessionMessage),
+    /// The binary frames of a read the client asked to receive as bytes.
+    Frames(Vec<Vec<u8>>),
+}
+
 /// Answers one explorer request, or `None` when the message is not one.
-pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<SessionMessage> {
+pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<Served> {
     let SessionMessage::Known(known) = message else {
         return None;
     };
@@ -48,8 +56,14 @@ pub async fn serve(state: &DaemonState, message: &SessionMessage) -> Option<Sess
         .flatten()
 }
 
-fn answer(workspaces: &[Workspace], known: &KnownMessage) -> Option<SessionMessage> {
-    Some(SessionMessage::Known(match known {
+fn answer(workspaces: &[Workspace], known: &KnownMessage) -> Option<Served> {
+    if let KnownMessage::FileExplorerRequest(request) = known {
+        // A client that can take bytes gets the file as frames; every refusal stays a JSON answer.
+        if let Some(frames) = crate::transfer::read_frames(workspaces, request) {
+            return Some(Served::Frames(frames));
+        }
+    }
+    let message = match known {
         KnownMessage::FileExplorerRequest(request) => {
             KnownMessage::FileExplorerResponse(Box::new(explore(workspaces, request)))
         }
@@ -69,7 +83,8 @@ fn answer(workspaces: &[Workspace], known: &KnownMessage) -> Option<SessionMessa
             KnownMessage::FileEntryDeleteResponse(delete(workspaces, request))
         }
         _ => return None,
-    }))
+    };
+    Some(Served::Answer(SessionMessage::Known(message)))
 }
 
 // ------------------------------------------------------------------ shared

@@ -232,3 +232,221 @@ async fn a_file_deleted_after_its_token_is_not_found() {
         "File not found"
     );
 }
+
+// ------------------------------------------------------------------ binary reads
+
+/// One decoded file-transfer frame.
+#[derive(Debug)]
+enum Frame {
+    Begin {
+        request_id: String,
+        metadata: Value,
+    },
+    Chunk {
+        request_id: String,
+        payload: Vec<u8>,
+    },
+    End {
+        request_id: String,
+    },
+}
+
+fn decode_frame(bytes: &[u8]) -> Frame {
+    let opcode = bytes[0];
+    let id_len = usize::from(bytes[1]);
+    let id = String::from_utf8(bytes[2..2 + id_len].to_vec()).unwrap();
+    let body = &bytes[2 + id_len..];
+    match opcode {
+        0x10 => {
+            let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            assert_eq!(len, body.len() - 2, "metadata length");
+            let metadata = serde_json::from_slice(&body[2..]).expect("metadata json");
+            Frame::Begin {
+                request_id: id,
+                metadata,
+            }
+        }
+        0x11 => Frame::Chunk {
+            request_id: id,
+            payload: body.to_vec(),
+        },
+        0x12 => {
+            assert!(body.is_empty(), "an end frame carries no payload");
+            Frame::End { request_id: id }
+        }
+        other => panic!("unexpected opcode 0x{other:02x}"),
+    }
+}
+
+/// Reads a whole transfer, and asserts that nothing answered it as text.
+async fn read_transfer(ws: &mut Ws, id: &str) -> (Value, Vec<u8>) {
+    let first = decode_frame(&binary(ws).await);
+    let Frame::Begin {
+        request_id,
+        metadata,
+    } = first
+    else {
+        panic!("first frame is not a begin: {first:?}");
+    };
+    assert_eq!(request_id, id);
+    let mut bytes = Vec::new();
+    loop {
+        let frame = decode_frame(&binary(ws).await);
+        match frame {
+            Frame::Chunk {
+                request_id,
+                payload,
+            } => {
+                assert_eq!(request_id, id, "a chunk carries its transfer's id");
+                assert!(!payload.is_empty(), "a chunk carries bytes");
+                bytes.extend_from_slice(&payload);
+            }
+            Frame::End { request_id } => {
+                assert_eq!(request_id, id);
+                break;
+            }
+            Frame::Begin { .. } => panic!("a second begin"),
+        }
+    }
+    // A ping proves no text answer was queued behind the frames.
+    ws.send(json!({ "type": "session", "message": {
+        "type": "ping", "requestId": "p-1", "clientSentAt": 1_730_000_000_000_i64 } }))
+        .await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "pong", "got {frame}");
+    (metadata, bytes)
+}
+
+async fn binary(ws: &mut Ws) -> Vec<u8> {
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        match ws.next_raw().await {
+            Message::Binary(bytes) => return bytes.to_vec(),
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
+}
+
+/// Sends a binary-capable read without waiting for an answer: its frames are not a JSON message.
+async fn send_explorer(ws: &mut Ws, cwd: &Path, path: &str, request_id: &str) {
+    ws.send(json!({ "type": "session", "message": {
+        "type": "file_explorer_request", "requestId": request_id,
+        "cwd": cwd.to_string_lossy(), "path": path,
+        "mode": "file", "acceptBinary": true } }))
+        .await;
+}
+
+async fn read_file(ws: &mut Ws, cwd: &Path, path: &str, max_bytes: Option<u64>) -> Value {
+    let mut message = json!({ "type": "file_explorer_request", "requestId": "b-1",
+        "cwd": cwd.to_string_lossy(), "path": path, "mode": "file", "acceptBinary": true });
+    if let Some(limit) = max_bytes {
+        message["maxBytes"] = json!(limit);
+    }
+    ask(ws, message, "file_explorer_response").await
+}
+
+#[tokio::test]
+async fn a_binary_read_sends_the_file_as_frames() {
+    let repo = Repo::new("binary-read");
+    repo.write("docs/notes.txt", "hello world");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    send_explorer(&mut ws, repo.root(), "docs/notes.txt", "b-1").await;
+
+    let (metadata, bytes) = read_transfer(&mut ws, "b-1").await;
+    assert_eq!(bytes, b"hello world");
+    assert_eq!(metadata["mime"], "text/plain");
+    assert_eq!(metadata["size"], 11);
+    assert_eq!(metadata["encoding"], "utf-8");
+    assert!(
+        metadata["modifiedAt"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "metadata = {metadata}"
+    );
+    assert!(
+        metadata["revision"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("11:")),
+        "metadata = {metadata}"
+    );
+}
+
+#[tokio::test]
+async fn a_large_file_arrives_in_several_chunks() {
+    let repo = Repo::new("binary-large");
+    let body = "x".repeat(600 * 1024);
+    repo.write("big.txt", &body);
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    send_explorer(&mut ws, repo.root(), "big.txt", "b-2").await;
+
+    let first = decode_frame(&binary(&mut ws).await);
+    let Frame::Begin { metadata, .. } = first else {
+        panic!("not a begin");
+    };
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    loop {
+        let frame = decode_frame(&binary(&mut ws).await);
+        match frame {
+            Frame::Chunk {
+                request_id,
+                payload,
+            } => {
+                assert_eq!(request_id, "b-2");
+                chunks += 1;
+                bytes.extend_from_slice(&payload);
+            }
+            Frame::End { .. } => break,
+            Frame::Begin { .. } => panic!("a second begin"),
+        }
+    }
+    assert!(chunks >= 2, "600 KiB should not fit one chunk");
+    assert_eq!(bytes.len(), body.len());
+    assert_eq!(bytes, body.as_bytes());
+    assert_eq!(metadata["size"], body.len());
+}
+
+#[tokio::test]
+async fn a_binary_read_over_the_limit_falls_back_to_the_error_answer() {
+    let repo = Repo::new("binary-limit");
+    repo.write("a.txt", &"y".repeat(100));
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let answer = read_file(&mut ws, repo.root(), "a.txt", Some(10)).await;
+    assert_eq!(answer["error"], "File is too large to display");
+    assert_eq!(answer["file"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_binary_read_of_a_directory_or_an_escape_is_an_error_answer() {
+    let repo = Repo::new("binary-refusals");
+    repo.write("docs/a.txt", "a");
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let directory = read_file(&mut ws, repo.root(), "docs", None).await;
+    assert_eq!(directory["error"], "Requested path is not a file");
+
+    let escape = read_file(&mut ws, repo.root(), "../outside.txt", None).await;
+    assert_eq!(escape["error"], OUTSIDE);
+}
+
+#[tokio::test]
+async fn a_binary_read_of_an_image_declares_binary_bytes() {
+    let repo = Repo::new("binary-image");
+    // A PNG header is enough for the extension-based classifier.
+    repo.write_bytes(
+        "logo.png",
+        &[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13],
+    );
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    send_explorer(&mut ws, repo.root(), "logo.png", "b-3").await;
+
+    let (metadata, bytes) = read_transfer(&mut ws, "b-3").await;
+    assert_eq!(metadata["mime"], "image/png");
+    assert_eq!(metadata["encoding"], "binary");
+    assert_eq!(bytes.len(), 12);
+}

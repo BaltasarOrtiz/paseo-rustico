@@ -93,7 +93,7 @@ S12. Conventional commits; no push or PR. The user's own rule forbids `Co-Author
 | --- | --- | --- | --- | --- |
 | T22.1 | The file-transfer codec in `paseo-proto` | S3 | inline | done (`a4de7dca1`) |
 | T22.2 | Download token, the store and the HTTP route | S2, S4, S5 | inline | done |
-| T22.3 | Binary file reads through `acceptBinary` | S6 | inline | pending |
+| T22.3 | Binary file reads through `acceptBinary` | S6 | inline | done |
 | T22.4 | Uploads: the deferred answer and inbound frames | S7 | inline | pending |
 | T22.5 | The project icon | S8 | inline | pending |
 
@@ -120,6 +120,11 @@ L4 (2026-11-28): T22.1 GREEN. The codec lives in `paseo-proto/src/transfer_frame
 L5 (2026-11-28): T22.2 RED observed: all 8 integration tests answered `unsupported_request`. GREEN: the token
     store keeps 60 s, removes before the expiry check, and the route streams with `tokio-util`'s `ReaderStream`.
     `files::display` moved out of the explorer so the answer's path and a listing's share one implementation.
+L6 (2026-11-28): T22.3 RED, then two defects in the test itself: it sent the request without the `session`
+    envelope, so the daemon never saw it, and its binary reader did not skip transport pings. GREEN: `Served`
+    distinguishes a JSON answer from a frame list, the frames ride the socket's `outbox`, and a size the frames
+    cannot carry falls back to the inline answer and its verbatim error. A binary read is capped at 64 MiB
+    because the whole transfer is buffered before it is written (advisory: upstream streams it frame by frame).
 Risk: item 2 (a token-bearing HTTP route and an unauthenticated-by-bearer file read; an upload path that writes
 client bytes to disk), item 3 (twelve new messages and the binary frame family are contract) and item 5 (one new
 dependency, `tokio-util`, for a streamed response body).

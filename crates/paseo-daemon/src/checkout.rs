@@ -18,6 +18,7 @@ use paseo_proto::checkout::{
 };
 use paseo_proto::session::{KnownMessage, SessionMessage};
 
+use crate::forge;
 use crate::git::{anchor, Anchor, Git, GitError};
 use crate::patch;
 use crate::state::DaemonState;
@@ -60,6 +61,7 @@ async fn status_payload(
     // The rest are nullable on the wire: a question git cannot answer is null, never a guess.
     let current_branch = git.current_branch(&anchor.cwd).await.ok().flatten();
     let remote_url = git.remote_url(&anchor.cwd, "origin").await.ok().flatten();
+    let forge_web = remote_url.as_deref().and_then(forge::forge_web);
     let ahead_behind = git.ahead_behind(&anchor.cwd).await.ok().flatten();
 
     Ok(CheckoutStatusPayload::Git(CheckoutStatusGit {
@@ -78,8 +80,8 @@ async fn status_payload(
         behind_of_origin: ahead_behind.map(|counts| counts.behind),
         has_remote: remote_url.is_some(),
         remote_url,
-        // The forge web link is filled by the PR metadata unit; a plain status read has no forge.
-        forge_web: None,
+        // Present only when origin parses to a web host.
+        forge_web,
     }))
 }
 

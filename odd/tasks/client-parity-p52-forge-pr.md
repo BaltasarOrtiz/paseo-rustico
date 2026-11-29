@@ -168,19 +168,19 @@ S10. Deliberate divergences (recorded, not accidents):
 ## Tasks
 
 T1. Proto types and session wiring. S2, S3, S7, S8. Route: delegated (writer), parallel with T2.
-    Status: pending.
+    Status: done (`7e2efd760`).
     Files: crates/paseo-proto/src/checkout.rs, crates/paseo-proto/src/session.rs.
 
 T2. Read-only gh adapter and its argv whitelist. S5, S8. Route: delegated (writer), parallel with T1.
-    Status: pending.
+    Status: done (`5d2cc36a5`).
     Files: crates/paseo-daemon/src/gh.rs (new), crates/paseo-daemon/src/lib.rs.
 
 T3. Pure forge derivation and status mapping. S3, S6, S8. Route: delegated (writer), sequential after T1 and T2.
-    Status: pending.
+    Status: done (`6f76dc1e8`).
     Files: crates/paseo-daemon/src/forge.rs (new), crates/paseo-daemon/src/lib.rs.
 
 T4. Handler, routing and forgeWeb. S4, S6, S7, S9. Route: delegated (writer), sequential after T3.
-    Status: pending.
+    Status: done (`T4_COMMIT`).
     Files: crates/paseo-daemon/src/checkout_pr.rs (new), crates/paseo-daemon/src/ws.rs,
     crates/paseo-daemon/src/checkout.rs, crates/paseo-daemon/src/lib.rs,
     crates/paseo-daemon/tests/checkout_pr.rs (new), crates/paseo-daemon/tests/checkout_status.rs.

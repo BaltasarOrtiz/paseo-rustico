@@ -45,8 +45,8 @@ use paseo_proto::timeline::{
 use crate::history::{self, projection::PageRequest};
 use crate::state::{AgentChanged, AgentNotice};
 use crate::{
-    agent_config, checkout, checkout_history, checkout_write, explorer, files, labels, lifecycle,
-    modern_diff, permissions, project_icon, providers, removal, transfer, worktrees,
+    agent_config, checkout, checkout_history, checkout_pr, checkout_write, explorer, files, labels,
+    lifecycle, modern_diff, permissions, project_icon, providers, removal, transfer, worktrees,
 };
 use tokio::sync::broadcast;
 
@@ -950,6 +950,9 @@ async fn dispatch_reads(
     if let Some(answered) = checkout_write::serve(state, message).await {
         subscriptions.notices.extend(answered.notices);
         return Some(answered.answer);
+    }
+    if let Some(answered) = checkout_pr::serve(state, message, &crate::gh::Gh::default()).await {
+        return Some(answered);
     }
     unanswered(message)
 }

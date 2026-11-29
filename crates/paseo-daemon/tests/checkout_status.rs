@@ -219,3 +219,28 @@ async fn a_cwd_that_is_not_a_registered_workspace_is_refused() {
     );
     assert_eq!(payload["repoRoot"], json!(null));
 }
+
+#[tokio::test]
+async fn a_github_origin_reports_its_forge_web_address() {
+    let repo = Repo::new("forge-web");
+    repo.write("a.txt", "hello\n");
+    repo.commit("one");
+    // A plain remote, never a cloned one: no network is named or reached.
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/widget.git",
+    ]);
+
+    let (_harness, mut ws) = daemon_over(repo.root(), None).await;
+    let payload = status(&mut ws, repo.root(), "cs-forge-web").await;
+
+    assert_eq!(payload["hasRemote"], json!(true));
+    assert_eq!(
+        payload["remoteUrl"],
+        json!("https://github.com/acme/widget.git")
+    );
+    // The only key this phase can fill: referenceRepository needs a network gh repo view.
+    assert_eq!(payload["forgeWeb"], json!({ "host": "github.com" }));
+}

@@ -213,8 +213,8 @@ fn tool_entries(catalog: &dyn ToolCatalog) -> Vec<Value> {
 /// (`agent/tools/paseo-tool-serialization.ts:14-56`). An array in the payload contributes a
 /// `<key>_count=<n>` line and, when every element carries a non-empty string `id`, a
 /// `<key>_ids=<a,b,c>` line; then a blank line; then the pretty-printed JSON. Upstream walks the
-/// object in insertion order and this daemon walks it in sorted key order, so the summary lines
-/// of an object with several arrays can come out in a different order (S10).
+/// object in insertion order and this daemon walks it in sorted key order, so both the summary
+/// lines and the pretty body can order keys differently (S12).
 fn model_visible_content(structured: &Value) -> Vec<Value> {
     let mut text = Vec::new();
     if let Some(record) = structured.as_object() {

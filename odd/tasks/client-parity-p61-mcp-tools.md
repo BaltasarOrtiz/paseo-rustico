@@ -217,10 +217,11 @@ S11. Known gaps in the catalog, each one a place where this daemon has less than
          so an object holding several arrays can number them differently. The text is a convenience for the
          model, and `structuredContent` -- the machine-readable half -- is the same object either way.
      13. The catalog always serves upstream's **agent-scoped** variants of `create_agent` and
-         `send_agent_prompt` (`notifyOnFinish` defaulting to true, `activeTurnBehavior` admitting `steer`).
-         Upstream resolves those two registrations from whether a caller agent id exists, so a caller-less
-         request caches a schema whose defaults upstream would not have emitted for it. The injected agent
-         turn is the consumer this phase targets.
+         `send_agent_prompt`. Upstream resolves those two registrations from whether a caller agent id exists;
+         the agent-scoped pair defaults `notifyOnFinish` to true, admits `queue` in `activeTurnBehavior` (the
+         top-level enum is only `interrupt`/`steer`), and words `send_agent_prompt` as "Paseo supplies caller
+         identity". A caller-less request therefore caches a schema whose defaults, enum and description
+         upstream would not have emitted for it. The injected agent turn is the consumer this phase targets.
 
 ## Tasks
 
@@ -250,7 +251,9 @@ T5. End-to-end endpoint tests over HTTP. S2, S3, S4, S9. Route: delegated (write
 
 T6. Docs, probe and independent review. Route: inline (parent). guidelines/33 section P6.1, a probe under
     H:/GitHub Projects/paseo-upstream-client, and an independent read-only review because the Risk line names
-    items 1, 2 and 3. Status: in progress (guideline and probe written; review running).
+    items 1, 2 and 3. Status: done. The review found one blocker (accepted, verified against upstream and
+    fixed) and three advisories (all addressed), and its recheck of the blocker answered FIXED with nothing
+    still broken.
 
 ## Log
 

@@ -7,8 +7,8 @@
 //!
 //! The same module stores a project's custom icon: `project.icon.set.request` writes the uploaded bytes under
 //! `<PASEO_HOME>/projects/icons/` and records a fresh revision in the project registry, `automatic` clears
-//! both, and `project.icon.get.request` returns only what was stored. The legacy cwd search stays the fallback
-//! the app uses when a project has no custom icon.
+//! both, and `project.icon.get.request` returns what was stored, falling back to the project's own discovered
+//! icon when nothing is stored. The legacy cwd search keeps answering the same bytes.
 
 use std::fs;
 use std::io;
@@ -212,29 +212,39 @@ fn refused(request: &ProjectIconSetRequest, error: &str) -> ProjectIconSetRespon
     }
 }
 
-/// Reads the stored custom icon, or answers an explicit `null` so the app falls back to the cwd search.
+/// Reads the stored custom icon, then the project's own discovered icon, or answers an explicit
+/// `null`.
+///
+/// The custom icon wins. With none stored, the project's `rootPath` is searched exactly as the legacy
+/// cwd request searches a workspace, so a project with a favicon always has an icon to show.
 async fn get(state: &DaemonState, request: &ProjectIconGetRequest) -> ProjectIconGetResponse {
-    let known = state
+    let root = state
         .projects
         .read()
         .await
         .iter()
-        .any(|project| project.project_id == request.project_id);
-    let (icon, error) = if known {
-        let path = icon_path(&state.home, &request.project_id);
-        let stored = tokio::task::spawn_blocking(move || fs::read(path).ok())
-            .await
-            .ok()
-            .flatten();
-        let icon = stored.as_deref().and_then(|bytes| {
-            mime_of(bytes).map(|mime| ProjectIconAsset {
-                data: STANDARD.encode(bytes),
-                mime_type: mime.to_string(),
-            })
-        });
-        (icon, None)
-    } else {
-        (None, Some(PROJECT_NOT_FOUND.to_string()))
+        .find(|project| project.project_id == request.project_id)
+        .map(|project| project.root_path.clone());
+    let (icon, error) = match root {
+        Some(root) => {
+            let path = icon_path(&state.home, &request.project_id);
+            let stored = tokio::task::spawn_blocking(move || fs::read(path).ok())
+                .await
+                .ok()
+                .flatten();
+            let icon = if let Some(icon) = stored.as_deref().and_then(stored_icon) {
+                Some(icon)
+            } else {
+                let root = PathBuf::from(root);
+                tokio::task::spawn_blocking(move || automatic_icon(&root))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(asset_of)
+            };
+            (icon, None)
+        }
+        None => (None, Some(PROJECT_NOT_FOUND.to_string())),
     };
 
     ProjectIconGetResponse {
@@ -331,12 +341,33 @@ fn read_registry(path: &Path) -> io::Result<Vec<Project>> {
     serde_json::from_str(&raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// The stored bytes as an asset, when they are one of the accepted formats.
+fn stored_icon(bytes: &[u8]) -> Option<ProjectIconAsset> {
+    mime_of(bytes).map(|mime| ProjectIconAsset {
+        data: STANDARD.encode(bytes),
+        mime_type: mime.to_string(),
+    })
+}
+
+/// The icon a directory already carries, by the same search and checks as the legacy request.
+fn automatic_icon(root: &Path) -> Option<ProjectIcon> {
+    find_icon(root).and_then(|path| read_icon(&path))
+}
+
+/// The same icon in the get/set wire shape.
+fn asset_of(icon: ProjectIcon) -> ProjectIconAsset {
+    ProjectIconAsset {
+        data: icon.data,
+        mime_type: icon.mime_type,
+    }
+}
+
 /// The answer, with the icon when the workspace has a usable one.
 fn answer(workspaces: &[Workspace], request: &ProjectIconRequest) -> ProjectIconResponse {
     let cwd = request.cwd.trim().to_string();
     let request_id = request.request_id.clone();
     let (icon, error) = match locate(workspaces, &cwd) {
-        Ok(root) => (find_icon(&root).and_then(|path| read_icon(&path)), None),
+        Ok(root) => (automatic_icon(&root), None),
         Err(error) => (None, Some(error)),
     };
     ProjectIconResponse {

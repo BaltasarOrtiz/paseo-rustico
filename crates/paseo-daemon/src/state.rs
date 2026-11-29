@@ -267,6 +267,8 @@ impl DaemonState {
         // The directory carries a `sync` cursor, but this daemon answers snapshots only: no delta
         // log, so a client replaces its replica from each snapshot.
         features.claim("directorySync");
+        // Both `project.icon.get` (with the automatic fallback) and `project.icon.set` are served.
+        features.claim("projectCustomIcon");
         features.claim_if(
             "relayProtectedSecurity",
             self.config.relay.require_protected_security,

@@ -8,7 +8,7 @@ mod common;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::git_repo::{register_workspace, Repo};
-use common::{handshake, Harness, Ws};
+use common::{handshake, hello, Harness, Ws};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -403,4 +403,77 @@ async fn a_directory_outside_every_workspace_is_refused() {
 
     let blank = icon(&mut ws, "   ").await;
     assert_eq!(blank["error"], OUTSIDE);
+}
+
+#[tokio::test]
+async fn the_server_claims_the_project_custom_icon_feature() {
+    let repo = Repo::new("icon-feature");
+    let home = Harness::scratch_home();
+    register_workspace(&home, repo.root(), None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+
+    ws.send(hello(1)).await;
+    let frame = ws.next_json().await;
+    let features = &frame["message"]["payload"]["features"];
+    assert_eq!(
+        features["projectCustomIcon"],
+        json!(true),
+        "both project.icon.get and project.icon.set are served; features = {features}"
+    );
+}
+
+#[tokio::test]
+async fn a_project_without_a_custom_icon_falls_back_to_its_own_favicon() {
+    let repo = Repo::new("icon-fallback");
+    let favicon = png(48, 48);
+    repo.write_bytes("favicon.png", &favicon);
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let answer = get(&mut ws, "prj_1").await;
+    assert_eq!(answer["error"], Value::Null, "answer = {answer}");
+    assert_eq!(answer["icon"]["mimeType"], "image/png", "answer = {answer}");
+    let data = STANDARD
+        .decode(answer["icon"]["data"].as_str().expect("data"))
+        .unwrap();
+    assert_eq!(data, favicon, "answer = {answer}");
+
+    // The legacy request the app falls back to answers the same bytes.
+    let legacy = icon(&mut ws, &repo.root().to_string_lossy()).await;
+    assert_eq!(legacy["icon"]["data"], answer["icon"]["data"]);
+    assert_eq!(legacy["icon"]["mimeType"], answer["icon"]["mimeType"]);
+}
+
+#[tokio::test]
+async fn a_custom_icon_wins_and_automatic_restores_the_favicon() {
+    let repo = Repo::new("icon-fallback-custom");
+    let favicon = png(32, 32);
+    repo.write_bytes("favicon.png", &favicon);
+    let (_harness, mut ws) = daemon_over(repo.root()).await;
+
+    let answer = upload(&mut ws, VALID_PNG).await;
+    assert_eq!(answer["accepted"], true, "answer = {answer}");
+    let answer = get(&mut ws, "prj_1").await;
+    let data = STANDARD
+        .decode(answer["icon"]["data"].as_str().expect("data"))
+        .unwrap();
+    assert_eq!(data, VALID_PNG, "the custom icon wins; answer = {answer}");
+
+    let answer = set(
+        &mut ws,
+        "prj_1",
+        json!({ "type": "automatic" }),
+        "icon-automatic",
+    )
+    .await;
+    assert_eq!(answer["accepted"], true, "answer = {answer}");
+    let answer = get(&mut ws, "prj_1").await;
+    assert_eq!(answer["error"], Value::Null, "answer = {answer}");
+    let data = STANDARD
+        .decode(answer["icon"]["data"].as_str().expect("data"))
+        .unwrap();
+    assert_eq!(
+        data, favicon,
+        "automatic falls back to the discovered icon; answer = {answer}"
+    );
 }

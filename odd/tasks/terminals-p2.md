@@ -161,6 +161,11 @@ S14. Deliberate divergences, filled with evidence as each unit lands (never sile
      6. Every PTY's initial ConPTY `ESC[6n` (and `ESC[c`, `ESC[5n`, OSC 10/11/12) is answered by the daemon
         as a terminal would, with upstream's exact replies (`terminal.ts:812-851`). Without it every shell
         blocks on startup; observed as an empty screen and a live child.
+     7. A replay restores the visible screen, not the scrollback: `vt100` exposes no formatted history, so
+        `full-snapshot` and `visible-snapshot` send the same bytes and `ReplayBegin.retainedHistoryLines`
+        is `0`. Upstream retains 10 000 rows (`guidelines/08-terminal.md:31-47`).
+     8. A PTY's death is detected by polling `Child::try_wait` every 20 ms, not by EOF on the master:
+        ConPTY keeps the output pipe open while the master lives, so EOF never arrives.
 
 S15. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), a new terminal probe against the real
@@ -193,7 +198,7 @@ T3. Terminal manager and the collection RPCs: create, list, close, kill, directo
     `crates/paseo-daemon/tests/terminals.rs`, `crates/paseo-daemon/tests/close_items.rs`.
 
 T4. Stream attach: slots, restore modes, output frames, input, resize ownership, exit. S4, S8, S9, S12,
-    S13. Route: inline. Status: pending.
+    S13. Route: inline. Status: done (`0a7891c97`).
     Files: `crates/paseo-daemon/src/terminal/mod.rs`, `crates/paseo-daemon/src/terminal/session.rs`,
     `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/tests/terminal_stream.rs`.
 
@@ -480,3 +485,17 @@ which exposed ConPTY's unanswered `ESC[6n`; the emulator now answers the console
 passes; (b) mutation, replacing the list arm with an empty list failed
 `a_created_terminal_is_listed_and_close_items_kills_it` with `left: 0, right: 1`. GREEN: lib 373
 (was 367), `terminals` 8 (was 3), workspace 1027 passed / 0 failed, clippy --workspace 0, fmt clean.
+
+L8 (T4 delivered, commit `0a7891c97`): the socket streams terminal bytes. `subscribe_terminal_request`
+allocates the lowest free slot in `0..=255`, answers `{terminalId, slot, subscriptionId?, error: null}`,
+queues the restore in `SocketState.outbox` so it leaves after the answer, and refuses with
+"Terminal not found" or "No terminal stream slots available". A legacy attach that carries `restore.size`
+claims the viewport. `unsubscribe_terminal_request` releases the slot without answering. Output rides
+binary `Output` frames from `TerminalEvent::Output`; JSON `terminal_input` and binary `Input`/`Resize`
+frames are applied; `claim` takes viewport ownership and `update` is ignored from a non-owner; a PTY death
+sends `terminal_stream_exit` and drops the stream; a lagged socket gets a fresh directory and a fresh screen.
+RED observed: `a_terminal_that_exits_ends_its_stream` timed out for 20 s with no exit event, because
+ConPTY never EOFs while the master is held; `wait_loop` polls `try_wait` and the same test passes. The
+attach and replay paths had no runnable RED of their own (the handlers did not exist); their tests assert
+the decoded frames. GREEN: `terminal_stream` 5 (3 consecutive runs), lib 374, workspace 1033 passed /
+0 failed, clippy --workspace 0, fmt clean.

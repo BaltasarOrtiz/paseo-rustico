@@ -210,7 +210,7 @@ T3. Archive a workspace: answer, tear down, and kill its terminals. S1, S5, S8, 
     `crates/paseo-daemon/tests/terminal_stream.rs`.
 
 T4. Advisory sweep: capture prose, path containment, workspace resolution, stale test prose, #27 and #23.
-    S6, S8, S9. Route: inline. Status: pending.
+    S6, S8, S9. Route: inline. Status: done (`08d7b650d`).
     Files: `crates/paseo-daemon/src/terminal/session.rs`, `crates/paseo-daemon/src/terminal/manager.rs`,
     `crates/paseo-daemon/src/terminal/mod.rs`, `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/src/codex/session.rs`, `crates/paseo-daemon/tests/terminals.rs`,
@@ -488,3 +488,17 @@ list, while a sibling workspace's terminal survives. RED, observed before the im
 tests failed with "timed out waiting for a frame", because the message was dropped as unknown. GREEN:
 `terminals` 22 (was 18), workspace 1066 passed / 0 failed (was 1062), clippy 0, fmt clean. `canceled` is
 never sent (S10.3) and the kill has no grace period (S10.5).
+
+L7 (T4 delivered, commit `08d7b650d`): `is_within` compares components and folds case on Windows;
+workspace resolution takes an exact match first and otherwise the longest active workspace whose
+directory contains the request, skipping the home, so a terminal created in a subdirectory is no longer
+refused; `visible_page` drops the rows a socket cannot show before paging; `archive_thread` replaces
+the dead `update_thread_archive(..., false)` branch; `capture_lines` documents that `stripAnsi`
+cannot change a plain screen and a test pins both values; the stale `close_items` doc and test name are
+corrected. RED observed twice: `containment_compares_components_and_folds_case_on_windows` panicked on
+the case assertion, and `a_terminal_in_a_subdirectory_belongs_to_the_workspace_that_contains_it`
+answered "workspaceId is required"; #27's RED was observed by writing `visible_page` with the old
+order, which left the page empty (left 0, right 1). `stripAnsi` and #23 had no RED: the capture
+behaviour already matched upstream and being explicit about it is the fix the advisory asked for, while
+#23 removes dead code. GREEN: workspace 1070 passed / 0 failed (was 1066), `terminals` 24, clippy 0,
+fmt clean.

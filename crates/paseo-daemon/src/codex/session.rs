@@ -202,6 +202,10 @@ struct Buffers {
     command_output: HashMap<String, String>,
     /// File-change output streamed for a call that has not completed yet.
     file_change_output: HashMap<String, String>,
+    /// Compaction completions seen as an item and not yet matched by the notification.
+    unpaired_compaction_items: usize,
+    /// Compaction notifications seen and not yet matched by an item completion.
+    unpaired_compaction_notifications: usize,
 }
 
 impl Buffers {
@@ -244,6 +248,8 @@ impl Buffers {
     fn end_turn(&mut self) {
         self.command_output.clear();
         self.file_change_output.clear();
+        self.unpaired_compaction_items = 0;
+        self.unpaired_compaction_notifications = 0;
     }
 }
 
@@ -633,7 +639,14 @@ async fn event_loop(
         match note.method.as_str() {
             // A turn of another thread is not this session's; routing by thread is what upstream
             // does (codex-app-server-agent.ts:6954-6967, 6987-6997).
-            "turn/started" | "turn/completed" if !for_this_thread(&note.params, thread_id) => {}
+            "turn/started" | "turn/completed" | "thread/compacted"
+                if !for_this_thread(&note.params, thread_id) => {}
+            "thread/compacted" => {
+                // The item completion is the other channel for this event; only one row is shown.
+                if consume_compaction(buffers, CompactionChannel::Notification) {
+                    emit(state, agent_id, compaction_row());
+                }
+            }
             "turn/started" => {
                 native_turn_id = turn_id_of(&note.params);
                 if cancel_pending && !interrupt_sent {
@@ -829,7 +842,13 @@ fn emit_notification(
             }
         }
         "item/completed" => {
-            if let Some(item) = tool_item(params, false, buffers) {
+            let compaction =
+                params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction");
+            if compaction {
+                if consume_compaction(buffers, CompactionChannel::Item) {
+                    emit(state, agent_id, compaction_row());
+                }
+            } else if let Some(item) = tool_item(params, false, buffers) {
                 emit(state, agent_id, item);
             }
         }
@@ -862,6 +881,41 @@ fn emit_notification(
             }
         }
         _ => {}
+    }
+}
+
+/// Which channel reported a compaction.
+#[derive(Clone, Copy)]
+enum CompactionChannel {
+    /// The `contextCompaction` item completed.
+    Item,
+    /// The `thread/compacted` notification arrived.
+    Notification,
+}
+
+/// Whether this report must become a row, or it is the pair of one already shown
+/// (`codex-app-server-agent.ts:6606-6615, 7255-7260`).
+fn consume_compaction(buffers: &mut Buffers, channel: CompactionChannel) -> bool {
+    let other = match channel {
+        CompactionChannel::Item => &mut buffers.unpaired_compaction_notifications,
+        CompactionChannel::Notification => &mut buffers.unpaired_compaction_items,
+    };
+    if *other > 0 {
+        *other -= 1;
+        return false;
+    }
+    *match channel {
+        CompactionChannel::Item => &mut buffers.unpaired_compaction_items,
+        CompactionChannel::Notification => &mut buffers.unpaired_compaction_notifications,
+    } += 1;
+    true
+}
+
+fn compaction_row() -> TimelineItem {
+    TimelineItem::Compaction {
+        status: "completed".to_string(),
+        trigger: None,
+        pre_tokens: None,
     }
 }
 
@@ -2524,5 +2578,30 @@ mod tests {
         assert_eq!(calls[1].detail["type"], "unknown");
         assert_eq!(calls[1].detail["output"], "Applying patch\n");
         assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    #[test]
+    fn the_two_compaction_channels_pair_into_one_row() {
+        let mut buffers = Buffers::default();
+        assert!(consume_compaction(&mut buffers, CompactionChannel::Item));
+        assert!(!consume_compaction(
+            &mut buffers,
+            CompactionChannel::Notification
+        ));
+        let mut buffers = Buffers::default();
+        assert!(consume_compaction(
+            &mut buffers,
+            CompactionChannel::Notification
+        ));
+        assert!(!consume_compaction(&mut buffers, CompactionChannel::Item));
+        // A repeat on the same channel is not paired; the counters are per turn, not per item.
+        let mut buffers = Buffers::default();
+        assert!(consume_compaction(&mut buffers, CompactionChannel::Item));
+        assert!(consume_compaction(&mut buffers, CompactionChannel::Item));
+        buffers.end_turn();
+        assert!(consume_compaction(
+            &mut buffers,
+            CompactionChannel::Notification
+        ));
     }
 }

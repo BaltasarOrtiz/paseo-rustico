@@ -606,3 +606,20 @@ async fn a_paginated_codex_thread_is_read_page_by_page() {
     let probe = fixture.first("thread_read");
     assert_eq!(probe["params"]["includeTurns"], false);
 }
+
+#[tokio::test]
+async fn a_compaction_is_shown_once_for_both_channels() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "!compact").await;
+
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+    let compactions: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "timeline" && event["item"]["type"] == "compaction")
+        .collect();
+    assert_eq!(compactions.len(), 1, "events = {events:?}");
+    assert_eq!(compactions[0]["item"]["status"], "completed");
+}

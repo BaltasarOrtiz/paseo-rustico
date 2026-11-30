@@ -165,7 +165,15 @@ S14. Deliberate divergences, filled with evidence as each unit lands (never sile
         `full-snapshot` and `visible-snapshot` send the same bytes and `ReplayBegin.retainedHistoryLines`
         is `0`. Upstream retains 10 000 rows (`guidelines/08-terminal.md:31-47`).
      8. A PTY's death is detected by polling `Child::try_wait` every 20 ms, not by EOF on the master:
-        ConPTY keeps the output pipe open while the master lives, so EOF never arrives.
+        ConPTY keeps the output pipe open while the master lives, so EOF never arrives. The reader
+        thread holds a `Weak<Terminal>` so a killed terminal drops its master and the thread exits.
+     9. A `.cmd`/`.bat` target becomes a generated batch file under `$PASEO_HOME/terminal-scripts`
+        and runs as `cmd.exe /d /s /c <script>`. The line is escaped for cmd.exe inside the file
+        (quotes, `%%`, no line breaks or double quotes in an argument). Upstream passes an escaped
+        line to `cmd /c` directly (`windows-command.ts:87-100`); portable-pty re-quotes any argument,
+        so a direct line is corrupted. An argument carrying a double quote is refused, not split.
+     10. `create_terminal_request` refuses a `cwd` that is not an existing directory instead of letting
+         portable-pty fall back to the user's home directory while reporting the requested one.
 
 S15. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), a new terminal probe against the real
@@ -206,12 +214,14 @@ T5. Capture and rename. S10, S12, S13. Route: inline. Status: done (`1370a1270`)
     Files: `crates/paseo-daemon/src/terminal/session.rs`, `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/tests/terminals.rs`.
 
-T6. Claim `terminalCollection` and record the feature. S6, S11, S14, S16. Route: inline. Status: pending.
+T6. Claim `terminalCollection` and record the feature. S6, S11, S14, S16. Route: inline.
+    Status: done (`4faa5c2d4`).
     Files: `crates/paseo-daemon/src/state.rs`, `crates/paseo-daemon/tests/terminals.rs`,
     `guidelines/08-terminal.md`, `guidelines/33-client-parity-findings.md`.
 
 T7. Closure: full verification, terminal probe, both existing probes, review, ledger record. S15, S16.
-    Route: inline. Status: pending. Files: `odd/tasks/terminals-p2.md`.
+    Route: inline. Status: done (`bf18e6c62` and the closing docs commit).
+    Files: `odd/tasks/terminals-p2.md`.
 
 ## Log
 
@@ -509,3 +519,24 @@ through OSC 0/2 now reaches `TerminalInfo.title` through `vt100::Callbacks::set_
 RED observed by mutation: with `resolve_capture_index` ignoring the request, the capture test kept
 receiving the first line and failed "capture never saw the output". GREEN: `terminals` 10, lib 375,
 clippy --workspace 0, fmt clean.
+
+L10 (T7 delivered, commit `bf18e6c62` plus the closing docs): the independent read-only review ran over
+`c655c8a9d..HEAD` with its own probes and reported **4 blockers and 8 advisories**. All four blockers
+were change-caused and fixed in one batch: (B1) the `.cmd`/`.bat` wrap handed portable-pty a pre-escaped
+line, which portable-pty re-quoted, so a spaced path never started and `&` in an argument executed; the
+target now becomes a generated script file and the arguments are quoted for a batch line, with a double
+quote refused; (B2) `subscription.release.request` ignored the new terminal families, leaking slots and
+directories, and now drops them by id; (B3) a non-existent cwd silently started the shell in the user's
+home while reporting the requested cwd, and is now refused; (B4) the reader thread held a strong
+`Arc<Terminal>`, so every killed terminal leaked a thread, a ConPTY pair and a screen, and it now holds a
+`Weak` so dropping the master ends it. RED observed for B2 by mutation (removing the retain made the
+released stream keep streaming) and for B1/B3/B4 by their new tests failing first. Advisories: capture
+serves the visible screen only and `stripAnsi` has no effect, both now in S14; workspace resolution needs
+an exact cwd match and Windows path comparison is case-sensitive (documented, app always sends
+`workspaceId`); #21's cached poll, unbounded deferred fetches, a merged doc block and stale
+`close_items` test prose remain recorded as advisories, none of them a reproduced regression.
+Recheck, limited to the four blockers: `cargo test --workspace --no-fail-fast` **1042 passed / 0 failed**,
+`clippy --workspace --all-targets` 0 warnings, `fmt --all --check` clean, `run-p2-probe.ps1` **13 of 13**
+after the fixes, `run-p42-probe.ps1` **14 of 14** and `run-p41-probe.ps1` **17 of 17** unchanged.
+    Risk: item 4 (concurrent socket, PTY reader and waiter threads), item 5 (two new dependencies and
+    spawned child processes), item 1 (a daemon restart closes every shell), item 3 (the wire grew).

@@ -2736,3 +2736,25 @@ shells); the `vt100` screen instead of headless xterm (replay covers the visible
 
 Still open and recorded: `terminal_attention_required` and the activity hooks, killing a workspace's
 terminals on archive, P7 relay/hub, Claude rewind, Codex provider subagents and images, #27 and #23.
+
+The independent review reported **4 blockers and 8 advisories**, all blockers change-caused and fixed in
+one batch: a `.cmd`/`.bat` target was handed to portable-pty as a pre-escaped line and re-quoted into
+corruption (now a generated script, with a double quote refused); `subscription.release.request` ignored
+terminal streams and directories and leaked slots (now released by id); a missing cwd silently started the
+shell in the user's home (now refused); and the reader thread held the `Terminal`, so every killed
+terminal leaked a thread, a ConPTY pair and a screen (now a `Weak`). Verdicts after the fix: protocol
+correctness sound, lifecycle sound, security sound, Codex/Claude regression sound, wire compatibility
+sound. Remaining advisories, recorded in the feature document: capture and replay cover the visible screen
+only, `stripAnsi` has no effect, workspace resolution needs an exact cwd match, Windows path comparison is
+case-sensitive, the #21 poll serves a cached snapshot after a turn, deferred fetches are unbounded, and the
+older `close_items` test prose still says terminals always fail.
+
+#### Probe evidence
+
+`parity-probe-p2-terminals.mjs` with `run-p2-probe.ps1` passed **13 of 13** checks on port 6883 against
+the real daemon and a real shell: handshake with `terminalCollection`; an empty directory subscription;
+create; the pushed directory; list; attach with a slot and an owned id; chunked replay; binary input and
+output; capture; rename with the title in the directory; kill; `close_items`; and a cleanup with no
+daemon left. `run-p42-probe.ps1` stayed **14 of 14** and `run-p41-probe.ps1` **17 of 17**. The full suite
+is **1042 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
+0 warnings.

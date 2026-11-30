@@ -248,6 +248,42 @@ impl FetchWorkspacesResponse {
     }
 }
 
+/// `archive_workspace_request`: archive one workspace by id, whatever its kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveWorkspaceRequest {
+    /// The workspace to archive.
+    pub workspace_id: String,
+    /// Correlates the answer.
+    pub request_id: String,
+}
+
+/// `archive_workspace_response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveWorkspaceResponse {
+    /// The response body.
+    pub payload: ArchiveWorkspacePayload,
+}
+
+/// The body of an `archive_workspace_response`.
+///
+/// `archivedAt` and `error` are always present on the wire: one of them is `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveWorkspacePayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// Echo of the workspace.
+    pub workspace_id: String,
+    /// When it was archived, or `null` on failure.
+    pub archived_at: Option<String>,
+    /// Why it failed, or `null`.
+    pub error: Option<String>,
+    /// Present and `true` only when an undo stopped the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canceled: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +498,54 @@ mod tests {
             response.payload.sync.as_ref().map(|sync| sync.head_seq),
             Some(0)
         );
+        assert_eq!(serde_json::to_value(&response).unwrap(), raw);
+    }
+
+    #[test]
+    fn an_archive_request_round_trips() {
+        let raw = json!({
+            "type": "archive_workspace_request",
+            "workspaceId": "wks_1",
+            "requestId": "archive-1"
+        });
+        let request: ArchiveWorkspaceRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.workspace_id, "wks_1");
+        assert_eq!(request.request_id, "archive-1");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["workspaceId"],
+            raw["workspaceId"]
+        );
+    }
+
+    #[test]
+    fn an_archive_response_keeps_both_nullable_fields_on_the_wire() {
+        let raw = json!({
+            "payload": {
+                "requestId": "archive-1",
+                "workspaceId": "wks_1",
+                "archivedAt": null,
+                "error": "Workspace not found: wks_1"
+            }
+        });
+        let response: ArchiveWorkspaceResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(response.payload.archived_at, None);
+        assert_eq!(response.payload.canceled, None);
+        assert_eq!(serde_json::to_value(&response).unwrap(), raw);
+    }
+
+    #[test]
+    fn an_archive_response_carries_the_canceled_flag_when_an_undo_won() {
+        let raw = json!({
+            "payload": {
+                "requestId": "archive-1",
+                "workspaceId": "wks_1",
+                "archivedAt": null,
+                "error": "Workspace archive was undone",
+                "canceled": true
+            }
+        });
+        let response: ArchiveWorkspaceResponse = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(response.payload.canceled, Some(true));
         assert_eq!(serde_json::to_value(&response).unwrap(), raw);
     }
 }

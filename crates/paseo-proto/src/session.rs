@@ -83,8 +83,9 @@ use crate::terminal::{
     CaptureTerminalRequest, CaptureTerminalResponse, CreateTerminalRequest, CreateTerminalResponse,
     KillTerminalRequest, KillTerminalResponse, ListTerminalsRequest, ListTerminalsResponse,
     RenameTerminalRequest, RenameTerminalResponse, SubscribeTerminalRequest,
-    SubscribeTerminalResponse, SubscribeTerminalsRequest, TerminalInputRequest, TerminalStreamExit,
-    TerminalsChanged, UnsubscribeTerminalRequest, UnsubscribeTerminalsRequest,
+    SubscribeTerminalResponse, SubscribeTerminalsRequest, TerminalAttentionRequired,
+    TerminalInputRequest, TerminalStreamExit, TerminalsChanged, UnsubscribeTerminalRequest,
+    UnsubscribeTerminalsRequest,
 };
 use crate::timeline::{
     AgentStreamMessage, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
@@ -94,7 +95,10 @@ use crate::transfer::{
     FileDownloadTokenRequest, FileDownloadTokenResponse, FileUploadRequest, FileUploadResponse,
     ProjectIconRequest, ProjectIconResponse,
 };
-use crate::workspaces::{FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceUpdate};
+use crate::workspaces::{
+    ArchiveWorkspaceRequest, ArchiveWorkspaceResponse, FetchWorkspacesRequest,
+    FetchWorkspacesResponse, WorkspaceUpdate,
+};
 use crate::worktrees::{
     CreatePaseoWorktreeRequest, CreatePaseoWorktreeResponse, PaseoWorktreeArchiveRequest,
     PaseoWorktreeArchiveResponse, PaseoWorktreeListRequest, PaseoWorktreeListResponse,
@@ -305,6 +309,9 @@ pub enum KnownMessage {
     /// One terminal observation ended.
     #[serde(rename = "terminal_stream_exit")]
     TerminalStreamExit(TerminalStreamExit),
+    /// A terminal wants the human.
+    #[serde(rename = "terminal_attention_required")]
+    TerminalAttentionRequired(TerminalAttentionRequired),
     /// Describe the running daemon.
     #[serde(rename = "daemon.get_status.request")]
     DaemonGetStatusRequest(DaemonGetStatusRequest),
@@ -497,6 +504,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CreatePaseoWorktreeRequest`].
     #[serde(rename = "create_paseo_worktree_response")]
     CreatePaseoWorktreeResponse(Box<CreatePaseoWorktreeResponse>),
+    /// Archive one workspace by id.
+    #[serde(rename = "archive_workspace_request")]
+    ArchiveWorkspaceRequest(ArchiveWorkspaceRequest),
+    /// The answer to [`KnownMessage::ArchiveWorkspaceRequest`].
+    #[serde(rename = "archive_workspace_response")]
+    ArchiveWorkspaceResponse(Box<ArchiveWorkspaceResponse>),
     /// A workspace appeared, changed or went away.
     #[serde(rename = "workspace_update")]
     WorkspaceUpdate(Box<WorkspaceUpdate>),
@@ -635,6 +648,7 @@ impl KnownMessage {
         "terminal.rename.request",
         "terminal.rename.response",
         "terminal_stream_exit",
+        "terminal_attention_required",
         "daemon.get_status.request",
         "daemon.get_status.response",
         "get_daemon_config_request",
@@ -685,6 +699,8 @@ impl KnownMessage {
         "paseo_worktree_archive_response",
         "create_paseo_worktree_request",
         "create_paseo_worktree_response",
+        "archive_workspace_request",
+        "archive_workspace_response",
         "workspace_update",
         "diff.subscribe.request",
         "diff.subscribe.response",
@@ -799,6 +815,8 @@ fn later_type(message: &KnownMessage) -> &'static str {
         KnownMessage::PaseoWorktreeArchiveResponse(_) => "paseo_worktree_archive_response",
         KnownMessage::CreatePaseoWorktreeRequest(_) => "create_paseo_worktree_request",
         KnownMessage::CreatePaseoWorktreeResponse(_) => "create_paseo_worktree_response",
+        KnownMessage::ArchiveWorkspaceRequest(_) => "archive_workspace_request",
+        KnownMessage::ArchiveWorkspaceResponse(_) => "archive_workspace_response",
         KnownMessage::WorkspaceUpdate(_) => "workspace_update",
         KnownMessage::DiffSubscribeRequest(_) => "diff.subscribe.request",
         KnownMessage::DiffSubscribeResponse(_) => "diff.subscribe.response",
@@ -865,6 +883,7 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::ProjectIconRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::PaseoWorktreeListRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::PaseoWorktreeArchiveRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ArchiveWorkspaceRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::CreatePaseoWorktreeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::DiffSubscribeRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::FileSubscribeRequest(request) => Some(request.request_id.as_str()),
@@ -977,6 +996,7 @@ impl SessionMessage {
                 KnownMessage::TerminalRenameRequest(_) => "terminal.rename.request",
                 KnownMessage::TerminalRenameResponse(_) => "terminal.rename.response",
                 KnownMessage::TerminalStreamExit(_) => "terminal_stream_exit",
+                KnownMessage::TerminalAttentionRequired(_) => "terminal_attention_required",
                 KnownMessage::ListTerminalsResponse(_) => "list_terminals_response",
                 KnownMessage::DaemonGetStatusRequest(_) => "daemon.get_status.request",
                 KnownMessage::DaemonGetStatusResponse(_) => "daemon.get_status.response",
@@ -2138,6 +2158,9 @@ mod terminal_family_tests {
             "terminal.rename.request",
             "terminal.rename.response",
             "terminal_stream_exit",
+            "terminal_attention_required",
+            "archive_workspace_request",
+            "archive_workspace_response",
         ] {
             assert!(
                 KnownMessage::TYPES.contains(&message_type),

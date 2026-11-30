@@ -7,10 +7,45 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A terminal's activity state, as the directory reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalActivityState {
+    /// Nothing is running.
+    Idle,
+    /// An agent is working.
+    Working,
+    /// The terminal wants the human.
+    Attention,
+}
+
+/// Why a terminal wants the human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAttentionReason {
+    /// A turn or command finished.
+    Finished,
+    /// Someone is being asked for input.
+    NeedsInput,
+}
+
+/// One terminal's activity (`TerminalActivitySchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalActivity {
+    /// The current state.
+    pub state: TerminalActivityState,
+    /// Why it wants the human, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<TerminalAttentionReason>,
+    /// When the state last changed, epoch milliseconds.
+    pub changed_at: i64,
+}
+
 /// One terminal as the directory and the list report it.
 ///
-/// `activity` and `isScript` from the upstream schema are not modelled: this daemon does not track
-/// terminal activity, and a field that is always absent is noise on the wire.
+/// `isScript` from the upstream schema is not modelled: this daemon runs no scripts in a terminal.
+/// `activity` is absent while the terminal's activity is unknown, the way upstream's `null` is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalInfo {
@@ -29,6 +64,9 @@ pub struct TerminalInfo {
     /// When the terminal was created, RFC-3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// What the terminal is doing, absent while unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<TerminalActivity>,
 }
 
 /// A PTY viewport size.
@@ -492,6 +530,40 @@ pub struct TerminalStreamExitPayload {
     pub error: Option<String>,
 }
 
+/// `terminal_attention_required`: a terminal wants the human while nobody is looking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalAttentionRequired {
+    /// The push body.
+    pub payload: TerminalAttentionPayload,
+}
+
+/// The body of a `terminal_attention_required`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAttentionPayload {
+    /// The owned subscription this copy belongs to, when the socket named the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// The daemon that knows the terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    /// The terminal that wants the human.
+    pub terminal_id: String,
+    /// Its directory, so a client can route without the directory list.
+    pub cwd: String,
+    /// The workspace that owns it, when it belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Why it wants the human.
+    pub reason: TerminalAttentionReason,
+    /// The notification title.
+    pub title: String,
+    /// The notification body.
+    pub body: String,
+    /// Whether the transition is worth a notification.
+    pub should_notify: bool,
+}
+
 /// The JSON payload of a `ReplayBegin` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -517,6 +589,7 @@ mod tests {
             workspace_id: None,
             title: None,
             created_at: None,
+            activity: None,
         }
     }
 
@@ -808,6 +881,95 @@ mod tests {
         let value = serde_json::to_value(&exit).unwrap();
         assert_eq!(value["payload"]["terminalId"], json!("term_1"));
         assert!(value["payload"].get("error").is_none());
+    }
+
+    #[test]
+    fn activity_is_omitted_while_unknown_and_carries_epoch_millis_when_known() {
+        let unknown = terminal();
+        let value = serde_json::to_value(&unknown).unwrap();
+        assert!(value.get("activity").is_none());
+
+        let known = TerminalInfo {
+            activity: Some(TerminalActivity {
+                state: TerminalActivityState::Attention,
+                attention_reason: Some(TerminalAttentionReason::NeedsInput),
+                changed_at: 1_700_000_000_123,
+            }),
+            ..terminal()
+        };
+        let raw = json!({
+            "state": "attention",
+            "attentionReason": "needs_input",
+            "changedAt": 1_700_000_000_123i64
+        });
+        assert_eq!(serde_json::to_value(&known).unwrap()["activity"], raw);
+        let parsed: TerminalActivity = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.changed_at, 1_700_000_000_123);
+        assert_eq!(
+            parsed.attention_reason,
+            Some(TerminalAttentionReason::NeedsInput)
+        );
+    }
+
+    #[test]
+    fn an_idle_activity_omits_the_attention_reason() {
+        let idle = TerminalActivity {
+            state: TerminalActivityState::Idle,
+            attention_reason: None,
+            changed_at: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(idle).unwrap(),
+            json!({ "state": "idle", "changedAt": 7 })
+        );
+    }
+
+    #[test]
+    fn attention_round_trips_with_every_field() {
+        let raw = json!({
+            "payload": {
+                "subscriptionId": "sub-3",
+                "serverId": "srv_1",
+                "terminalId": "term_1",
+                "cwd": "H:/project",
+                "workspaceId": "wks_1",
+                "reason": "finished",
+                "title": "Terminal finished",
+                "body": "Terminal 1",
+                "shouldNotify": true
+            }
+        });
+        let message: TerminalAttentionRequired = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(message.payload.reason, TerminalAttentionReason::Finished);
+        assert_eq!(message.payload.title, "Terminal finished");
+        assert_eq!(message.payload.body, "Terminal 1");
+        assert!(message.payload.should_notify);
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
+    }
+
+    #[test]
+    fn attention_omits_the_optional_routing_fields() {
+        let message = TerminalAttentionRequired {
+            payload: TerminalAttentionPayload {
+                subscription_id: None,
+                server_id: None,
+                terminal_id: "term_1".into(),
+                cwd: "H:/project".into(),
+                workspace_id: None,
+                reason: TerminalAttentionReason::NeedsInput,
+                title: "Terminal needs input".into(),
+                body: "Terminal 1".into(),
+                should_notify: true,
+            },
+        };
+        let value = serde_json::to_value(&message).unwrap();
+        for absent in ["subscriptionId", "serverId", "workspaceId"] {
+            assert!(
+                value["payload"].get(absent).is_none(),
+                "{absent} must be absent"
+            );
+        }
+        assert_eq!(value["payload"]["reason"], json!("needs_input"));
     }
 
     #[test]

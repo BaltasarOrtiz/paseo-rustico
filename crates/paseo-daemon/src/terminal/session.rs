@@ -159,6 +159,8 @@ impl Terminal {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             created_at: Some(self.created_at.clone()),
+            // Activity is modelled on the wire; nothing produces it until the tracker lands.
+            activity: None,
         }
     }
 

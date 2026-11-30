@@ -538,6 +538,8 @@ impl KnownMessage {
         "send_agent_message_response",
         "cancel_agent_request",
         "cancel_agent_response",
+        "agent.rewind.request",
+        "agent.rewind.response",
         "archive_agent_request",
         "agent_archived",
         "delete_agent_request",
@@ -1814,6 +1816,8 @@ mod p52_family_tests {
     #[test]
     fn the_new_families_are_in_the_catalog() {
         for message_type in [
+            "agent.rewind.request",
+            "agent.rewind.response",
             "clear_agent_attention",
             "clear_agent_attention_response",
             "close_items_request",
@@ -1828,6 +1832,36 @@ mod p52_family_tests {
                 "{message_type} is missing from TYPES"
             );
         }
+    }
+
+    #[test]
+    fn the_rewind_messages_round_trip_and_carry_their_id() {
+        let request = json!({
+            "type": "agent.rewind.request",
+            "requestId": "rewind-1",
+            "agentId": "agt_1",
+            "messageId": "user-1",
+            "mode": "conversation"
+        });
+        let message = known(&request);
+        assert_eq!(message.message_type(), "agent.rewind.request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("rewind-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+
+        let response = json!({
+            "type": "agent.rewind.response",
+            "payload": {
+                "requestId": "rewind-1",
+                "agentId": "agt_1",
+                "ok": false,
+                "error": "Rewind mode files is not supported"
+            }
+        });
+        let message = known(&response);
+        assert_eq!(message.message_type(), "agent.rewind.response");
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
     }
 
     #[test]

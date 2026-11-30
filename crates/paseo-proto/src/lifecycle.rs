@@ -234,6 +234,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn agent_rewind_messages_round_trip() {
+        let raw = json!({
+            "requestId": "rewind-1",
+            "agentId": "agt_1",
+            "messageId": "user-1",
+            "mode": "conversation"
+        });
+        let request: AgentRewindRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.message_id, "user-1");
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+
+        let bare: AgentRewindRequest = serde_json::from_value(json!({
+            "requestId": "rewind-2",
+            "agentId": "agt_1",
+            "messageId": "user-1"
+        }))
+        .unwrap();
+        assert_eq!(bare.mode, None);
+
+        let response = AgentRewindResponse {
+            payload: AgentRewindPayload {
+                request_id: "rewind-1".to_string(),
+                agent_id: "agt_1".to_string(),
+                ok: true,
+                error: None,
+            },
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["payload"]["ok"], json!(true));
+        assert_eq!(value["payload"]["error"], json!(null));
+    }
+
+    #[test]
     fn create_agent_request_round_trips_tool_policy() {
         let raw = json!({
             "requestId": "req-1",

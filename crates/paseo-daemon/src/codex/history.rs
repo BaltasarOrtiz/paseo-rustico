@@ -282,15 +282,24 @@ async fn paginated_items(
                 item: row.get("item").cloned().unwrap_or(Value::Null),
             });
         }
-        let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+        let Some(next) = next_cursor(cursor.as_deref(), &page)? else {
             return Ok(items);
         };
-        if cursor.as_deref() == Some(next) {
-            return Err("codex history: the cursor repeated".to_string());
-        }
-        cursor = Some(next.to_string());
+        cursor = Some(next);
     }
     Err("codex history: too many pages".to_string())
+}
+
+/// The cursor of the next page, refusing one that would read the same page forever
+/// (`thread-history.ts:230-236`).
+fn next_cursor(current: Option<&str>, page: &Value) -> Result<Option<String>, String> {
+    let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if current == Some(next) {
+        return Err("codex history: the cursor repeated".to_string());
+    }
+    Ok(Some(next.to_string()))
 }
 
 async fn request(transport: &CodexTransport, method: &str, params: Value) -> Result<Value, String> {
@@ -604,6 +613,97 @@ mod tests {
                 turn_id: None,
             })
         );
+    }
+
+    #[test]
+    fn a_repeated_cursor_is_refused() {
+        assert_eq!(next_cursor(None, &json!({ "data": [] })), Ok(None));
+        assert_eq!(
+            next_cursor(None, &json!({ "nextCursor": "c2" })),
+            Ok(Some("c2".to_string()))
+        );
+        assert_eq!(
+            next_cursor(Some("c2"), &json!({ "nextCursor": "c2" })),
+            Err("codex history: the cursor repeated".to_string())
+        );
+    }
+
+    #[test]
+    fn the_remaining_tool_items_become_their_tool_calls() {
+        let file = json!({
+            "type": "FileChange",
+            "id": "fc-1",
+            "status": "completed",
+            "changes": [{ "path": "src/lib.rs", "diff": "diff" }]
+        });
+        let Some(TimelineItem::ToolCall(call)) = item_to_timeline(&file) else {
+            panic!("a file change");
+        };
+        assert_eq!(call.name, "apply_patch");
+        assert_eq!(call.call_id, "fc-1");
+        assert_eq!(call.status, ToolCallStatus::Completed);
+
+        let mcp = json!({
+            "type": "mcpToolCall",
+            "id": "mcp-1",
+            "server": "paseo",
+            "tool": "list_workspaces",
+            "arguments": {}
+        });
+        let Some(TimelineItem::ToolCall(call)) = item_to_timeline(&mcp) else {
+            panic!("an mcp call");
+        };
+        assert_eq!(call.name, "paseo.list_workspaces");
+        assert_eq!(call.call_id, "mcp-1");
+
+        let search = json!({ "type": "webSearch", "id": "web-1", "query": "rust" });
+        let Some(TimelineItem::ToolCall(call)) = item_to_timeline(&search) else {
+            panic!("a web search");
+        };
+        assert_eq!(call.name, "web_search");
+        assert_eq!(call.call_id, "web-1");
+    }
+
+    #[test]
+    fn timestamps_prefer_the_item_then_the_turn() {
+        assert_eq!(
+            timestamp_of(&json!({ "createdAt": "2026-01-01T00:00:01Z" })).as_deref(),
+            Some("2026-01-01T00:00:01Z")
+        );
+        assert_eq!(
+            timestamp_of(&json!({ "created_at": "2026-01-01T00:00:02Z" })).as_deref(),
+            Some("2026-01-01T00:00:02Z")
+        );
+        assert_eq!(timestamp_of(&json!({ "timestamp": "" })), None);
+        assert_eq!(
+            millis_at(&json!({ "startedAtMs": 1000 }), "startedAtMs").as_deref(),
+            Some("1970-01-01T00:00:01Z")
+        );
+
+        let user = HistoryItem {
+            item: json!({ "type": "userMessage", "content": [] }),
+            turn_id: None,
+            started_at: Some("S".to_string()),
+            completed_at: Some("C".to_string()),
+        };
+        let row = history_row(&user).expect("a user row");
+        assert_eq!(timestamp_for(&user.item, &user, &row), "S");
+        let assistant = HistoryItem {
+            item: json!({ "type": "agentMessage", "text": "x" }),
+            turn_id: None,
+            started_at: Some("S".to_string()),
+            completed_at: Some("C".to_string()),
+        };
+        let row = history_row(&assistant).expect("an assistant row");
+        assert_eq!(timestamp_for(&assistant.item, &assistant, &row), "C");
+        let stamped = HistoryItem {
+            item: json!({ "type": "agentMessage", "text": "x", "timestamp": "T" }),
+            turn_id: None,
+            started_at: Some("S".to_string()),
+            completed_at: Some("C".to_string()),
+        };
+        let row = history_row(&stamped).expect("a stamped row");
+        assert_eq!(timestamp_for(&stamped.item, &stamped, &row), "T");
     }
 
     #[test]

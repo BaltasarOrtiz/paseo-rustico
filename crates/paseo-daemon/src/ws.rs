@@ -25,7 +25,7 @@ use paseo_proto::daemon::{
     BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigPayload,
     GetDaemonConfigRequest, GetDaemonConfigResponse, McpPayload, MetadataGenerationPayload,
-    RelayPayload,
+    RelayPayload, SetDaemonConfigPayload, SetDaemonConfigRequest, SetDaemonConfigResponse,
 };
 use paseo_proto::directory::{
     DirectorySyncMetadata, DirectorySyncMode, DirectorySyncReason, DirectorySyncRequest,
@@ -38,6 +38,7 @@ use paseo_proto::limits::{
 use paseo_proto::project::{ProjectDescriptor, ProjectListRequest, ProjectListResponse};
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, SessionMessage};
+use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
 use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::timeline::{
     AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
@@ -71,6 +72,7 @@ use paseo_proto::WS_PROTOCOL_VERSION;
 use paseo_model::agent::{AgentStatus, AttentionReason, StoredAgent};
 use paseo_model::project::{PersistedProjectKind, Project};
 use paseo_model::workspace::{Workspace, WorkspaceBucket};
+use paseo_store::{DaemonConfig, DaemonConfigPatch};
 
 use crate::state::DaemonState;
 use tokio::sync::broadcast::error::RecvError;
@@ -888,6 +890,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
             Some(daemon_config_response(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::SetDaemonConfigRequest(request)) => {
+            Some(set_daemon_config_response(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::CheckoutStatusRequest(request)) => {
             Some(checkout::status(state, request).await)
         }
@@ -1132,50 +1137,137 @@ async fn daemon_config_response(
     state: &DaemonState,
     request: &GetDaemonConfigRequest,
 ) -> SessionMessage {
-    // The guard is held to the end of the message build and never across an await beyond it.
-    let config = state.config.read().await;
-    let relay = &config.relay;
-    let hostnames = (!config.hostnames.is_empty()).then(|| config.hostnames.clone());
-    let cors = (!config.cors_origins.is_empty()).then(|| CorsPayload {
-        allowed_origins: config.cors_origins.clone(),
-    });
-    let mut providers = serde_json::Map::new();
-    for (provider_id, provider_cfg) in &config.providers {
-        if let Ok(value) = serde_json::to_value(provider_cfg) {
-            providers.insert(provider_id.clone(), value);
-        }
-    }
+    let config = state.config_snapshot().await;
     SessionMessage::Known(KnownMessage::GetDaemonConfigResponse(
         GetDaemonConfigResponse {
             payload: GetDaemonConfigPayload {
                 request_id: request.request_id.clone(),
-                config: DaemonConfigPayload {
-                    relay: RelayPayload {
-                        enabled: relay.enabled,
-                        require_protected_security: relay.require_protected_security,
-                        endpoint: relay.endpoint.clone(),
-                        public_endpoint: relay.public_endpoint.clone(),
-                        use_tls: relay.use_tls,
-                        public_use_tls: relay.public_use_tls,
-                    },
-                    mcp: McpPayload {
-                        enabled: config.mcp.enabled,
-                        inject_into_agents: config.mcp.inject_into_agents,
-                    },
-                    providers,
-                    browser_tools: BrowserToolsPayload { enabled: false },
-                    metadata_generation: MetadataGenerationPayload {
-                        providers: Vec::new(),
-                    },
-                    auto_archive_after_merge: false,
-                    enable_terminal_agent_hooks: false,
-                    append_system_prompt: String::new(),
-                    hostnames,
-                    cors,
-                },
+                config: config_payload(&config),
             },
         },
     ))
+}
+
+/// Projects a stored configuration into the wire shape every config message carries.
+///
+/// `get_daemon_config_response`, `set_daemon_config_response` and the `daemon_config_changed`
+/// broadcast must never disagree, so they all go through this one projection.
+fn config_payload(config: &DaemonConfig) -> DaemonConfigPayload {
+    let mut providers = serde_json::Map::new();
+    for (provider_id, provider_config) in &config.providers {
+        if let Ok(value) = serde_json::to_value(provider_config) {
+            providers.insert(provider_id.clone(), value);
+        }
+    }
+    DaemonConfigPayload {
+        relay: RelayPayload {
+            enabled: config.relay.enabled,
+            require_protected_security: config.relay.require_protected_security,
+            endpoint: config.relay.endpoint.clone(),
+            public_endpoint: config.relay.public_endpoint.clone(),
+            use_tls: config.relay.use_tls,
+            public_use_tls: config.relay.public_use_tls,
+        },
+        mcp: McpPayload {
+            enabled: config.mcp.enabled,
+            inject_into_agents: config.mcp.inject_into_agents,
+        },
+        providers,
+        browser_tools: BrowserToolsPayload { enabled: false },
+        metadata_generation: MetadataGenerationPayload {
+            providers: Vec::new(),
+        },
+        auto_archive_after_merge: false,
+        enable_terminal_agent_hooks: false,
+        append_system_prompt: String::new(),
+        hostnames: (!config.hostnames.is_empty()).then(|| config.hostnames.clone()),
+        cors: (!config.cors_origins.is_empty()).then(|| CorsPayload {
+            allowed_origins: config.cors_origins.clone(),
+        }),
+    }
+}
+
+/// The request type every `set_daemon_config_request` failure echoes.
+const SET_CONFIG_REQUEST_TYPE: &str = "set_daemon_config_request";
+
+/// Applies one `set_daemon_config_request`: validate, merge, persist, swap, announce, answer.
+///
+/// The answer always carries the complete effective configuration. A failure is a generic
+/// `handler_error`, because the response envelope has no error field.
+async fn set_daemon_config_response(
+    state: &DaemonState,
+    request: &SetDaemonConfigRequest,
+) -> SessionMessage {
+    let patch = match serde_json::from_value::<DaemonConfigPatch>(request.config.clone()) {
+        Ok(patch) => patch,
+        Err(error) => return config_patch_failure(&request.request_id, &error.to_string()),
+    };
+    let changed = match commit_config_patch(state, &patch).await {
+        Ok(changed) => changed,
+        Err(message) => return config_patch_failure(&request.request_id, &message),
+    };
+    // Built from the value now in memory, never from the patch or the candidate.
+    let config = config_payload(&state.config_snapshot().await);
+    if changed {
+        announce_config_changed(state, config.clone());
+    }
+    SessionMessage::Known(KnownMessage::SetDaemonConfigResponse(
+        SetDaemonConfigResponse {
+            payload: SetDaemonConfigPayload {
+                request_id: request.request_id.clone(),
+                config,
+            },
+        },
+    ))
+}
+
+/// Merges, persists and swaps one patch, reporting whether the configuration changed.
+///
+/// The write lock is held from the read through the swap, so two patches cannot interleave.
+/// The order is merge, persist, swap: a failed write leaves memory as it was, because nothing
+/// has been swapped yet.
+async fn commit_config_patch(
+    state: &DaemonState,
+    patch: &DaemonConfigPatch,
+) -> Result<bool, String> {
+    let _guard = state.config_write.lock().await;
+    // Read, clone and drop the guard: the write lock alone serializes the transaction, and no
+    // read guard may live longer than the copy it exists for.
+    let current = state.config.read().await.clone();
+    let outcome = patch.apply(&current).map_err(|error| error.to_string())?;
+    if !outcome.changed {
+        return Ok(false);
+    }
+    outcome
+        .config
+        .save(&state.home.config_path())
+        .map_err(|error| error.to_string())?;
+    *state.config.write().await = outcome.config;
+    Ok(true)
+}
+
+/// Tells every socket the effective configuration changed.
+///
+/// It goes on the broadcast feed rather than the caller's socket alone, so a live change reaches
+/// every connection before the correlated response resolves. Nobody connected is fine.
+fn announce_config_changed(state: &DaemonState, config: DaemonConfigPayload) {
+    let _ = state
+        .push_events
+        .send(SessionMessage::Known(KnownMessage::Status(StatusMessage {
+            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged { config }),
+        })));
+}
+
+/// Builds the generic failure a `set_daemon_config_request` reports.
+fn config_patch_failure(request_id: &str, message: &str) -> SessionMessage {
+    SessionMessage::rpc_error(
+        RpcError::new(
+            request_id,
+            codes::HANDLER_ERROR,
+            format!("Request failed: {message}"),
+        )
+        .with_request_type(SET_CONFIG_REQUEST_TYPE),
+    )
 }
 
 /// What a socket asked to be pushed when it sent a subscribing `fetch_agents_request`.
@@ -2056,11 +2148,18 @@ async fn diff_updates(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, derive_workspace_status};
+    use super::{constant_time_eq, derive_workspace_status, dispatch, SocketState};
+
+    use std::sync::Arc;
 
     use paseo_model::agent::StoredAgent;
     use paseo_model::workspace::WorkspaceBucket;
+    use paseo_proto::daemon::{GetDaemonConfigRequest, SetDaemonConfigRequest};
+    use paseo_proto::session::{KnownMessage, SessionMessage};
+    use paseo_store::{DaemonConfig, PaseoHome};
     use serde_json::{json, Value};
+
+    use crate::state::DaemonState;
 
     /// One agent from the fields the bucket rules read.
     fn agent(id: &str, fields: &Value) -> StoredAgent {
@@ -2124,5 +2223,234 @@ mod tests {
         assert_eq!(bucket(&[&idle]), WorkspaceBucket::Done);
         // Nothing contributes, so nothing is named.
         assert_eq!(bucket(&[&hidden]), WorkspaceBucket::Done);
+    }
+
+    /// A daemon state on a scratch home, with no `config.json` written yet.
+    fn scratch_state() -> (std::path::PathBuf, Arc<DaemonState>) {
+        let dir = std::env::temp_dir().join(format!("paseo-ws-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let state = DaemonState::new(
+            PaseoHome::at(dir.clone()),
+            DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+        );
+        (dir, state)
+    }
+
+    fn cleanup(dir: &std::path::Path) {
+        std::fs::remove_dir_all(dir).expect("remove scratch directory");
+    }
+
+    /// Answers one request the way a socket's dispatch does.
+    async fn answer(state: &Arc<DaemonState>, message: SessionMessage) -> Value {
+        let mut subscriptions = SocketState::default();
+        let answer = dispatch(state, &message, "sub-test", &mut subscriptions)
+            .await
+            .expect("every request in these tests is answered");
+        serde_json::to_value(&answer).expect("a serializable answer")
+    }
+
+    fn set_request(patch: Value) -> SessionMessage {
+        SessionMessage::Known(KnownMessage::SetDaemonConfigRequest(
+            SetDaemonConfigRequest {
+                request_id: "set-1".to_string(),
+                config: patch,
+            },
+        ))
+    }
+
+    fn get_request() -> SessionMessage {
+        SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(
+            GetDaemonConfigRequest {
+                request_id: "get-1".to_string(),
+            },
+        ))
+    }
+
+    /// The patch the change tests share: one MCP flag and one provider policy list.
+    fn valid_patch() -> Value {
+        json!({
+            "mcp": { "injectIntoAgents": true },
+            "providers": {
+                "claude": { "paseoTools": { "disabledTools": ["archive_workspace"] } }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_valid_patch_answers_the_full_config_and_persists_it() {
+        let (dir, state) = scratch_state();
+
+        let answer = answer(&state, set_request(valid_patch())).await;
+
+        assert_eq!(answer["type"], json!("set_daemon_config_response"));
+        assert_eq!(answer["payload"]["requestId"], json!("set-1"));
+        let config = &answer["payload"]["config"];
+        assert_eq!(config["mcp"]["injectIntoAgents"], json!(true));
+        assert_eq!(
+            config["providers"]["claude"]["paseoTools"]["disabledTools"],
+            json!(["archive_workspace"])
+        );
+        // The payload is the whole effective config, not the patch and not one section of it.
+        assert_eq!(config["relay"]["enabled"], json!(false));
+        assert_eq!(config["browserTools"]["enabled"], json!(false));
+        assert!(config.get("hostnames").is_none(), "empty hostnames omitted");
+
+        let path = dir.join("config.json");
+        let disk: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("`config.json` was written"),
+        )
+        .expect("`config.json` is JSON");
+        assert_eq!(disk["mcp"]["injectIntoAgents"], json!(true));
+        assert_eq!(
+            disk["providers"]["claude"]["paseoTools"]["disabledTools"],
+            json!(["archive_workspace"])
+        );
+        // A subfield the patch never named is left out, not written as a default.
+        assert!(disk["providers"]["claude"]["paseoTools"]
+            .get("enabled")
+            .is_none());
+        // The file holds exactly the effective config, never the patch.
+        assert_eq!(
+            disk,
+            serde_json::to_value(state.config_snapshot().await).expect("the config serializes")
+        );
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_next_get_daemon_config_reports_the_patched_values() {
+        let (dir, state) = scratch_state();
+        let patched = answer(&state, set_request(valid_patch())).await;
+        assert_eq!(patched["type"], json!("set_daemon_config_response"));
+
+        let answer = answer(&state, get_request()).await;
+
+        assert_eq!(answer["type"], json!("get_daemon_config_response"));
+        assert_eq!(answer["payload"]["requestId"], json!("get-1"));
+        assert_eq!(
+            answer["payload"]["config"]["mcp"]["injectIntoAgents"],
+            json!(true)
+        );
+        assert_eq!(
+            answer["payload"]["config"]["providers"]["claude"]["paseoTools"]["disabledTools"],
+            json!(["archive_workspace"])
+        );
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_patch_is_a_handler_error_and_touches_nothing() {
+        let (dir, state) = scratch_state();
+        let cases = [
+            (
+                json!({ "removeProviders": [""] }),
+                "Request failed: invalid daemon config patch: removeProviders entry 0 must not be blank",
+            ),
+            (
+                json!({ "providers": { "claude": { "paseoTools": { "enabled": null } } } }),
+                "Request failed: invalid daemon config patch: providers.claude.paseoTools.enabled cannot be null",
+            ),
+        ];
+        for (patch, expected) in cases {
+            let answer = answer(&state, set_request(patch)).await;
+            assert_eq!(answer["type"], json!("rpc_error"));
+            assert_eq!(answer["payload"]["code"], json!("handler_error"));
+            assert_eq!(
+                answer["payload"]["requestType"],
+                json!("set_daemon_config_request")
+            );
+            assert_eq!(answer["payload"]["requestId"], json!("set-1"));
+            assert_eq!(answer["payload"]["error"], json!(expected));
+            assert_eq!(state.config_snapshot().await, DaemonConfig::default());
+            assert!(
+                !dir.join("config.json").exists(),
+                "a rejected patch persists nothing"
+            );
+        }
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_save_failure_is_a_handler_error_and_keeps_memory() {
+        let (dir, state) = scratch_state();
+        // A directory where the file belongs makes the atomic rename unable to land.
+        std::fs::create_dir_all(dir.join("config.json")).expect("a directory at the config path");
+
+        let answer = answer(&state, set_request(valid_patch())).await;
+
+        assert_eq!(answer["type"], json!("rpc_error"));
+        assert_eq!(answer["payload"]["code"], json!("handler_error"));
+        assert_eq!(
+            answer["payload"]["requestType"],
+            json!("set_daemon_config_request")
+        );
+        let error = answer["payload"]["error"]
+            .as_str()
+            .expect("an error string");
+        assert!(
+            error.starts_with("Request failed: cannot access "),
+            "{error}"
+        );
+        assert!(error.contains("config.json"), "{error}");
+        // The write happens before the swap, so a failed write leaves memory as it was.
+        assert_eq!(state.config_snapshot().await, DaemonConfig::default());
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_no_op_patch_answers_and_announces_nothing() {
+        let (dir, state) = scratch_state();
+        let mut events = state.push_events.subscribe();
+
+        let answer = answer(
+            &state,
+            set_request(json!({ "mcp": { "injectIntoAgents": false } })),
+        )
+        .await;
+
+        assert_eq!(answer["type"], json!("set_daemon_config_response"));
+        assert_eq!(
+            answer["payload"]["config"]["mcp"]["injectIntoAgents"],
+            json!(false)
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "a patch that changes nothing announces nothing"
+        );
+        assert!(
+            !dir.join("config.json").exists(),
+            "a patch that changes nothing persists nothing"
+        );
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_changed_patch_announces_the_new_config_once() {
+        let (dir, state) = scratch_state();
+        let mut events = state.push_events.subscribe();
+
+        let answer = answer(&state, set_request(valid_patch())).await;
+        assert_eq!(answer["type"], json!("set_daemon_config_response"));
+
+        let event: Value = match events.try_recv() {
+            Ok(message) => serde_json::to_value(&message).expect("a serializable event"),
+            Err(error) => panic!("the change was announced: {error}"),
+        };
+        assert_eq!(event["type"], json!("status"));
+        assert_eq!(event["payload"]["status"], json!("daemon_config_changed"));
+        assert_eq!(event["payload"]["config"], answer["payload"]["config"]);
+        assert_eq!(
+            event["payload"]["config"]["mcp"]["injectIntoAgents"],
+            json!(true)
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "exactly one announcement reaches a socket"
+        );
+        cleanup(&dir);
     }
 }

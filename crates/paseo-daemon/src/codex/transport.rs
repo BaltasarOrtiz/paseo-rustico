@@ -672,7 +672,13 @@ where
     }
     let _ = writer.shutdown().await;
     if let Some(inner) = inner.upgrade() {
-        inner.terminate(TransportError::Closed);
+        // A write that could not reach the child is the child going away, not the daemon's own
+        // close: only `CodexTransport::close` reports `Closed`, which the turn loop reads as a
+        // cancel. `terminate` is first-wins, so a deliberate close keeps its own reason.
+        inner.terminate(TransportError::Exited {
+            code: None,
+            stderr: String::new(),
+        });
     }
 }
 

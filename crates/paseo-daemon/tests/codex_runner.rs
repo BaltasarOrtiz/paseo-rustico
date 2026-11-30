@@ -72,6 +72,7 @@ async fn start_with_history(config: DaemonConfig, history: Option<&str>) -> Fixt
         Some(mode) => std::env::set_var("FAKE_CODEX_HISTORY_MODE", mode),
         None => std::env::remove_var("FAKE_CODEX_HISTORY_MODE"),
     }
+    std::env::remove_var("FAKE_CODEX_EMPTY_FORK");
     let capture = std::env::temp_dir().join(format!(
         "paseo-codex-capture-{}.jsonl",
         uuid::Uuid::new_v4()
@@ -790,4 +791,43 @@ async fn a_files_rewind_is_refused_on_codex() {
         Vec::<Value>::new(),
         "a refused rewind never forks"
     );
+}
+
+#[tokio::test]
+async fn rewinding_to_the_first_message_replaces_the_timeline_with_an_empty_one() {
+    let fixture = start(DaemonConfig::default()).await;
+    // The forked thread of this test legitimately holds no rows.
+    std::env::set_var("FAKE_CODEX_EMPTY_FORK", "1");
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+    let before = fetch_timeline(&mut ws, &agent_id).await;
+    assert_eq!(row_types(&before).len(), 4, "before = {before}");
+
+    let reply = request(
+        &mut ws,
+        json!({
+            "type": "agent.rewind.request",
+            "requestId": "rw",
+            "agentId": agent_id,
+            "messageId": "user-h1",
+            "mode": "conversation"
+        }),
+        "agent.rewind.response",
+    )
+    .await;
+    assert_eq!(reply["payload"]["ok"], true, "reply = {reply}");
+
+    let after = fetch_timeline(&mut ws, &agent_id).await;
+    assert_ne!(
+        after["epoch"], before["epoch"],
+        "the empty reading replaced it"
+    );
+    assert_eq!(row_types(&after), Vec::<String>::new(), "after = {after}");
+
+    // The empty reading is cached: a second fetch must not mint another epoch.
+    let again = fetch_timeline(&mut ws, &agent_id).await;
+    assert_eq!(again["epoch"], after["epoch"]);
 }

@@ -54,12 +54,17 @@ pub async fn snapshot_for(state: &Arc<DaemonState>, agent: &StoredAgent) -> Arc<
         return snapshot;
     }
     let previous = previous.map(|(snapshot, _)| snapshot);
-    let rows = read_rows(state, agent).await;
-    if rows.is_empty() {
-        return previous.unwrap_or_else(|| {
-            Arc::new(TimelineSnapshot::empty(state.timeline_epoch.clone(), CODEX))
-        });
-    }
+    let rows = match read_rows(state, agent).await {
+        Ok(rows) => rows,
+        // A failed read keeps what the daemon already had; an empty thread is a reading too, and
+        // it must replace a longer one (a rewind to the first message leaves no rows).
+        Err(error) => {
+            tracing::warn!(%error, agent_id = %agent.id, "codex history: read failed");
+            return previous.unwrap_or_else(|| {
+                Arc::new(TimelineSnapshot::empty(state.timeline_epoch.clone(), CODEX))
+            });
+        }
+    };
     let epoch = match &previous {
         Some(cached) if extends(&cached.rows, &rows) => cached.epoch.clone(),
         Some(_) => uuid::Uuid::new_v4().to_string(),
@@ -121,35 +126,30 @@ pub(crate) async fn read_thread_items(
     read_items(&session.transport(), &thread_id).await
 }
 
-async fn read_rows(state: &Arc<DaemonState>, agent: &StoredAgent) -> Vec<SourceRow> {
+async fn read_rows(
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+) -> Result<Vec<SourceRow>, String> {
+    // An agent with no thread yet has an empty conversation, which is not a failure.
     let Some(thread_id) = thread_id_of(agent) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let session = match session::acquire(state, agent).await {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::warn!(%error, agent_id = %agent.id, "codex history: no session");
-            return Vec::new();
-        }
-    };
-    match read_items(&session.transport(), &thread_id).await {
-        Ok(items) => items
-            .iter()
-            .zip(1_u64..)
-            .filter_map(|(item, seq)| {
-                let timeline = item_to_timeline(&item.item)?;
-                Some(SourceRow {
-                    seq,
-                    timestamp: timestamp_for(&item.item, item, &timeline),
-                    item: timeline,
-                })
+    let session = session::acquire(state, agent)
+        .await
+        .map_err(|error| error.to_string())?;
+    let items = read_items(&session.transport(), &thread_id).await?;
+    Ok(items
+        .iter()
+        .zip(1_u64..)
+        .filter_map(|(item, seq)| {
+            let timeline = item_to_timeline(&item.item)?;
+            Some(SourceRow {
+                seq,
+                timestamp: timestamp_for(&item.item, item, &timeline),
+                item: timeline,
             })
-            .collect(),
-        Err(error) => {
-            tracing::warn!(error = %error, agent_id = %agent.id, "codex history: read failed");
-            Vec::new()
-        }
-    }
+        })
+        .collect())
 }
 
 /// The thread an agent persists, when its handle belongs to Codex.
@@ -333,7 +333,7 @@ pub fn item_to_timeline(item: &Value) -> Option<TimelineItem> {
 
 /// The `camelCase` name of an item type the app-server may spell in `PascalCase`
 /// (`codex-app-server-agent.ts:1523-1547`).
-fn normalized(item: &Value) -> Value {
+pub(crate) fn normalized(item: &Value) -> Value {
     let Some(raw) = item.get("type").and_then(Value::as_str) else {
         return item.clone();
     };

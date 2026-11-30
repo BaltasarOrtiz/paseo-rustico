@@ -167,17 +167,25 @@ S10. Divergences and gaps (living table, filled as units land). Every entry carr
     | 6 | accepted | The provider `thread.status` from `thread/read` is not written onto the agent record; the record owns its status. |
     | 7 | fixed | Notification rows are dropped per socket on both fetch and live delivery (`e718fe66a`); the capability is opt-in, so a legacy socket never sees one. |
     | 8 | fixed | A `files`/`both` rewind answers `ok: false` with "Rewind mode <mode> is not supported". |
-    | 15 | accepted | The fork params carry the mode preset (`approvalPolicy`, `sandbox`, `approvalsReviewer`) that upstream does not re-send; they are the values the parent thread started with. |
-    | 16 | accepted | Rewind answers the request and lets the one-second timeline poll report the new epoch, instead of pushing `agent.timeline.replacement` inside the handler; watchers already receive it. |
-    | 17 | accepted | Rewind disconnects the child instead of keeping the runtime and switching its thread id; the next turn resumes the forked thread on a fresh child. |
-    | 18 | accepted | Races 9b-9e of S9 stay open: a cancel can still beat an already-queued completion, `turn/start` is not cancellable, the pinned `close` race and an archived turn outliving the cancel wait are pre-existing and each needs a turn-loop redesign rather than a local fix. |
-    | 19 | accepted | The archive call runs on a throwaway app-server (`codex-app-server-agent.ts:8552-8587`), so a failed archive is logged, never returned. |
     | 9 | accepted | A history page larger than the transport line cap fails the read; the limit is not halved like upstream (no typed oversized-reply error here). |
     | 10 | accepted | A Codex history plan item is a completed `plan` tool call (`codex-app-server-agent.ts:1207-1226`), not the `Todo` row the live `turn/plan/updated` path produces. |
     | 11 | accepted | Same-channel duplicate compactions are not dropped by item id; only the two channels pair. Counters are per turn, like upstream's, but upstream also drops a late completion for a stale item id. |
     | 12 | accepted | The Codex reading is cached until a turn settles, a rewind or an archive; the daemon owns the only writer of the thread, so no external change can slip in. |
     | 13 | accepted | Codex history rows are served on fetch and on a new epoch only; they are never replayed row by row through the one-second poll, because the live events already carried them. |
     | 14 | accepted | Claude usage carries the four token/cost fields; `contextWindowMaxTokens` and `contextWindowUsedTokens` need model metadata this daemon does not have. |
+    | 15 | accepted | The fork params carry the mode preset (`approvalPolicy`, `sandbox`, `approvalsReviewer`) that upstream does not re-send; they are the values the parent thread started with. |
+    | 16 | accepted | Rewind answers the request and lets the one-second timeline poll report the new epoch, instead of pushing `agent.timeline.replacement` inside the handler; watchers already receive it. |
+    | 17 | accepted | Rewind disconnects the child instead of keeping the runtime and switching its thread id; the next turn resumes the forked thread on a fresh child. |
+    | 18 | accepted | Races 9b-9e of S9 stay open: a cancel can still beat an already-queued completion, `turn/start` is not cancellable, the pinned `close` race and an archived turn outliving the cancel wait are pre-existing and each needs a turn-loop redesign rather than a local fix. |
+    | 19 | accepted | The archive call runs on a throwaway app-server (`codex-app-server-agent.ts:8552-8587`), so a failed archive is logged, never returned. |
+    | 20 | fixed | A successful empty history read now replaces a longer reading with a new epoch (review blocker): the fork of a rewind to the first message holds no rows, and the client must see that.
+    | 21 | accepted | A Codex fetch is awaited on the socket's own loop, so inbound frames wait for up to the 10 s per-request timeout and the 64-page budget; upstream reads history off the socket path.
+    | 22 | accepted | A failing history read retries on every poll with no backoff and no negative cache; the empty-reading fix removes the endless-stale loop, but a wedged child still costs one acquire per second per watcher.
+    | 23 | accepted | `update_thread_archive(..., archived=false)` has no caller: unarchive is reached only through the resume recovery.
+    | 24 | accepted | The compaction row carries no `turnId`; `TimelineItem::Compaction` has no turn field and clients match rows by `seq`.
+    | 25 | accepted | A client id that never reached the thread fails as "Codex could not find user message <id> in the current thread" instead of the pre-acknowledgement wording; the shipped app hides that case.
+    | 26 | accepted | Test gaps: the fetch gate is proven by a unit test on the filter only, the repeated-cursor guard and the remaining item-kind/timestamp mappings have no unit case, and the new wire messages have no serialization test of their own.
+    | 27 | accepted | `retain_visible` filters after paging, so a page made only of notification rows comes back empty while its cursors still point past them; the client self-heals on the next fetch.
 
 S11. Architecture and build rules: only the five existing crates; no new dependencies; MSRV 1.89;
     `#![forbid(unsafe_code)]`; `clippy::all` + `clippy::pedantic` clean; at most 100 lines per function
@@ -451,6 +459,19 @@ L11 (T7 delivered, commit `446f2a842`): the event loop now drops every notificat
 
 L12 (probe, 14 of 14): `parity-probe-p42-parity.mjs` + `run-p42-probe.ps1` on port 6882 against the real daemon driving `fake-codex`: history rows in order, the legacy read after the mode probe, one compaction row, the notification gate on two sockets, the fork params (thread, `beforeTurnId`, `excludeTurns`, `persistExtendedHistory`, cwd, model and MCP config), the persisted fork, the replaced epoch with fewer rows, the files refusal, the native archive, and a clean shutdown with no surviving child.
 
-L13 (independent review): recorded at closure in the final report and in `guidelines/33`; blockers fixed in one bounded batch, advisories recorded in S10.
+L13 (independent review, one blocker): the review of `7f5ac24f9..446f2a842` reported **1 blocker and 10
+advisories**. The blocker was change-caused: a successful but empty history read was collapsed into the same
+	extit{return what we had} branch as a failed read, so a rewind to the first user message (whose fork holds
+zero items) kept serving the pre-rewind rows and epoch forever and never moved the client. Fixed in the same
+batch: `read_rows` returns `Result`, an empty reading builds its own snapshot (a new epoch when it replaces a
+longer one) and is cached, and only a failed read keeps the previous reading; the end-to-end test
+`rewinding_to_the_first_message_replaces_the_timeline_with_an_empty_one` proves it, including that the empty
+reading is cached. Two advisories were fixed too: the live compaction check normalizes the item type first
+(PascalCase items were dropped from that channel, still one row from `thread/compacted`), and the resume-time
+unarchive tolerates "no archived rollout found". The rest are recorded in S10 #21-#27. Verdicts: protocol
+correctness sound after the blocker, lifecycle sound, security clean (no token in argv, dry archive child, the
+gate cannot be upgraded mid-socket), Claude bytes change only by the two recorded additive usage fields, wire
+compatibility clean. Final state: `fmt` clean, `clippy --workspace --all-targets` 0 warnings,
+`cargo test --workspace --no-fail-fast` 984 passed / 0 failed, probe P4.2 14/14, P4.1 probe still 17/17.
 
 L14 (state at closure): `fmt` clean, `clippy --workspace --all-targets` 0 warnings, `cargo test --workspace --no-fail-fast` green, probe 14/14, nothing pushed.

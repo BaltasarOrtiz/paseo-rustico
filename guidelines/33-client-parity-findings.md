@@ -2623,6 +2623,15 @@ races stay open and are recorded: a cancel can beat an already-queued completion
 cancellable, the pinned `close` race, and an archived turn that outlives the cancel wait can settle
 failed.
 
+The independent review reported **one blocker and ten advisories**. The blocker was change-caused: a
+successful but empty history read was treated like a failed one, so a rewind to the first user message (whose
+fork holds no rows) kept serving the pre-rewind rows and epoch. `read_rows` now returns a `Result`, an empty
+reading gets its own snapshot with a new epoch and is cached, and only a failed read keeps the previous
+reading. Two advisories were fixed with it (the live compaction check normalizes the item type first, and the
+resume-time unarchive tolerates "no archived rollout found"); the rest are recorded in S10 #21-#27. Verdicts:
+protocol correctness sound after the blocker, lifecycle sound, security clean, Claude bytes change only by the
+two recorded usage fields, wire compatibility clean.
+
 #### Probe evidence
 
 `parity-probe-p42-parity.mjs` with `run-p42-probe.ps1` passed **14 of 14** checks on port 6882 against

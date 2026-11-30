@@ -630,7 +630,7 @@ async fn ensure_loaded(
         // A thread archived outside this daemon is restored and resumed, like upstream
         // (`codex-app-server-agent.ts:162-168, 4595-4609`).
         Err(SetupError::Failed(message)) if message.contains("is archived") => {
-            setup_request(
+            match setup_request(
                 &session.transport,
                 "thread/unarchive",
                 json!({ "threadId": thread_id }),
@@ -638,7 +638,14 @@ async fn ensure_loaded(
                 cancelled,
             )
             .await
-            .map_err(|error| error.wrap("Could not unarchive the Codex thread"))?;
+            {
+                // Restoring a thread that holds no archived rollout is what the caller wanted
+                // anyway (`codex-app-server-agent.ts:4602-4604`).
+                Ok(_) => {}
+                Err(SetupError::Failed(message))
+                    if message.contains("no archived rollout found") => {}
+                Err(error) => return Err(error.wrap("Could not unarchive the Codex thread")),
+            }
             setup_request(
                 &session.transport,
                 "thread/resume",
@@ -929,8 +936,14 @@ fn emit_notification(
             }
         }
         "item/completed" => {
-            let compaction =
-                params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction");
+            // The provider may spell the type in PascalCase, so it is normalized first
+            // (`codex-app-server-agent.ts:7229-7234`).
+            let compaction = params
+                .get("item")
+                .map(super::history::normalized)
+                .is_some_and(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("contextCompaction")
+                });
             if compaction {
                 if consume_compaction(buffers, CompactionChannel::Item) {
                     emit(state, agent_id, compaction_row());

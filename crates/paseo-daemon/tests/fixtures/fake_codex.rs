@@ -138,11 +138,13 @@ fn history_items(thread_id: &str) -> Vec<Value> {
         }),
         json!({ "type": "agentMessage", "id": "msg-h1", "text": "first answer" }),
     ];
-    if thread_id == "thread-2" {
-        all[..2].to_vec()
-    } else {
-        all
+    if thread_id != "thread-2" {
+        return all;
     }
+    if std::env::var("FAKE_CODEX_EMPTY_FORK").as_deref() == Ok("1") {
+        return Vec::new();
+    }
+    all[..2].to_vec()
 }
 
 /// Serves a legacy thread whole, or only its mode, the way the app-server does.

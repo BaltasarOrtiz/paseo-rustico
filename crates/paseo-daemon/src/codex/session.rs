@@ -860,6 +860,8 @@ async fn handle_note(
             }
         }
         "turn/started" => {
+            // The provider is running this prompt now, so no rewind may call it unacknowledged.
+            flow.state.acknowledge_client_message(flow.agent_id);
             flow.native_turn_id = turn_id_of(&note.params);
             if flow.phase == CancelPhase::Pending {
                 flow.interrupt(events, pending).await;
@@ -2672,6 +2674,37 @@ mod tests {
         assert_eq!(interrupt["params"]["turnId"], "turn_1");
         // Archiving and deleting give up on the cancel wait and close the child themselves.
         forget(&state, &agent.id);
+        assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_races_the_acknowledgement_interrupts_the_turn() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        let list = expect(&mut server, "thread/loaded/list").await;
+        server.respond(&list, json!({ "data": ["thr_1"] }));
+        let turn = expect(&mut server, "turn/start").await;
+        // The cancel arrives while the acknowledgement is in flight, and the ack lands inside the
+        // grace window: the turn is interrupted, not abandoned.
+        cancel.send(()).expect("cancel");
+        server.respond(&turn, json!({}));
+        server.notify("turn/started", json!({ "turn": { "id": "turn_1" } }));
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        server.respond(&interrupt, json!({}));
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "interrupted" } }),
+        );
         assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
     }
 

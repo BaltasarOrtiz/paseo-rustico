@@ -928,6 +928,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_canceled_turn_keeps_the_archived_record_archived() {
+        let (state, _claude, _scratch) = test_state(DaemonConfig::default());
+        let mut agent = test_agent(None);
+        agent.archived_at = Some("2026-11-30T01:00:00Z".to_string());
+        agent.last_status = AgentStatus::Idle;
+        agent.active_turn = Some(ActiveTurn {
+            turn_id: "turn_1".to_string(),
+            started_at: "2026-11-30T00:00:00Z".to_string(),
+        });
+        state.agents.write().await.push(agent);
+        let mut notices = state.agent_events.subscribe();
+
+        finish_turn(&state, "agt_test", "turn_1", CLAUDE, Outcome::Canceled).await;
+
+        let stored = state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| agent.id == "agt_test")
+            .cloned()
+            .expect("the record stays");
+        assert_eq!(stored.archived_at.as_deref(), Some("2026-11-30T01:00:00Z"));
+        assert_eq!(stored.last_status, AgentStatus::Idle);
+        assert!(
+            !stored.requires_attention,
+            "an archived turn asks for nobody"
+        );
+        assert_eq!(stored.last_error, None);
+        let mut canceled = false;
+        while let Ok(notice) = notices.try_recv() {
+            match notice.event {
+                AgentStreamEvent::TurnCanceled { .. } => canceled = true,
+                AgentStreamEvent::TurnFailed { .. } => {
+                    panic!("an archived turn must not report a failure")
+                }
+                _ => {}
+            }
+        }
+        assert!(canceled, "the turn still settles canceled");
+    }
+
     #[test]
     fn claude_args_omits_allowed_tools_when_policy_absent_or_empty() {
         let absent = claude_args(&test_agent(None), None);

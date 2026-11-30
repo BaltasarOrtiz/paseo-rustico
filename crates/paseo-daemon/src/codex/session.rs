@@ -722,11 +722,12 @@ async fn event_loop(
         let Some(note) = note else {
             continue;
         };
+        // Every notification is routed by the thread it names, not only the turn boundaries
+        // (codex-app-server-agent.ts:6223-6231); one without a thread belongs to this one.
+        if !for_this_thread(&note.params, thread_id) {
+            continue;
+        }
         match note.method.as_str() {
-            // A turn of another thread is not this session's; routing by thread is what upstream
-            // does (codex-app-server-agent.ts:6954-6967, 6987-6997).
-            "turn/started" | "turn/completed" | "thread/compacted"
-                if !for_this_thread(&note.params, thread_id) => {}
             "thread/compacted" => {
                 // The item completion is the other channel for this event; only one row is shown.
                 if consume_compaction(buffers, CompactionChannel::Notification) {
@@ -2248,6 +2249,41 @@ mod tests {
         );
         assert_eq!(second.await.unwrap(), TurnResult::Completed(None));
         assert!(notices.try_recv().is_err(), "the dedupe spans turns");
+    }
+
+    #[tokio::test]
+    async fn a_notification_from_another_thread_is_ignored() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport, events, Some("thr_1"));
+        let (_cancel, handle) = spawn_turn(&state, &agent, Arc::clone(&session), "hello");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "warning",
+            json!({ "threadId": "thr_other", "message": "elsewhere" }),
+        );
+        server.notify("warning", json!({ "threadId": "thr_1", "message": "here" }));
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_1", "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+
+        match next_event(&mut notices).await {
+            AgentStreamEvent::Timeline {
+                item: TimelineItem::Notification { message, .. },
+                ..
+            } => assert_eq!(message, "here"),
+            other => panic!("expected the warning of this thread, got {other:?}"),
+        }
+        assert!(
+            notices.try_recv().is_err(),
+            "the warning of another thread never becomes a row"
+        );
     }
 
     #[tokio::test]

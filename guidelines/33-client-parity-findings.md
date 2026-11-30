@@ -2263,3 +2263,87 @@ Advisories:
 4. The provider family knows only `claude`; another id answers upstream's snapshot-manager text rather than
    pretending the provider exists.
 5. `mcp` is persisted flat in `config.json`; upstream nests the same pair under `daemon.mcp`.
+
+### P6.2 Tool policy, persistence, preapproval and caller defaults (`odd/tasks/client-parity-p62-tool-policy.md`)
+
+Provider `paseoTools` policy and per-agent `toolPolicy.preapproved` are persisted, `/mcp/agents` resolves its
+catalog per request from provider policy (with disabled tools absent and `-32602` on call), Claude receives exact
+`--allowedTools` preapproval and injection gating, and caller identity flows through the tool seam for
+caller-relative defaults. Six commits (T1–T5 plus one review-driven hardening fix) and one real-client probe;
+815 tests green (767 before).
+
+- **Two distinct upstream mechanisms, preserved.** Upstream keeps `providers.<providerId>.paseoTools`
+  (`{ enabled?, disabledTools? }`) and per-agent `agent.config.toolPolicy` (`{ preapproved: McpToolRef[] }`)
+  strictly separate:
+  - `providers.<providerId>.paseoTools` (`paseo-tool-policy.ts:1-29`, `tools/policy.rs`) controls which tools
+    are registered in `/mcp/agents` (`tools/list` and `tools/call`) for agents of that provider and gates
+    whether `"paseo"` MCP config injection runs (`enabled: false` suppresses injection). Exact provider key
+    lookup (no inheritance), `enabled: false` wins over everything except `"speak"` (still absent from this
+    daemon's core catalog), and `disabledTools` hides named tools.
+  - `agent.config.toolPolicy.preapproved` (`agent-types.ts:548-556`, `messages.ts:546-558`,
+    `agent-storage.ts:29-37`) never filters `/mcp/agents`; it solely drives exact Claude `--allowedTools`
+    preapproval and is persisted on `StoredAgent.config.toolPolicy` (omitted from `AgentSnapshot`, matching
+    upstream `messages.ts:946-991`).
+- **Config persistence & projection.** `DaemonConfig` gains top-level `providers: BTreeMap<String, ProviderConfig>`
+  (`ProviderConfig { paseo_tools: Option<ProviderPaseoToolsPolicy> }`), persisted atomically in `config.json`
+  and projected into `get_daemon_config_response` (`ws.rs::daemon_config_response`).
+- **Per-request catalog resolution & fail-closed unknown callers.** `tools::catalog` resolves the caller agent
+  and its provider policy once per request (`TopLevel | Known(Box<StoredAgent>) | Unknown(String)`). For a
+  known caller, `tools/list` omits disabled tools and `tools/call` answers `-32602` (`Unknown tool`), never
+  `isError`. Top-level (caller-less) requests see all 16 core tools (`bootstrap.ts:1687`). An unknown
+  `callerAgentId` fails closed on both `tools/list` (`[]`) and `tools/call` (`-32602`).
+- **Claude preapproval & injection gate.** `runner.rs::mcp_injection_file` skips writing the per-turn config
+  file when `providers.<provider>.paseoTools.enabled == false`. `runner.rs::claude_args` maps
+  `agent.config.tool_policy.preapproved` to `mcp__<server>__<tool>`, deduplicates preserving insertion order,
+  and emits `--allowedTools=<comma-joined>` (`providers/claude/options.ts:96-106`,
+  `@anthropic-ai/claude-agent-sdk/sdk.mjs:169`) only when non-empty. Both `lifecycle::normalize_tool_policy`
+  and `runner::preapproved_mcp_tools` enforce an ASCII `[A-Za-z0-9_.-]` allowlist so neither live requests nor
+  tampered disk records can smuggle commas, wildcards (`*`), parentheses, or whitespace into `--allowedTools`.
+  Without policy, no `--allowedTools` flag is added; the capability token never enters argv, logs, registry, or
+  projections.
+- **Caller-relative defaults.** `CoreCatalog::call` threads `Option<&StoredAgent>` into all four tool families:
+  - `create_workspace` defaults omitted `path`/`projectId` to `caller.cwd`, expands `~/` before checking
+    `Path::is_relative()`, and resolves relative `path` against `caller.cwd`.
+  - `create_agent` defaults omitted `workspaceId` to `caller.workspace_id` (refusing with
+    `"Caller agent <id> has no current workspace"` when absent), inherits `background: true` from a background
+    caller unless explicitly overridden, and stamps `"paseo.parent-agent-id": caller.id` (overriding any
+    caller-supplied value).
+  - `list_agents` defaults omitted/blank `cwd` to `caller.cwd` for agent-scoped calls while top-level calls
+    keep listing across all working directories.
+
+Divergences, all deliberate:
+
+1. `providers` is persisted flat at the top level of `config.json` rather than under `agents.providers`
+   (`persisted-config.ts:372`), matching `mcp`, `relay`, and `listen`. The wire `get_daemon_config_response`
+   emits top-level `providers`, identical to upstream.
+2. `lifecycle::validate` does not require each `toolPolicy.preapproved` `grant.server` to appear in
+   `config.mcpServers` (`agent-manager.ts:6562-6572`), because this daemon has no external `mcpServers` client
+   support yet and injects `"paseo"` directly.
+3. Provider policy is resolved live per MCP request from `state.config.providers` rather than snapshotted in a
+   separate `AgentManager.paseoToolPolicies` map; `DaemonState.config` is immutable per run, so both are
+   equivalent today.
+4. `toolPolicy.preapproved` server/tool identifiers are restricted to ASCII `[A-Za-z0-9_.-]` at ingress and
+   before argv formatting to prevent `--allowedTools` comma/wildcard/rule-syntax smuggling.
+5. Agent-scoped vs top-level schema differences on `create_agent`/`send_agent_prompt` remain as recorded in
+   P6.1 S11 item 13.
+
+#### Probe evidence
+
+`parity-probe-p62-tool-policy.mjs` with `run-p62-probe.ps1` passed 18 of 18 checks (16 client/MCP checks plus
+2 runner cleanup checks) against the real client on a temp repository, dedicated `PASEO_HOME` and
+`CLAUDE_CONFIG_DIR`, with `fake-claude.exe` and all other `CLAUDE*` variables stripped: `get_daemon_config`
+reported `providers.claude.paseoTools.disabledTools`, `AgentSnapshot` omitted `toolPolicy` while the persisted
+agent JSON recorded `config.toolPolicy.preapproved`, agent A received exact deduplicated
+`--allowedTools=mcp__paseo__list_workspaces,mcp__paseo__get_agent_status` with `--mcp-config`, zero wildcards
+and zero token leakage in argv, agent B without `toolPolicy` received no `--allowedTools`, `tools/list` for a
+`claude` caller omitted both disabled tools (14 tools) while calling `archive_agent` returned `-32602` (not
+`isError`), top-level `tools/list` returned all 16 tools, `list_agents` without `cwd`, `create_workspace`
+without `path`/`projectId`, and `create_agent` without `workspaceId` (stamping `paseo.parent-agent-id`) all
+succeeded using caller defaults, no per-turn config file survived, and no `fake-claude` survived after port-PID
+shutdown.
+
+Review: independent read-only review over `9c7ebaeb5..41d578fb0` reported 2 blockers (comma/wildcard/rule-syntax
+injection into `--allowedTools` including tampered disk records; unknown `callerAgentId` failing open on
+`tools/list`) and 3 advisories (`~/` expansion before `is_relative` in `create_workspace`; hardcoded `cwd` in
+`tests/agents.rs`; RAII cleanup in `paseo-store/src/config.rs` tests). All 5 were fixed in `b96ebccaf`, and a
+scoped recheck answered FIXED for both blockers and all 3 advisories with 0 new blockers or advisories.

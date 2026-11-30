@@ -906,6 +906,11 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::ArchiveAgentRequest(request)) => {
             Some(removal::archive(state, request).await)
         }
+        SessionMessage::Known(KnownMessage::AgentRewindRequest(request)) => {
+            Some(SessionMessage::Known(KnownMessage::AgentRewindResponse(
+                Box::new(crate::codex::rewind::response(state, request).await),
+            )))
+        }
         SessionMessage::Known(KnownMessage::DeleteAgentRequest(request)) => {
             Some(removal::delete(state, request).await)
         }
@@ -1587,6 +1592,14 @@ fn retain_visible(entries: &mut Vec<TimelineEntry>, notifications: bool) {
     }
 }
 
+/// What an agent of this provider can do. Codex rewinds its conversation but never its files
+/// (`codex-app-server-agent.ts:291-293`); Claude rewind is not served by this daemon yet.
+fn agent_capabilities(provider: &str) -> AgentCapabilities {
+    let mut capabilities = AgentCapabilities::stored();
+    capabilities.supports_rewind_conversation = provider == providers::CODEX;
+    capabilities
+}
+
 /// The ids callers gave this agent's messages, in the order they were given.
 fn sent_messages(state: &DaemonState, agent_id: &str) -> Vec<crate::state::SentMessage> {
     state
@@ -1692,7 +1705,7 @@ pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
         updated_at: projected_updated_at(agent),
         last_user_message_at: agent.last_user_message_at.clone(),
         status: agent.last_status,
-        capabilities: AgentCapabilities::stored(),
+        capabilities: agent_capabilities(&agent.provider),
         current_mode_id: agent.last_mode_id.clone(),
         // The app's mode control reads this list, so an agent carries the modes its own provider
         // snapshot offers; any other provider is one this daemon cannot drive.

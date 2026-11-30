@@ -713,3 +713,81 @@ async fn archiving_a_codex_agent_archives_its_thread_and_a_later_turn_restores_i
         "the stored thread is reused, never restarted"
     );
 }
+
+#[tokio::test]
+async fn a_conversation_rewind_forks_before_the_target_turn_and_adopts_the_fork() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+    let before = fetch_timeline(&mut ws, &agent_id).await;
+    assert_eq!(row_types(&before).len(), 4, "before = {before}");
+
+    let reply = request(
+        &mut ws,
+        json!({
+            "type": "agent.rewind.request",
+            "requestId": "rw",
+            "agentId": agent_id,
+            "messageId": "user-h1",
+            "mode": "conversation"
+        }),
+        "agent.rewind.response",
+    )
+    .await;
+    assert_eq!(reply["payload"]["ok"], true, "reply = {reply}");
+    assert!(reply["payload"]["error"].is_null());
+
+    let fork = fixture.first("thread_fork");
+    assert_eq!(fork["params"]["threadId"], "thread-1", "fork = {fork}");
+    assert_eq!(fork["params"]["beforeTurnId"], "turn-h1");
+    assert_eq!(fork["params"]["excludeTurns"], true);
+    assert_eq!(fork["params"]["persistExtendedHistory"], true);
+    assert_eq!(fork["params"]["cwd"], fixture.cwd);
+
+    let agent = fetch_agent(&mut ws, &agent_id).await;
+    assert_eq!(
+        agent["persistence"]["sessionId"], "thread-2",
+        "agent = {agent}"
+    );
+    assert_eq!(agent["capabilities"]["supportsRewindConversation"], true);
+
+    let after = fetch_timeline(&mut ws, &agent_id).await;
+    assert_ne!(after["epoch"], before["epoch"], "the timeline was replaced");
+    assert_eq!(row_types(&after), vec!["user_message", "reasoning"]);
+}
+
+#[tokio::test]
+async fn a_files_rewind_is_refused_on_codex() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let reply = request(
+        &mut ws,
+        json!({
+            "type": "agent.rewind.request",
+            "requestId": "rw",
+            "agentId": agent_id,
+            "messageId": "user-h1",
+            "mode": "files"
+        }),
+        "agent.rewind.response",
+    )
+    .await;
+    assert_eq!(reply["payload"]["ok"], false, "reply = {reply}");
+    assert_eq!(
+        reply["payload"]["error"],
+        "Rewind mode files is not supported"
+    );
+    assert_eq!(
+        fixture.events("thread_fork"),
+        Vec::<Value>::new(),
+        "a refused rewind never forks"
+    );
+}

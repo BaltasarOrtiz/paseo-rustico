@@ -9,6 +9,7 @@
 pub mod history;
 pub mod permissions;
 pub mod policy;
+pub mod rewind;
 pub mod session;
 pub mod transport;
 

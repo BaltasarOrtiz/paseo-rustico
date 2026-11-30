@@ -64,9 +64,9 @@ use crate::files::{
 };
 use crate::labels::{WorkspaceLabelListRequest, WorkspaceLabelListResponse};
 use crate::lifecycle::{
-    AgentArchivedMessage, AgentDeletedMessage, ArchiveAgentRequest, CancelAgentRequest,
-    CancelAgentResponse, CreateAgentRequest, DeleteAgentRequest, SendAgentMessageRequest,
-    SendAgentMessageResponse,
+    AgentArchivedMessage, AgentDeletedMessage, AgentRewindRequest, AgentRewindResponse,
+    ArchiveAgentRequest, CancelAgentRequest, CancelAgentResponse, CreateAgentRequest,
+    DeleteAgentRequest, SendAgentMessageRequest, SendAgentMessageResponse,
 };
 use crate::permissions::{
     AgentPermissionRequestMessage, AgentPermissionResolvedMessage, AgentPermissionResponseMessage,
@@ -161,6 +161,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::CancelAgentRequest`].
     #[serde(rename = "cancel_agent_response")]
     CancelAgentResponse(Box<CancelAgentResponse>),
+    /// Rewind an agent's conversation to one of its user messages.
+    #[serde(rename = "agent.rewind.request")]
+    AgentRewindRequest(AgentRewindRequest),
+    /// The answer to [`KnownMessage::AgentRewindRequest`].
+    #[serde(rename = "agent.rewind.response")]
+    AgentRewindResponse(Box<AgentRewindResponse>),
     /// Archive an agent: keep its record and take it out of the directory.
     #[serde(rename = "archive_agent_request")]
     ArchiveAgentRequest(ArchiveAgentRequest),
@@ -853,6 +859,8 @@ impl SessionMessage {
                 KnownMessage::SendAgentMessageResponse(_) => "send_agent_message_response",
                 KnownMessage::CancelAgentRequest(_) => "cancel_agent_request",
                 KnownMessage::CancelAgentResponse(_) => "cancel_agent_response",
+                KnownMessage::AgentRewindRequest(_) => "agent.rewind.request",
+                KnownMessage::AgentRewindResponse(_) => "agent.rewind.response",
                 KnownMessage::ArchiveAgentRequest(_) => "archive_agent_request",
                 KnownMessage::AgentArchived(_) => "agent_archived",
                 KnownMessage::DeleteAgentRequest(_) => "delete_agent_request",
@@ -952,6 +960,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::ArchiveAgentRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::AgentRewindRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::DeleteAgentRequest(request)) => {

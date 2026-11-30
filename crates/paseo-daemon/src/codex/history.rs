@@ -26,14 +26,16 @@ const HISTORY_PAGE_SIZE: u64 = 100;
 /// How many pages one read may follow before the rest is dropped.
 const HISTORY_MAX_PAGES: usize = 64;
 
-/// One item of a thread, with the turn timestamps history rows fall back to.
-struct HistoryItem {
+/// One item of a thread, with the turn it belongs to and the timestamps history rows fall back to.
+pub(crate) struct HistoryItem {
     /// The item object. Its `type` is `PascalCase` or `camelCase`, as the provider sent it.
-    item: Value,
+    pub(crate) item: Value,
+    /// The thread's own id for the turn that holds it.
+    pub(crate) turn_id: Option<String>,
     /// When the turn started, ISO-8601.
-    started_at: Option<String>,
+    pub(crate) started_at: Option<String>,
     /// When the turn ended, ISO-8601.
-    completed_at: Option<String>,
+    pub(crate) completed_at: Option<String>,
 }
 
 /// The conversation of one Codex agent, read from its thread.
@@ -101,6 +103,22 @@ pub fn forget(state: &DaemonState, agent_id: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(agent_id);
+}
+
+/// Every item of the agent's thread, in order, for a caller that needs the turn they belong to.
+///
+/// # Errors
+/// Fails when the thread id is missing, no child can be started, or the read is refused.
+pub(crate) async fn read_thread_items(
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+) -> Result<Vec<HistoryItem>, String> {
+    let thread_id =
+        thread_id_of(agent).ok_or_else(|| "Codex thread is not ready for rewind".to_string())?;
+    let session = session::acquire(state, agent)
+        .await
+        .map_err(|error| error.to_string())?;
+    read_items(&session.transport(), &thread_id).await
 }
 
 async fn read_rows(state: &Arc<DaemonState>, agent: &StoredAgent) -> Vec<SourceRow> {
@@ -184,6 +202,7 @@ async fn legacy_items(
     {
         let started_at = text_at(&turn, "startedAt");
         let completed_at = text_at(&turn, "completedAt");
+        let turn_id = text_at(&turn, "id");
         for item in turn
             .get("items")
             .and_then(Value::as_array)
@@ -192,6 +211,7 @@ async fn legacy_items(
         {
             items.push(HistoryItem {
                 item,
+                turn_id: turn_id.clone(),
                 started_at: started_at.clone(),
                 completed_at: completed_at.clone(),
             });
@@ -226,6 +246,7 @@ async fn paginated_items(
             items.push(HistoryItem {
                 started_at: millis_at(&row, "startedAtMs"),
                 completed_at: millis_at(&row, "completedAtMs"),
+                turn_id: text_at(&row, "turnId"),
                 item: row.get("item").cloned().unwrap_or(Value::Null),
             });
         }

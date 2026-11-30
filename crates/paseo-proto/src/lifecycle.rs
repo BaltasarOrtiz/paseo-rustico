@@ -192,6 +192,42 @@ pub struct AgentDeletedPayload {
     pub request_id: String,
 }
 
+/// `agent.rewind.request`: rewind an agent's conversation to one of its user messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRewindRequest {
+    /// Correlates the answer.
+    pub request_id: String,
+    /// The agent to rewind.
+    pub agent_id: String,
+    /// The user message the conversation returns to.
+    pub message_id: String,
+    /// `conversation`, `files` or `both`; `conversation` when absent.
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// `agent.rewind.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRewindResponse {
+    /// The response body.
+    pub payload: AgentRewindPayload,
+}
+
+/// The body of a rewind answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRewindPayload {
+    /// The request this answers.
+    pub request_id: String,
+    /// The agent that was rewound.
+    pub agent_id: String,
+    /// Whether the conversation moved.
+    pub ok: bool,
+    /// Why it did not, `null` on success.
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

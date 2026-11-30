@@ -51,6 +51,14 @@ fn serve(lines: &mut impl Iterator<Item = String>) {
                 respond(&message, &json!({ "thread": { "id": THREAD_ID } }));
             }
             "thread/read" => handle_thread_read(&message),
+            "thread/fork" => {
+                capture("thread_fork", json!({ "params": params_of(&message) }));
+                thread = Some("thread-2".to_string());
+                respond(
+                    &message,
+                    &json!({ "thread": { "id": "thread-2", "forkedFromId": THREAD_ID } }),
+                );
+            }
             "thread/items/list" => handle_items_list(&message),
             "thread/loaded/list" => {
                 let data: Vec<Value> = thread.iter().map(|id| json!(id)).collect();
@@ -112,9 +120,9 @@ fn params_of(message: &Value) -> Value {
     message.get("params").cloned().unwrap_or(Value::Null)
 }
 
-/// The items of the thread this fake reports, in order.
-fn history_items() -> Vec<Value> {
-    vec![
+/// The items of one thread this fake reports, in order. A forked thread holds the first two.
+fn history_items(thread_id: &str) -> Vec<Value> {
+    let all = vec![
         json!({
             "type": "userMessage",
             "id": "user-h1",
@@ -129,13 +137,22 @@ fn history_items() -> Vec<Value> {
             "aggregatedOutput": "file"
         }),
         json!({ "type": "agentMessage", "id": "msg-h1", "text": "first answer" }),
-    ]
+    ];
+    if thread_id == "thread-2" {
+        all[..2].to_vec()
+    } else {
+        all
+    }
 }
 
 /// Serves a legacy thread whole, or only its mode, the way the app-server does.
 fn handle_thread_read(request: &Value) {
     let params = params_of(request);
     capture("thread_read", json!({ "params": params.clone() }));
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or(THREAD_ID);
     if params.get("includeTurns").and_then(Value::as_bool) == Some(true) {
         respond(
             request,
@@ -143,7 +160,7 @@ fn handle_thread_read(request: &Value) {
                 "id": "turn-h1",
                 "startedAt": "2026-01-02T03:04:05Z",
                 "completedAt": "2026-01-02T03:04:06Z",
-                "items": history_items()
+                "items": history_items(thread_id)
             }] } }),
         );
         return;
@@ -161,7 +178,11 @@ fn handle_thread_read(request: &Value) {
 fn handle_items_list(request: &Value) {
     let params = params_of(request);
     capture("thread_items_list", json!({ "params": params.clone() }));
-    let items = history_items();
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or(THREAD_ID);
+    let items = history_items(thread_id);
     let second = params.get("cursor").and_then(Value::as_str) == Some("page-2");
     let (rows, next) = if second {
         (items[2..].to_vec(), Value::Null)

@@ -315,11 +315,17 @@ fn unregister(state: &DaemonState, agent_id: &str) {
 /// The close wakes any turn still reading the session, and the last handle drops the connection,
 /// which kills the child. A second call finds nothing and does nothing.
 pub fn forget(state: &DaemonState, agent_id: &str) {
+    disconnect(state, agent_id);
+    super::history::forget(state, agent_id);
+}
+
+/// Drops the agent's child but keeps what the daemon knows about its thread, including the last
+/// reading, so the next read can tell whether the thread was replaced.
+pub fn disconnect(state: &DaemonState, agent_id: &str) {
     let session = registry_lock(state).remove(agent_id);
     if let Some(session) = session {
         session.transport.close();
     }
-    super::history::forget(state, agent_id);
 }
 
 /// Archives or restores a thread on a throwaway app-server, the way upstream does
@@ -648,7 +654,7 @@ async fn ensure_loaded(
     }
 }
 
-async fn remember_thread(state: &Arc<DaemonState>, agent_id: &str, thread_id: &str) {
+pub(super) async fn remember_thread(state: &Arc<DaemonState>, agent_id: &str, thread_id: &str) {
     let thread_id = thread_id.trim();
     if thread_id.is_empty() {
         return;

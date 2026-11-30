@@ -14,6 +14,14 @@ fn fake_claude() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))
 }
 
+/// A path where no claude binary exists, so the entry is unavailable.
+fn missing_claude() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "paseo-it-claude-missing-{}",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
 /// A path where no codex binary exists, so the entry is unavailable and nothing is probed.
 fn missing_codex() -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -151,6 +159,21 @@ async fn codex_is_unavailable_when_the_binary_is_missing() {
             .as_str()
             .is_some_and(|error| !error.is_empty()),
         "codex = {codex}"
+    );
+}
+
+#[tokio::test]
+async fn claude_is_unavailable_when_the_binary_is_missing() {
+    let (_harness, payload) = snapshot(missing_claude()).await;
+
+    let claude = &payload["entries"][0];
+    assert_eq!(claude["provider"], "claude");
+    assert_eq!(claude["status"], "unavailable");
+    assert!(
+        claude["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "claude = {claude}"
     );
 }
 

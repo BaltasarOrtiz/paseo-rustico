@@ -192,12 +192,13 @@ pub struct DaemonState {
     /// One child serves every turn of one agent; a session whose child went away is dropped and
     /// replaced on the next turn.
     pub codex_sessions: Mutex<HashMap<String, crate::codex::session::SharedSession>>,
-    /// Codex's pending permission questions, by permission id.
+    /// Codex's pending permission questions, by agent id and permission id.
     ///
-    /// Kept apart from `permissions` on purpose: that registry answers through Claude Code's stdin,
-    /// and neither provider may answer the other's request.
+    /// The agent is part of the key because the permission id is derived from the child's own item
+    /// id, which two agents can repeat. Kept apart from `permissions` on purpose: that registry
+    /// answers through Claude Code's stdin, and neither provider may answer the other's request.
     pub codex_permissions:
-        Mutex<HashMap<String, crate::codex::permissions::PendingCodexPermission>>,
+        Mutex<HashMap<(String, String), crate::codex::permissions::PendingCodexPermission>>,
     /// Projections already built from a transcript, so paging one does not re-read the file.
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only

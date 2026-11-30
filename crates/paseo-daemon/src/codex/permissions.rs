@@ -57,6 +57,9 @@ pub enum PendingKind {
 pub struct PendingCodexPermission {
     /// The agent that asks.
     pub agent_id: String,
+    /// The provider that asks, recorded at request time so a resolution keeps its provider even
+    /// after the agent record is gone.
+    pub provider: String,
     /// The child's numeric JSON-RPC id, which is what `serverRequest/resolved` names.
     pub request_id: u64,
     /// How the answer is written.
@@ -67,7 +70,8 @@ pub struct PendingCodexPermission {
 
 fn registry(
     state: &DaemonState,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, PendingCodexPermission>> {
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<(String, String), PendingCodexPermission>>
+{
     state
         .codex_permissions
         .lock()
@@ -132,11 +136,13 @@ async fn ask(
     kind: PendingKind,
 ) -> Result<Value, String> {
     let id = permission.id.clone();
+    let provider = permission.provider.clone();
     let (decide, decided) = oneshot::channel();
     registry(state).insert(
-        id,
+        (agent_id.to_string(), id),
         PendingCodexPermission {
             agent_id: agent_id.to_string(),
+            provider,
             request_id,
             kind,
             decide,
@@ -516,18 +522,8 @@ pub async fn resolve(
     agent_id: Option<&str>,
     response: &PermissionResponse,
 ) -> bool {
-    let entry = {
-        let mut pending = registry(state);
-        let Some(entry) = pending.get(permission_id) else {
-            return false;
-        };
-        if agent_id.is_some_and(|agent| agent != entry.agent_id) {
-            return false;
-        }
-        let Some(entry) = pending.remove(permission_id) else {
-            return false;
-        };
-        entry
+    let Some(entry) = take_pending(state, permission_id, agent_id) else {
+        return false;
     };
     let result = match &entry.kind {
         PendingKind::Tool => tool_decision(response),
@@ -537,29 +533,63 @@ pub async fn resolve(
         PendingKind::Elicitation => elicitation_decision(response),
     };
     let _ = entry.decide.send(result);
-    crate::permissions::settle_request(state, &entry.agent_id, permission_id, response).await;
+    crate::permissions::settle_request(
+        state,
+        &entry.agent_id,
+        permission_id,
+        &entry.provider,
+        response,
+    )
+    .await;
     true
 }
 
-/// Clears the agent's pending requests because its turn is over.
+/// Takes the pending request for `permission_id` when it belongs to `agent_id`.
+///
+/// The permission id comes from the child's own item id, which two agents can repeat, so the agent
+/// is part of the key and a foreign agent's answer finds nothing. Without an agent the request is
+/// taken only when exactly one agent holds that id.
+fn take_pending(
+    state: &DaemonState,
+    permission_id: &str,
+    agent_id: Option<&str>,
+) -> Option<PendingCodexPermission> {
+    let mut pending = registry(state);
+    let key = if let Some(agent) = agent_id {
+        (agent.to_string(), permission_id.to_string())
+    } else {
+        let mut matches = pending
+            .keys()
+            .filter(|(_, id)| id == permission_id)
+            .cloned();
+        let key = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        key
+    };
+    pending.remove(&key)
+}
+
+/// Clears the agent's pending requests because its turn is over or its record is going away.
 ///
 /// The child is answered with a refusal so it stops waiting, but the app sees no resolution: it
 /// never answered, and upstream clears these without one too.
-pub async fn cancel_all(state: &Arc<DaemonState>, agent_id: &str) {
-    let taken: Vec<(String, PendingCodexPermission)> = {
+pub async fn clear_agent(state: &Arc<DaemonState>, agent_id: &str) {
+    let taken: Vec<((String, String), PendingCodexPermission)> = {
         let mut pending = registry(state);
-        let ids: Vec<String> = pending
-            .iter()
-            .filter(|(_, entry)| entry.agent_id == agent_id)
-            .map(|(id, _)| id.clone())
+        let keys: Vec<(String, String)> = pending
+            .keys()
+            .filter(|(agent, _)| agent == agent_id)
+            .cloned()
             .collect();
-        ids.iter()
-            .filter_map(|id| pending.remove(id).map(|entry| (id.clone(), entry)))
+        keys.iter()
+            .filter_map(|key| pending.remove(key).map(|entry| (key.clone(), entry)))
             .collect()
     };
-    for (id, entry) in taken {
+    for ((agent, id), entry) in taken {
         let _ = entry.decide.send(withdrawal(&entry.kind));
-        crate::permissions::forget_pending(state, agent_id, &id).await;
+        crate::permissions::forget_pending(state, &agent, &id).await;
     }
 }
 
@@ -586,10 +616,10 @@ pub async fn resolve_server_request(
     let named = params.get("requestId").and_then(Value::as_u64);
     let elicitations: Vec<(String, u64)> = registry(state)
         .iter()
-        .filter(|(_, entry)| {
-            entry.agent_id == agent_id && matches!(entry.kind, PendingKind::Elicitation)
+        .filter(|((agent, _), entry)| {
+            agent == agent_id && matches!(entry.kind, PendingKind::Elicitation)
         })
-        .map(|(id, entry)| (id.clone(), entry.request_id))
+        .map(|((_, id), entry)| (id.clone(), entry.request_id))
         .collect();
     let target = match named {
         Some(named) => elicitations
@@ -727,6 +757,25 @@ mod tests {
         .expect("codex agent")
     }
 
+    async fn child_for(
+        state: &std::sync::Arc<DaemonState>,
+        agent_id: &str,
+    ) -> (CodexTransport, Child) {
+        let (client, mut child) = Child::start();
+        let (read, write) = tokio::io::split(client);
+        let (transport, _events) = CodexTransport::start(read, write, TransportConfig::default());
+        let handshaking = transport.clone();
+        let handshake = tokio::spawn(async move { handshaking.handshake().await });
+        let init = child.next().await;
+        assert_eq!(init["method"], "initialize");
+        child.send(&json!({ "id": init["id"], "result": {} }));
+        let initialized = child.next().await;
+        assert_eq!(initialized["method"], "initialized");
+        handshake.await.expect("handshake task").expect("handshake");
+        install(&transport, state, agent_id);
+        (transport, child)
+    }
+
     async fn fixture() -> (
         std::sync::Arc<DaemonState>,
         StoredAgent,
@@ -748,18 +797,7 @@ mod tests {
         );
         let agent = codex_agent();
         state.agents.write().await.push(agent.clone());
-        let (client, mut child) = Child::start();
-        let (read, write) = tokio::io::split(client);
-        let (transport, _events) = CodexTransport::start(read, write, TransportConfig::default());
-        let handshaking = transport.clone();
-        let handshake = tokio::spawn(async move { handshaking.handshake().await });
-        let init = child.next().await;
-        assert_eq!(init["method"], "initialize");
-        child.send(&json!({ "id": init["id"], "result": {} }));
-        let initialized = child.next().await;
-        assert_eq!(initialized["method"], "initialized");
-        handshake.await.expect("handshake task").expect("handshake");
-        install(&transport, &state, &agent.id);
+        let (transport, child) = child_for(&state, &agent.id).await;
         (state, agent, scratch, transport, child)
     }
 
@@ -1101,7 +1139,7 @@ mod tests {
             .codex_permissions
             .lock()
             .unwrap()
-            .contains_key(&first.id));
+            .contains_key(&(agent.id.clone(), first.id.clone())));
 
         // The one that was not named is still the app's to answer.
         answer(&state, &agent.id, &first.id, allow()).await;
@@ -1192,7 +1230,7 @@ mod tests {
                 .codex_permissions
                 .lock()
                 .unwrap()
-                .get("permission-apr_2")
+                .get(&(agent.id.clone(), "permission-apr_2".to_string()))
                 .map(|entry| entry.agent_id.clone()),
             Some(agent.id.clone())
         );
@@ -1259,5 +1297,66 @@ mod tests {
             elicitation_decision(&deny()),
             json!({ "action": "decline", "content": null, "_meta": null })
         );
+    }
+
+    #[tokio::test]
+    async fn two_agents_with_the_same_item_id_each_answer_their_own_request() {
+        let (state, agent, _scratch, _transport, mut first_child) = fixture().await;
+        let second_agent = "agt_other";
+        let (_second_transport, mut second_child) = child_for(&state, second_agent).await;
+        let mut notices = state.agent_events.subscribe();
+
+        first_child.ask(4, COMMAND, &command_params());
+        let first = asked(&mut notices).await;
+        second_child.ask(4, COMMAND, &command_params());
+        let second = asked(&mut notices).await;
+        assert_eq!(first.id, second.id, "both children name the same item id");
+        assert_eq!(
+            state.codex_permissions.lock().unwrap().len(),
+            2,
+            "one agent's question must not overwrite the other's"
+        );
+
+        answer(&state, &agent.id, &first.id, allow()).await;
+        assert_eq!(
+            first_child.next().await["result"],
+            json!({ "decision": "accept" })
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), second_child.requests.recv())
+                .await
+                .is_err(),
+            "the other agent's question is still pending"
+        );
+
+        answer(&state, second_agent, &second.id, allow()).await;
+        assert_eq!(
+            second_child.next().await["result"],
+            json!({ "decision": "accept" })
+        );
+        assert!(state.codex_permissions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resolution_keeps_the_codex_provider_after_the_record_is_gone() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        let request = asked(&mut notices).await;
+        state
+            .agents
+            .write()
+            .await
+            .retain(|stored| stored.id != agent.id);
+
+        answer(&state, &agent.id, &request.id, allow()).await;
+        assert_eq!(
+            child.next().await["result"],
+            json!({ "decision": "accept" })
+        );
+        // `answered` requires the codex provider, which the pending entry kept.
+        let (id, resolution) = answered(&mut notices).await;
+        assert_eq!(id, request.id);
+        assert_eq!(resolution, allow());
     }
 }

@@ -232,8 +232,19 @@ fn registered(state: &DaemonState, agent_id: &str) -> Option<SharedSession> {
     registry_lock(state).get(agent_id).cloned()
 }
 
-fn forget(state: &DaemonState, agent_id: &str) {
+fn unregister(state: &DaemonState, agent_id: &str) {
     registry_lock(state).remove(agent_id);
+}
+
+/// Drops the agent's child: closes its transport and removes its registry entry.
+///
+/// The close wakes any turn still reading the session, and the last handle drops the connection,
+/// which kills the child. A second call finds nothing and does nothing.
+pub fn forget(state: &DaemonState, agent_id: &str) {
+    let session = registry_lock(state).remove(agent_id);
+    if let Some(session) = session {
+        session.transport.close();
+    }
 }
 
 /// Returns the agent's live child, starting one when there is none.
@@ -248,7 +259,7 @@ pub async fn acquire(
         if !existing.is_closed() {
             return Ok(existing);
         }
-        forget(state, &agent.id);
+        unregister(state, &agent.id);
     }
     let created = create(state, agent).await?;
     registry_lock(state).insert(agent.id.clone(), Arc::clone(&created));
@@ -315,7 +326,7 @@ pub async fn run_turn(
     let closed = guard.transport.is_closed();
     drop(guard);
     if closed {
-        forget(state, &agent.id);
+        unregister(state, &agent.id);
     }
     result
 }
@@ -445,7 +456,7 @@ async fn event_loop(
     let close = transport.closed();
     tokio::pin!(close);
     loop {
-        tokio::select! {
+        let note = tokio::select! {
             // A notification already queued must be read before a close is believed: a child that
             // exited right after `turn/completed` completed the turn, not failed it.
             biased;
@@ -459,44 +470,46 @@ async fn event_loop(
                         Interrupt::Failed(error) => tracing::warn!(%error, "codex interrupt failed"),
                     }
                 }
+                None
             }
-            reason = &mut close => return TurnResult::Failed(exit_message(&reason)),
-            note = events.recv() => {
-                let Some(note) = note else {
-                    return TurnResult::Failed("Codex app-server stopped".to_string());
-                };
-                match note.method.as_str() {
-                    "turn/started" => {
-                        native_turn_id = turn_id_of(&note.params);
-                        if cancel_pending && !interrupt_sent {
-                            if let Some(turn_id) = native_turn_id.as_deref() {
-                                match interrupt(&transport, thread_id, turn_id).await {
-                                    Interrupt::Accepted => interrupt_sent = true,
-                                    Interrupt::AlreadyIdle => return TurnResult::Canceled,
-                                    Interrupt::Failed(error) => {
-                                        tracing::warn!(%error, "codex interrupt failed");
-                                    }
-                                }
+            note = events.recv() => note,
+            reason = &mut close => match events.try_recv() {
+                // Everything the child wrote before it went away still belongs to this turn.
+                Ok(note) => Some(note),
+                Err(_) => return TurnResult::Failed(exit_message(&reason)),
+            },
+        };
+        // `None` means the cancel step ran, or the sender is gone, which only happens once the
+        // transport is closed, so the next step fails the turn.
+        let Some(note) = note else {
+            continue;
+        };
+        match note.method.as_str() {
+            "turn/started" => {
+                native_turn_id = turn_id_of(&note.params);
+                if cancel_pending && !interrupt_sent {
+                    if let Some(turn_id) = native_turn_id.as_deref() {
+                        match interrupt(&transport, thread_id, turn_id).await {
+                            Interrupt::Accepted => interrupt_sent = true,
+                            Interrupt::AlreadyIdle => return TurnResult::Canceled,
+                            Interrupt::Failed(error) => {
+                                tracing::warn!(%error, "codex interrupt failed");
                             }
                         }
                     }
-                    "turn/completed" => return settle_turn(&note.params, usage),
-                    "serverRequest/resolved" => {
-                        crate::codex::permissions::resolve_server_request(
-                            state,
-                            agent_id,
-                            &note.params,
-                        )
-                        .await;
-                    }
-                    "thread/tokenUsage/updated" => {
-                        if let Some(parsed) = usage_from(&note.params) {
-                            usage = Some(parsed);
-                        }
-                    }
-                    _ => emit_notification(state, agent_id, &note),
                 }
             }
+            "turn/completed" => return settle_turn(&note.params, usage),
+            "serverRequest/resolved" => {
+                crate::codex::permissions::resolve_server_request(state, agent_id, &note.params)
+                    .await;
+            }
+            "thread/tokenUsage/updated" => {
+                if let Some(parsed) = usage_from(&note.params) {
+                    usage = Some(parsed);
+                }
+            }
+            _ => emit_notification(state, agent_id, &note),
         }
     }
 }
@@ -813,6 +826,8 @@ mod tests {
     use std::time::Duration;
 
     use paseo_model::agent::{AgentStatus, McpToolKind, McpToolRef, ToolPolicy};
+    use paseo_proto::lifecycle::DeleteAgentRequest;
+    use paseo_proto::session::{KnownMessage, SessionMessage};
     use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
     use tokio::sync::{broadcast, mpsc};
@@ -844,11 +859,16 @@ mod tests {
             let write = tokio::spawn(async move {
                 let mut writer = write_half;
                 while let Some(line) = outbound_rx.recv().await {
+                    if line.is_empty() {
+                        break;
+                    }
                     if writer.write_all(line.as_bytes()).await.is_err() {
                         break;
                     }
                     let _ = writer.flush().await;
                 }
+                // Closing the write half is what the client sees as the child's stdout ending.
+                let _ = writer.shutdown().await;
             });
             (
                 client,
@@ -888,6 +908,14 @@ mod tests {
         #[allow(clippy::needless_pass_by_value)]
         fn notify(&self, method: &str, params: Value) {
             self.send(json!({ "method": method, "params": params }));
+        }
+
+        /// Writes everything already queued, then closes the child's stdout.
+        async fn close_stdout(&mut self) {
+            self.outbound
+                .send(String::new())
+                .expect("fake server close");
+            let _ = (&mut self.write).await;
         }
 
         async fn shutdown(mut self) {
@@ -1653,5 +1681,98 @@ mod tests {
                 .is_none(),
             "a closed session must be dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn a_completed_turn_survives_the_child_exiting_right_after_it() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport, events, Some("thr_1"));
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), Arc::clone(&session));
+        let (cancel, handle) = spawn_turn(&state, &agent, session, "hello");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify("turn/started", json!({ "turn": { "id": "turn_1" } }));
+        // The turn is held inside the interrupt request while the child completes and goes away,
+        // so the completion is queued before the close is observed.
+        cancel.send(()).expect("cancel");
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        server.close_stdout().await;
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    fn delete_request(agent_id: &str, request_id: &str) -> DeleteAgentRequest {
+        DeleteAgentRequest {
+            request_id: request_id.to_string(),
+            agent_id: agent_id.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_an_agent_closes_its_child_and_forgets_the_session() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let probe = transport.clone();
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), shared(transport, events, Some("thr_1")));
+        let (decide, decided) = oneshot::channel();
+        state.codex_permissions.lock().unwrap().insert(
+            (agent.id.clone(), "permission-apr_2".to_string()),
+            crate::codex::permissions::PendingCodexPermission {
+                agent_id: agent.id.clone(),
+                provider: CODEX.to_string(),
+                request_id: 4,
+                kind: crate::codex::permissions::PendingKind::Tool,
+                decide,
+            },
+        );
+
+        let reply = crate::removal::delete(&state, &delete_request(&agent.id, "del-1")).await;
+        assert!(matches!(
+            reply,
+            SessionMessage::Known(KnownMessage::AgentDeleted(_))
+        ));
+        assert!(
+            state
+                .codex_sessions
+                .lock()
+                .unwrap()
+                .get(&agent.id)
+                .is_none(),
+            "the deleted agent's child must not stay registered"
+        );
+        assert!(probe.is_closed(), "the child's transport must be closed");
+        assert_eq!(
+            decided.await.expect("the child is answered"),
+            json!({ "decision": "cancel" })
+        );
+        assert!(
+            state.codex_permissions.lock().unwrap().is_empty(),
+            "the deleted agent's pending questions must go"
+        );
+
+        // A second delete finds nothing and is refused, never a panic or a second notice.
+        let again = crate::removal::delete(&state, &delete_request(&agent.id, "del-2")).await;
+        assert!(matches!(
+            again,
+            SessionMessage::Known(KnownMessage::RpcError(_))
+        ));
     }
 }

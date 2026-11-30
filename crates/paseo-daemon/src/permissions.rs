@@ -131,8 +131,9 @@ fn plan_actions() -> Vec<PermissionAction> {
 
 /// The provider of the agent that owns a permission.
 ///
-/// Every route in this module is Claude Code's stdio control channel, so an agent that vanished
-/// between the request and the lookup falls back to Claude's id.
+/// Used when a request is built and, for Claude, when it is resolved. Codex keeps the provider on
+/// its own pending entry, so a Codex resolution stays right even after the agent record is gone.
+/// An agent that vanished before its request was built falls back to Claude's id.
 async fn provider_of(state: &DaemonState, agent_id: &str) -> String {
     state
         .agents
@@ -487,9 +488,9 @@ pub(crate) async fn settle_request(
     state: &Arc<DaemonState>,
     agent_id: &str,
     permission_id: &str,
+    provider: &str,
     resolution: &PermissionResponse,
 ) {
-    let provider = provider_of(state, agent_id).await;
     forget_pending(state, agent_id, permission_id).await;
 
     announce(
@@ -508,7 +509,7 @@ pub(crate) async fn settle_request(
     let _ = state.agent_events.send(AgentNotice {
         agent_id: agent_id.to_string(),
         event: AgentStreamEvent::PermissionResolved {
-            provider,
+            provider: provider.to_string(),
             request_id: permission_id.to_string(),
             resolution: resolution.clone(),
         },
@@ -591,8 +592,16 @@ pub async fn resolve(
         Taken::Unknown => return false,
     };
 
+    let provider = provider_of(state, &pending.agent_id).await;
     let _ = pending.decide.send(decision);
-    settle_request(state, &pending.agent_id, permission_id, &response).await;
+    settle_request(
+        state,
+        &pending.agent_id,
+        permission_id,
+        &provider,
+        &response,
+    )
+    .await;
     true
 }
 
@@ -621,7 +630,7 @@ fn pending_ids(state: &DaemonState, agent_id: &str, cli_request_id: Option<&str>
 ///
 /// Codex requests are cleared from their own registry, silently: the app never answered them.
 pub async fn cancel_all(state: &Arc<DaemonState>, agent_id: &str) {
-    crate::codex::permissions::cancel_all(state, agent_id).await;
+    crate::codex::permissions::clear_agent(state, agent_id).await;
     for id in pending_ids(state, agent_id, None) {
         resolve(state, &id, Some(agent_id), withdrawn()).await;
     }

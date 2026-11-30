@@ -120,6 +120,11 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
 pub async fn delete(state: &Arc<DaemonState>, request: &DeleteAgentRequest) -> SessionMessage {
     let agent_id = request.agent_id.as_str();
     cancel_turn(state, agent_id).await;
+    // The child and its pending questions belong to the agent, so they go with it: a session left
+    // registered would keep the child and its pipes alive until the daemon exits, and a question
+    // left pending would outlive the record that asked it.
+    crate::codex::session::forget(state, agent_id);
+    crate::codex::permissions::clear_agent(state, agent_id).await;
     if !discard_agent(state, agent_id).await {
         // A mistyped id is refused rather than answered with a silent success.
         return not_found(&request.request_id, agent_id, DELETE_REQUEST);

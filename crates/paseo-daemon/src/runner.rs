@@ -390,16 +390,21 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// `paseoTools` policy (`runtime-mcp-config.ts:45`, `agent-manager.ts:6634-6647`). Only
 /// `paseoTools.enabled == Some(false)` suppresses injection; individual `disabledTools` still
 /// inject the server and are filtered per request on `/mcp/agents`.
-fn mcp_injection_file(
+async fn mcp_injection_file(
     state: &DaemonState,
     agent: &StoredAgent,
 ) -> std::io::Result<Option<InjectedMcpConfig>> {
-    let policy =
-        crate::tools::policy::resolve_paseo_tool_policy(&agent.provider, &state.config.providers);
-    if !(state.config.mcp.enabled
-        && state.config.mcp.inject_into_agents
-        && crate::tools::policy::is_paseo_tool_policy_enabled(policy))
-    {
+    // Read the live config per turn, copy the two gate decisions, and drop the guard before
+    // touching the filesystem: a live patch must reach the next turn without a restart.
+    let inject = {
+        let config = state.config.read().await;
+        let policy =
+            crate::tools::policy::resolve_paseo_tool_policy(&agent.provider, &config.providers);
+        config.mcp.enabled
+            && config.mcp.inject_into_agents
+            && crate::tools::policy::is_paseo_tool_policy_enabled(policy)
+    };
+    if !inject {
         return Ok(None);
     }
     let agent_id = agent.id.as_str();
@@ -478,7 +483,7 @@ async fn drive(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Outcome {
     // Held for the rest of the turn: dropping it is what removes the file, on every return below.
-    let mcp_config = match mcp_injection_file(state, agent) {
+    let mcp_config = match mcp_injection_file(state, agent).await {
         Ok(config) => config,
         Err(error) => {
             return Outcome::Failed(format!("could not write the MCP configuration: {error}"))
@@ -873,8 +878,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mcp_injection_file_skips_when_provider_paseo_tools_disabled() {
+    #[tokio::test]
+    async fn mcp_injection_file_skips_when_provider_paseo_tools_disabled() {
         let mut providers = BTreeMap::new();
         providers.insert(
             CLAUDE.to_string(),
@@ -896,7 +901,9 @@ mod tests {
         let (state, claude_dir, _scratch) = test_state(config);
         let agent = test_agent(None);
 
-        let injected = mcp_injection_file(&state, &agent).expect("injection check succeeds");
+        let injected = mcp_injection_file(&state, &agent)
+            .await
+            .expect("injection check succeeds");
         assert!(
             injected.is_none(),
             "enabled=false must suppress MCP injection"
@@ -907,8 +914,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mcp_injection_file_still_writes_config_when_only_disabled_tools_set() {
+    #[tokio::test]
+    async fn mcp_injection_file_still_writes_config_when_only_disabled_tools_set() {
         let mut providers = BTreeMap::new();
         providers.insert(
             CLAUDE.to_string(),
@@ -931,6 +938,7 @@ mod tests {
         let agent = test_agent(None);
 
         let injected = mcp_injection_file(&state, &agent)
+            .await
             .expect("injection succeeds")
             .expect("disabledTools alone must not suppress MCP server injection");
         let path = injected.path.clone();

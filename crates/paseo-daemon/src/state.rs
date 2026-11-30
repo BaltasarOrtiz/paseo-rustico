@@ -127,7 +127,11 @@ pub struct DaemonState {
     /// Where state lives.
     pub home: PaseoHome,
     /// Effective configuration.
-    pub config: DaemonConfig,
+    ///
+    /// Read it per action, never once at startup: a live patch swaps this value and the next
+    /// turn or request must observe it. Writers hold [`Self::config_write`] from the candidate
+    /// merge through the swap.
+    pub config: RwLock<DaemonConfig>,
     /// Daemon identity.
     pub server_id: String,
     /// The bound listen target, as advertised to clients.
@@ -155,6 +159,8 @@ pub struct DaemonState {
     pub agent_write: tokio::sync::Mutex<()>,
     /// Serializes every change to the workspace registry.
     pub workspace_write: tokio::sync::Mutex<()>,
+    /// Serializes a configuration patch, from the candidate merge through the memory swap.
+    pub config_write: tokio::sync::Mutex<()>,
     /// Serializes a worktree create or archive, which choose paths and branches from what is on disk.
     pub worktree_write: tokio::sync::Mutex<()>,
     /// Serializes the git writes of `checkout_write`: a commit, a branch switch and a discard all
@@ -207,7 +213,7 @@ impl DaemonState {
         });
         Arc::new(Self {
             home,
-            config,
+            config: RwLock::new(config),
             server_id,
             listen,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -221,6 +227,7 @@ impl DaemonState {
             permissions: Mutex::new(HashMap::new()),
             agent_write: tokio::sync::Mutex::new(()),
             workspace_write: tokio::sync::Mutex::new(()),
+            config_write: tokio::sync::Mutex::new(()),
             worktree_write: tokio::sync::Mutex::new(()),
             git_write: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
@@ -241,12 +248,20 @@ impl DaemonState {
     ///
     /// Every claim here is a promise: a client gates on it once and stops checking. Claim only
     /// what is implemented.
-    pub fn server_info(&self) -> ServerInfo {
+    pub async fn server_info(&self) -> ServerInfo {
+        // Read, copy the two fields this payload answers, drop: no guard crosses an await.
+        let (desktop_managed, require_protected_security) = {
+            let config = self.config.read().await;
+            (
+                config.desktop_managed,
+                config.relay.require_protected_security,
+            )
+        };
         let mut info = ServerInfo::base(self.server_id.clone());
         info.hostname = hostname();
         info.version = Some(self.version.clone());
         info.listen = Some(self.listen.clone());
-        info.desktop_managed = Some(self.config.desktop_managed);
+        info.desktop_managed = Some(desktop_managed);
         info.capabilities = Some(ServerCapabilities {
             voice: Some(VoiceCapabilities {
                 dictation: false,
@@ -274,12 +289,14 @@ impl DaemonState {
         features.claim("directorySync");
         // Both `project.icon.get` (with the automatic fallback) and `project.icon.set` are served.
         features.claim("projectCustomIcon");
-        features.claim_if(
-            "relayProtectedSecurity",
-            self.config.relay.require_protected_security,
-        );
+        features.claim_if("relayProtectedSecurity", require_protected_security);
         info.features = Some(features);
         info
+    }
+
+    /// Answers a copy of the effective configuration for callers that need the whole value.
+    pub async fn config_snapshot(&self) -> DaemonConfig {
+        self.config.read().await.clone()
     }
 
     /// Remembers the id a caller gave a message, so the projection can put it back on the user row.
@@ -368,7 +385,73 @@ fn hostname() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use paseo_store::{McpConfig, ProviderConfig, ProviderPaseoToolsPolicy, RelayConfig};
+
     use super::*;
+
+    #[tokio::test]
+    async fn readers_observe_a_config_written_under_the_write_lock() {
+        let dir = std::env::temp_dir().join(format!("paseo-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let state = DaemonState::new(
+            PaseoHome::at(dir.clone()),
+            DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+        );
+
+        let before = state.server_info().await;
+        assert_eq!(before.desktop_managed, Some(false));
+        assert!(!state.config_snapshot().await.desktop_managed);
+        assert!(!before
+            .features
+            .as_ref()
+            .expect("features")
+            .has("relayProtectedSecurity"));
+
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            "claude".to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(false),
+                    disabled_tools: Some(vec!["archive_workspace".to_string()]),
+                }),
+            },
+        );
+        let replacement = DaemonConfig {
+            desktop_managed: true,
+            relay: RelayConfig {
+                require_protected_security: true,
+                ..RelayConfig::default()
+            },
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            providers,
+            ..DaemonConfig::default()
+        };
+
+        // The one writer: a patch handler will take this same lock, then swap the value.
+        {
+            let _guard = state.config_write.lock().await;
+            *state.config.write().await = replacement.clone();
+        }
+
+        assert_eq!(state.config_snapshot().await, replacement);
+        let after = state.server_info().await;
+        assert_eq!(after.desktop_managed, Some(true));
+        assert!(after
+            .features
+            .as_ref()
+            .expect("features")
+            .has("relayProtectedSecurity"));
+
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+    }
 
     fn sent(text: &str, id: &str) -> SentMessage {
         SentMessage {

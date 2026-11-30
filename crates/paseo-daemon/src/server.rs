@@ -78,6 +78,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     load_agents(&state).await;
     let _poller = spawn_agent_poller(state.clone());
 
+    let desktop_managed = state.config.read().await.desktop_managed;
     let record = PidRecord {
         pid: std::process::id(),
         listen: bound.clone(),
@@ -85,7 +86,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         hostname: std::env::var("COMPUTERNAME").ok(),
         version: Some(state.version.clone()),
         started_at: Some(state.started_at.clone()),
-        desktop_managed: state.config.desktop_managed,
+        desktop_managed,
     };
     record.write(&state.home.pid_path())?;
 
@@ -384,7 +385,7 @@ async fn status(State(state): State<Arc<DaemonState>>, headers: HeaderMap) -> Re
     }
     // The tagged payload, not the bare struct: the status tag belongs to the enum and must
     // appear exactly once.
-    let payload = StatusPayload::ServerInfo(Box::new(state.server_info()));
+    let payload = StatusPayload::ServerInfo(Box::new(state.server_info().await));
     Json(serde_json::to_value(payload).unwrap_or_else(
         |_| serde_json::json!({ "status": "server_info", "serverId": state.server_id }),
     ))

@@ -138,7 +138,7 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         "socket accepted"
     );
 
-    let info = state.server_info();
+    let info = state.server_info().await;
     if !send(&mut socket, &SessionMessage::server_info(info).into()).await {
         return;
     }
@@ -886,7 +886,7 @@ async fn dispatch(
             Some(daemon_status_response(state, request))
         }
         SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
-            Some(daemon_config_response(state, request))
+            Some(daemon_config_response(state, request).await)
         }
         SessionMessage::Known(KnownMessage::CheckoutStatusRequest(request)) => {
             Some(checkout::status(state, request).await)
@@ -1128,8 +1128,12 @@ fn daemon_status_response(state: &DaemonState, request: &DaemonGetStatusRequest)
 }
 
 /// Builds the effective configuration for one `get_daemon_config_request`.
-fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest) -> SessionMessage {
-    let config = &state.config;
+async fn daemon_config_response(
+    state: &DaemonState,
+    request: &GetDaemonConfigRequest,
+) -> SessionMessage {
+    // The guard is held to the end of the message build and never across an await beyond it.
+    let config = state.config.read().await;
     let relay = &config.relay;
     let hostnames = (!config.hostnames.is_empty()).then(|| config.hostnames.clone());
     let cors = (!config.cors_origins.is_empty()).then(|| CorsPayload {

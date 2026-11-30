@@ -142,7 +142,8 @@ pub async fn serve(
     query_caller_agent_id: Option<&str>,
     body: &[u8],
 ) -> Reply {
-    if !state.config.mcp.enabled {
+    let mcp_enabled = state.config.read().await.mcp.enabled;
+    if !mcp_enabled {
         return status_reply(
             StatusCode::NOT_FOUND,
             &json!({"error": "Agent MCP endpoint disabled"}),

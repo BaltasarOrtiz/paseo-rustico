@@ -71,9 +71,12 @@ pub async fn catalog(state: &Arc<DaemonState>, caller_agent_id: Option<&str>) ->
             }
         }
     };
-    let policy = caller.agent().and_then(|agent| {
-        policy::resolve_paseo_tool_policy(&agent.provider, &state.config.providers).cloned()
-    });
+    let policy = {
+        let config = state.config.read().await;
+        caller.agent().and_then(|agent| {
+            policy::resolve_paseo_tool_policy(&agent.provider, &config.providers).cloned()
+        })
+    };
     CoreCatalog {
         state: Arc::clone(state),
         caller,

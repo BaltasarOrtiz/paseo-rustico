@@ -12,7 +12,7 @@ use std::time::Duration;
 use paseo_store::{DaemonConfig, McpConfig, ProviderConfig, ProviderPaseoToolsPolicy};
 use serde_json::{json, Value};
 
-use common::{handshake, Harness, Ws};
+use common::{handshake, handshake_owned, Harness, Ws};
 
 #[tokio::test]
 async fn daemon_config_reports_the_effective_defaults() {
@@ -360,6 +360,49 @@ async fn an_invalid_patch_is_a_handler_error_and_leaves_the_config_alone() {
         got["payload"]["config"], accepted["payload"]["config"],
         "memory keeps the last accepted configuration"
     );
+}
+
+/// An owned socket filters pushes by event name, so the change must travel under upstream's
+/// `status.daemon_config_changed` name and carry the id of the subscription that named it.
+#[tokio::test]
+async fn an_owned_socket_hears_the_change_under_its_status_event_name() {
+    let harness = Harness::start().await;
+    let mut patcher = harness.connect().await;
+    handshake(&mut patcher).await;
+
+    let mut watcher = harness.connect().await;
+    handshake_owned(&mut watcher).await;
+    watcher
+        .send(json!({
+            "type": "session",
+            "message": {
+                "type": "session.events.set_subscription.request",
+                "requestId": "events-1",
+                "events": ["status.daemon_config_changed"]
+            }
+        }))
+        .await;
+    let subscribed = watcher.next_json().await["message"].clone();
+    assert_eq!(
+        subscribed["type"],
+        json!("session.events.set_subscription.response")
+    );
+    let subscription_id = subscribed["payload"]["subscriptionId"]
+        .as_str()
+        .expect("the host names an owned subscription")
+        .to_string();
+
+    patcher
+        .send(set_request("cfg-owned", &example_patch()))
+        .await;
+    let answered = answer(&mut patcher).await;
+    let expected = answered["payload"]["config"].clone();
+
+    let pushed = watcher.next_json().await["message"].clone();
+    assert_eq!(pushed["type"], json!("status"));
+    assert_eq!(pushed["payload"]["status"], json!("daemon_config_changed"));
+    assert_eq!(pushed["payload"]["subscriptionId"], json!(subscription_id));
+    assert_eq!(pushed["payload"]["config"], expected);
 }
 
 #[tokio::test]

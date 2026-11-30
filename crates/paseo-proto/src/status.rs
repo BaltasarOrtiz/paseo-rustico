@@ -59,6 +59,9 @@ pub struct EmptyPayload {}
 pub struct DaemonConfigChanged {
     /// The complete effective configuration.
     pub config: DaemonConfigPayload,
+    /// The owned subscription this copy was tagged for; absent on a legacy socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
 }
 
 /// Emitted when one plugin's settings changed.
@@ -214,7 +217,10 @@ mod tests {
         });
         let config: DaemonConfigPayload = serde_json::from_value(config_json.clone()).unwrap();
         let message = SessionMessage::Known(KnownMessage::Status(StatusMessage {
-            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged { config }),
+            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged {
+                config,
+                subscription_id: None,
+            }),
         }));
         let value = serde_json::to_value(&message).unwrap();
         assert_eq!(value["type"], json!("status"));

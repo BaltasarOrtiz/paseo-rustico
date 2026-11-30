@@ -384,12 +384,27 @@ fn pushed_to(subscriptions: &SocketState, message: SessionMessage) -> Vec<Sessio
     if !subscriptions.owned {
         return vec![message];
     }
+    let name = event_name(&message);
     subscriptions
         .event_subscriptions
         .iter()
-        .filter(|(_, wanted)| wanted.contains(message.message_type()))
+        .filter(|(_, wanted)| wanted.contains(name))
         .map(|(id, _)| tagged(&message, id))
         .collect()
+}
+
+/// The name a client subscribes to for one broadcast event.
+///
+/// A status push is named after its payload, the way the client spells it
+/// (`status.daemon_config_changed`), not after the envelope tag every status shares.
+fn event_name(message: &SessionMessage) -> &str {
+    match message {
+        SessionMessage::Known(KnownMessage::Status(status)) => match &status.payload {
+            StatusPayload::DaemonConfigChanged(_) => "status.daemon_config_changed",
+            _ => message.message_type(),
+        },
+        _ => message.message_type(),
+    }
 }
 
 /// A copy of a broadcast addressed to one owned subscription.
@@ -405,6 +420,11 @@ fn tagged(message: &SessionMessage, id: &str) -> SessionMessage {
         }
         SessionMessage::Known(KnownMessage::AgentPermissionResolved(found)) => {
             found.payload.subscription_id = id;
+        }
+        SessionMessage::Known(KnownMessage::Status(status)) => {
+            if let StatusPayload::DaemonConfigChanged(changed) = &mut status.payload {
+                changed.subscription_id = id;
+            }
         }
         _ => {}
     }
@@ -1202,12 +1222,12 @@ async fn set_daemon_config_response(
         Ok(patch) => patch,
         Err(error) => return config_patch_failure(&request.request_id, &error.to_string()),
     };
-    let changed = match commit_config_patch(state, &patch).await {
-        Ok(changed) => changed,
+    // Built inside the write lock from the value this patch committed, so a later patch that
+    // commits meanwhile cannot leak into this answer or this announcement.
+    let (config, changed) = match commit_config_patch(state, &patch).await {
+        Ok(committed) => committed,
         Err(message) => return config_patch_failure(&request.request_id, &message),
     };
-    // Built from the value now in memory, never from the patch or the candidate.
-    let config = config_payload(&state.config_snapshot().await);
     if changed {
         announce_config_changed(state, config.clone());
     }
@@ -1229,21 +1249,22 @@ async fn set_daemon_config_response(
 async fn commit_config_patch(
     state: &DaemonState,
     patch: &DaemonConfigPatch,
-) -> Result<bool, String> {
+) -> Result<(DaemonConfigPayload, bool), String> {
     let _guard = state.config_write.lock().await;
     // Read, clone and drop the guard: the write lock alone serializes the transaction, and no
     // read guard may live longer than the copy it exists for.
     let current = state.config.read().await.clone();
     let outcome = patch.apply(&current).map_err(|error| error.to_string())?;
     if !outcome.changed {
-        return Ok(false);
+        return Ok((config_payload(&current), false));
     }
     outcome
         .config
         .save(&state.home.config_path())
         .map_err(|error| error.to_string())?;
+    let committed = config_payload(&outcome.config);
     *state.config.write().await = outcome.config;
-    Ok(true)
+    Ok((committed, true))
 }
 
 /// Tells every socket the effective configuration changed.
@@ -1254,7 +1275,10 @@ fn announce_config_changed(state: &DaemonState, config: DaemonConfigPayload) {
     let _ = state
         .push_events
         .send(SessionMessage::Known(KnownMessage::Status(StatusMessage {
-            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged { config }),
+            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged {
+                config,
+                subscription_id: None,
+            }),
         })));
 }
 
@@ -2148,7 +2172,9 @@ async fn diff_updates(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, derive_workspace_status, dispatch, SocketState};
+    use super::{
+        config_payload, constant_time_eq, derive_workspace_status, dispatch, pushed_to, SocketState,
+    };
 
     use std::sync::Arc;
 
@@ -2156,6 +2182,7 @@ mod tests {
     use paseo_model::workspace::WorkspaceBucket;
     use paseo_proto::daemon::{GetDaemonConfigRequest, SetDaemonConfigRequest};
     use paseo_proto::session::{KnownMessage, SessionMessage};
+    use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
     use paseo_store::{DaemonConfig, PaseoHome};
     use serde_json::{json, Value};
 
@@ -2452,5 +2479,50 @@ mod tests {
             "exactly one announcement reaches a socket"
         );
         cleanup(&dir);
+    }
+
+    #[test]
+    fn an_owned_socket_hears_the_change_under_its_status_event_name() {
+        let message = SessionMessage::Known(KnownMessage::Status(StatusMessage {
+            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged {
+                config: config_payload(&DaemonConfig::default()),
+                subscription_id: None,
+            }),
+        }));
+
+        let mut interested = SocketState {
+            owned: true,
+            ..SocketState::default()
+        };
+        interested.event_subscriptions.insert(
+            "owned:1".to_string(),
+            std::iter::once("status.daemon_config_changed".to_string()).collect(),
+        );
+        let delivered = pushed_to(&interested, message.clone());
+        assert_eq!(delivered.len(), 1, "the subscribed event is delivered");
+        let event = serde_json::to_value(&delivered[0]).expect("a serializable event");
+        assert_eq!(event["payload"]["status"], json!("daemon_config_changed"));
+        assert_eq!(event["payload"]["subscriptionId"], json!("owned:1"));
+        assert_eq!(event["payload"]["config"]["mcp"]["enabled"], json!(false));
+
+        let mut other = SocketState {
+            owned: true,
+            ..SocketState::default()
+        };
+        other.event_subscriptions.insert(
+            "owned:2".to_string(),
+            std::iter::once("agent_attention_required".to_string()).collect(),
+        );
+        assert!(
+            pushed_to(&other, message.clone()).is_empty(),
+            "an owned socket hears only what it named"
+        );
+
+        let legacy = SocketState::default();
+        assert_eq!(
+            pushed_to(&legacy, message).len(),
+            1,
+            "a legacy socket hears everything"
+        );
     }
 }

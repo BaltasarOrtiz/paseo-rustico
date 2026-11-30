@@ -250,3 +250,20 @@ pub async fn handshake(ws: &mut Ws) {
     let frame = ws.next_json().await;
     assert_eq!(frame["message"]["payload"]["status"], "server_info");
 }
+
+/// A hello that enters owned-subscription mode, where a socket hears only the events it named.
+pub fn owned_hello() -> Value {
+    json!({
+        "type": "hello",
+        "clientId": "it-owned",
+        "clientType": "cli",
+        "protocolVersion": 1,
+        "capabilities": { "owned_subscriptions": true }
+    })
+}
+
+pub async fn handshake_owned(ws: &mut Ws) {
+    ws.send(owned_hello()).await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["payload"]["status"], "server_info");
+}

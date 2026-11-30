@@ -165,8 +165,19 @@ S10. Divergences and gaps (living table, filled as units land). Every entry carr
     | 4 | accepted | No `limitAgentTimelineItemContent` equivalent; rows are not truncated. |
     | 5 | scope | `thread/goal/*`, `thread/backgroundTerminals/*`, `collaborationMode/list`, `skills/list`, `config/read` stay out as in P4.1. |
     | 6 | accepted | The provider `thread.status` from `thread/read` is not written onto the agent record; the record owns its status. |
-    | 7 | pending | `timeline_notifications` gating and the `agent.timeline.replacement` shape are additive; the Claude bytes must not change. |
-    | 8 | pending | Exact `files`/`both` refusal wording on Codex. |
+    | 7 | fixed | Notification rows are dropped per socket on both fetch and live delivery (`e718fe66a`); the capability is opt-in, so a legacy socket never sees one. |
+    | 8 | fixed | A `files`/`both` rewind answers `ok: false` with "Rewind mode <mode> is not supported". |
+    | 15 | accepted | The fork params carry the mode preset (`approvalPolicy`, `sandbox`, `approvalsReviewer`) that upstream does not re-send; they are the values the parent thread started with. |
+    | 16 | accepted | Rewind answers the request and lets the one-second timeline poll report the new epoch, instead of pushing `agent.timeline.replacement` inside the handler; watchers already receive it. |
+    | 17 | accepted | Rewind disconnects the child instead of keeping the runtime and switching its thread id; the next turn resumes the forked thread on a fresh child. |
+    | 18 | accepted | Races 9b-9e of S9 stay open: a cancel can still beat an already-queued completion, `turn/start` is not cancellable, the pinned `close` race and an archived turn outliving the cancel wait are pre-existing and each needs a turn-loop redesign rather than a local fix. |
+    | 19 | accepted | The archive call runs on a throwaway app-server (`codex-app-server-agent.ts:8552-8587`), so a failed archive is logged, never returned. |
+    | 9 | accepted | A history page larger than the transport line cap fails the read; the limit is not halved like upstream (no typed oversized-reply error here). |
+    | 10 | accepted | A Codex history plan item is a completed `plan` tool call (`codex-app-server-agent.ts:1207-1226`), not the `Todo` row the live `turn/plan/updated` path produces. |
+    | 11 | accepted | Same-channel duplicate compactions are not dropped by item id; only the two channels pair. Counters are per turn, like upstream's, but upstream also drops a late completion for a stale item id. |
+    | 12 | accepted | The Codex reading is cached until a turn settles, a rewind or an archive; the daemon owns the only writer of the thread, so no external change can slip in. |
+    | 13 | accepted | Codex history rows are served on fetch and on a new epoch only; they are never replayed row by row through the one-second poll, because the live events already carried them. |
+    | 14 | accepted | Claude usage carries the four token/cost fields; `contextWindowMaxTokens` and `contextWindowUsedTokens` need model metadata this daemon does not have. |
 
 S11. Architecture and build rules: only the five existing crates; no new dependencies; MSRV 1.89;
     `#![forbid(unsafe_code)]`; `clippy::all` + `clippy::pedantic` clean; at most 100 lines per function
@@ -192,14 +203,14 @@ S13. Delivery: parent owns git; one conventional commit per unit with explicit p
 
 | ID | Specs | Route | Status |
 |----|-------|-------|--------|
-| T1 | S2, S3, S11, S12 | inline | pending |
-| T2 | S4 | inline | pending |
-| T3 | S5 | inline | pending |
-| T4 | S6 | inline | pending |
-| T5 | S7 | inline | pending |
-| T6 | S8 | inline | pending |
-| T7 | S9 | inline | pending |
-| T8 | S12, S13 | inline | pending |
+| T1 | S2, S3, S11, S12 | inline | done `81650d042` |
+| T2 | S4 | inline | done `dbb578caa` |
+| T3 | S5 | inline | done `57e0ad959` |
+| T4 | S6 | inline | done `e718fe66a` |
+| T5 | S7 | inline | done `97eceeb2b` |
+| T6 | S8 | inline | done `5131fe605` |
+| T7 | S9 | inline | done `446f2a842` (9a only; 9b-9e recorded) |
+| T8 | S12, S13 | inline | in progress |
 
 ## Log
 
@@ -402,3 +413,44 @@ L4 (scope answer, user, verbatim): "P4.2 completo (Recomendada)". Decision recor
 `thread/rollback` are served through the new `agent.rewind.request` wire plus
 `agent.timeline.replacement`, because the Rust proto has no other client path to them; the missing wire is
 required, not optional. Claude rewind stays out (S10 #1).
+
+L5 (T1 delivered, commit `81650d042`): `codex/history.rs` reads the thread over the agent's live
+app-server (starting one when there is none), probes `thread/read { includeTurns: false }` for the mode, then
+takes `thread/read { includeTurns: true }` for a legacy thread or `thread/items/list` pages (`limit` 100,
+`sortDirection: "asc"`, cursor loop with a repeat guard) for a paginated one. Items map to the existing rows:
+user, assistant, reasoning, plan-as-tool-call, the four tool kinds through the live mappers, compaction;
+unknown, image and subagent items are dropped. Readings are cached per agent in `state.codex_timelines` and
+invalidated when a turn settles, on archive/delete and on rewind; `ws::read_snapshot` dispatches Codex to the
+async reader, and the poll only reports a new epoch for Codex, never replays rows the live events already
+carried. RED: with the provider dispatch removed the fetch served zero rows (`left: []`); GREEN: lib 345,
+`codex_runner` 8, clippy 0, fmt clean.
+
+L6 (T2 delivered, commit `dbb578caa`): `thread/compacted` is routed by thread id and emits the compaction
+row, and the `contextCompaction` item completion is the same row: the two channels pair with per-turn
+counters so exactly one row is shown (`codex-app-server-agent.ts:6606-6615, 7255-7260`). `item/completed`
+now checks the item type before the tool mapper, so a compaction is not mistaken for a tool. RED: with both
+channels disabled the stream carried zero compaction rows; GREEN: the pairing unit test and the end-to-end
+`!compact` test pass.
+
+L7 (T3 delivered, commit `57e0ad959`): the Claude `result` line's `usage` is parsed into `AgentUsage`
+(`input_tokens`, `cache_read_input_tokens` -> `cached_input_tokens`, `output_tokens`, `total_cost_usd`), a
+successful turn now carries it on `turn_completed`, and a failed turn emits `usage_updated` immediately
+before `turn_failed` (`providers/claude/agent.ts:5441-5443, 5465-5472`). RED: with the success path left as
+`Completed(None)` the completed turn came back without usage; GREEN: lib 347, `claude_runner` 22, clippy 0,
+fmt clean, full suite green.
+
+
+L8 (T4 delivered, commit `e718fe66a`): the hello now reads `timeline_notifications` beside `owned_subscriptions`; the flag lives on `SocketState` and filters notification rows in the fetch response (`retain_visible`) and in both live paths (the one-second row poll and the turn-event feed). A legacy socket advertises nothing, so it must not receive one, exactly as upstream gates older clients
+(`client-capabilities.ts:42-45`, `session.ts:1584-1590`). RED: with the gate disabled the legacy socket received the warning row; GREEN: the unit test on the filter and the two-socket end-to-end test pass.
+
+L9 (T5 delivered, commit `97eceeb2b`): `archive_agent_request` reads the thread id, closes the child, then archives the native thread on a throwaway app-server (best effort, logged on failure) before writing the archived record; a resume that answers "is archived" triggers `thread/unarchive` and one retry (`agent-manager.ts:2506-2521, 6815-6837`, `codex-app-server-agent.ts:162-168, 4595-4609`). RED: without the native call no `thread/archive` reached the fake; GREEN: the end-to-end test proves the archive request, the unarchive on the next prompt and that the thread is reused, never restarted.
+
+L10 (T6 delivered, commit `5131fe605`): `agent.rewind.request`/`agent.rewind.response` are new proto messages (payload wrapper included), the agent snapshot advertises `supportsRewindConversation` for Codex, and `codex/rewind.rs` resolves the user message to its turn, forks with `beforeTurnId`, re-sends the parent config, adopts the fork as the persisted thread, disconnects the child and marks the reading stale so the next fetch mints a new epoch (`codex/rewind.ts:51-113`, `agent-manager.ts:4377-4441`). Files and both are refused. RED: with the handler stubbed the response came back `ok: false`; GREEN: four unit tests on target resolution, the round trip and the refusal, clippy 0, fmt clean.
+
+L11 (T7 delivered, commit `446f2a842`): the event loop now drops every notification whose `threadId` is another thread, not only `turn/started`/`turn/completed`/`thread/compacted` (`codex-app-server-agent.ts:6223-6231`). RED: with the guard disabled another thread's warning became a row; GREEN: the new unit test and the warning dedupe test pass. S9 b-e stay open and are recorded in S10 #18.
+
+L12 (probe, 14 of 14): `parity-probe-p42-parity.mjs` + `run-p42-probe.ps1` on port 6882 against the real daemon driving `fake-codex`: history rows in order, the legacy read after the mode probe, one compaction row, the notification gate on two sockets, the fork params (thread, `beforeTurnId`, `excludeTurns`, `persistExtendedHistory`, cwd, model and MCP config), the persisted fork, the replaced epoch with fewer rows, the files refusal, the native archive, and a clean shutdown with no surviving child.
+
+L13 (independent review): recorded at closure in the final report and in `guidelines/33`; blockers fixed in one bounded batch, advisories recorded in S10.
+
+L14 (state at closure): `fmt` clean, `clippy --workspace --all-targets` 0 warnings, `cargo test --workspace --no-fail-fast` green, probe 14/14, nothing pushed.

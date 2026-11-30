@@ -2571,3 +2571,64 @@ queue, the missing permission timeline rows, and the empty-displayName/descripti
 
 
 
+
+
+### P4.2 - Provider parity: Codex history, rewind and the recorded gates
+
+Twelve commits close the remaining provider parity of the Rust daemon (`7f5ac24f9..446f2a842`);
+nothing is pushed. Upstream citations are under
+`packages/server/src/server/agent/providers/`, where `codex-app-server-agent.ts` lives.
+
+- **Codex history.** `codex/history.rs` reads the agent's thread over its app-server child (starting one
+  when there is none): `thread/read { includeTurns: false }` is only the mode probe, a legacy thread
+  arrives whole with `includeTurns: true`, and a paginated one is walked with
+  `thread/items/list { limit: 100, sortDirection: "asc" }` following `nextCursor` with a repeat guard
+  (`thread-history.ts:89-236`). Items map onto the rows this daemon already serves - user and assistant
+  messages with their provider ids, reasoning from summary or content, plan items as a completed `plan`
+  tool call (`codex-app-server-agent.ts:1207-1226`), the four tool kinds through the live mappers, and
+  `contextCompaction` as a completed compaction. Image and subagent items are dropped. Readings are
+  cached per agent and invalidated when a turn settles, on archive/delete and on rewind; the live
+  events still carry the rows, so the one-second poll only reports a new epoch and never replays them.
+- **Compaction.** `thread/compacted` and the `contextCompaction` item completion are two channels for
+  one row; per-turn counters make them pair so exactly one row is shown
+  (`codex-app-server-agent.ts:6606-6615, 7249-7267`).
+- **Claude usage.** The `result` line's usage now rides `turn_completed` on success and an
+  `usage_updated` precedes `turn_failed` when the failed turn reported tokens
+  (`providers/claude/agent.ts:5441-5443, 5465-5480`).
+- **Notification gate.** The daemon reads `timeline_notifications` from the hello capabilities and drops
+  `notification` rows for a socket that did not advertise it, on fetch and on live delivery
+  (`client-capabilities.ts:42-45`, `session.ts:1584-1637`). A legacy socket never sees one.
+- **Native thread archive.** `archive_agent_request` now also archives the Codex thread on a throwaway
+  app-server after closing the child, best effort (`agent-manager.ts:2506-2521, 6815-6837`); a resume
+  that answers "is archived" triggers `thread/unarchive` and one retry
+  (`codex-app-server-agent.ts:162-168, 4595-4609`). There is no client unarchive request, so that
+  recovery is the only unarchive path.
+- **Rewind.** `agent.rewind.request` / `agent.rewind.response` are new proto messages, the only client
+  path to `thread/fork` (the Rust proto had none). Codex advertises `supportsRewindConversation` only;
+  the handler resolves the user message to its turn, forks with `beforeTurnId` while re-sending the
+  parent's cwd, model and MCP config plus `excludeTurns: true` and `persistExtendedHistory: true`,
+  adopts the fork as the persisted thread and lets the poll report the new epoch
+  (`providers/codex/rewind.ts:51-113`, `agent-manager.ts:4377-4419`). A `files` or `both` request is
+  refused, because Codex rewind is conversation-only (`codex-app-server-agent.ts:291-293`).
+- **Thread routing.** Every provider notification is now dropped when it names another thread, not only
+  the turn boundaries (`codex-app-server-agent.ts:6223-6231`).
+
+Deliberate divergences, all recorded in the feature document's S10: a fork re-sends the mode preset
+upstream does not send; the replacement is reported by the poll rather than pushed in the handler;
+rewind disconnects the child instead of switching the live runtime's thread id; the fork always uses
+`beforeTurnId` because the transport has no version handshake to know whether `thread/rollback` exists;
+the Codex history reading is cached until a turn settles, a rewind or an archive; a duplicate compaction
+on the same channel is not dropped by item id; Claude rewind is still out of scope. Four pre-existing
+races stay open and are recorded: a cancel can beat an already-queued completion, `turn/start` is not
+cancellable, the pinned `close` race, and an archived turn that outlives the cancel wait can settle
+failed.
+
+#### Probe evidence
+
+`parity-probe-p42-parity.mjs` with `run-p42-probe.ps1` passed **14 of 14** checks on port 6882 against
+the real daemon driving `fake-codex`: handshake; a completed prompt; the thread rows in order with
+provider `codex`; the mode probe followed by the legacy body; exactly one compaction row; a legacy
+socket with no notification row and a capable socket with it; the fork with `threadId`, `beforeTurnId`,
+`excludeTurns`, `persistExtendedHistory`, cwd, model and the MCP config; the persisted fork
+`thread-2`; the replaced epoch with the shorter row set; the files refusal; the native archive of
+`thread-2`; and a cleanup with no daemon and no surviving `fake-codex`.

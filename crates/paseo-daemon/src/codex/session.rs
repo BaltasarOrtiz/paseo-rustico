@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{oneshot, Mutex};
 
+use crate::codex::policy::{thread_config, McpEndpoint};
 use crate::codex::transport::{
     spawn_app_server, CodexConnection, CodexNotification, CodexTransport, TransportConfig,
     TransportError,
@@ -116,10 +117,10 @@ fn agent_mode(agent: &StoredAgent) -> Option<&str> {
 
 /// The `thread/start` params of a new Codex thread.
 ///
-/// T4 extends `config` with the injected MCP server and the preapproved tool policy. Until then
-/// it stays an empty object.
+/// `mcp` is this turn's injected Paseo server when the daemon's MCP gate let it through. The
+/// capability token it carries travels in this request body, never in argv.
 #[must_use]
-pub fn thread_start_params(agent: &StoredAgent) -> Value {
+pub fn thread_start_params(agent: &StoredAgent, mcp: Option<&McpEndpoint>) -> Value {
     let preset = preset_for_mode(agent_mode(agent));
     let mut params = Map::new();
     if let Some(model) = agent
@@ -137,7 +138,10 @@ pub fn thread_start_params(agent: &StoredAgent) -> Value {
         "approvalsReviewer".to_string(),
         json!(preset.approvals_reviewer),
     );
-    params.insert("config".to_string(), json!({}));
+    params.insert(
+        "config".to_string(),
+        thread_config(mcp, agent.config.tool_policy.as_ref()),
+    );
     Value::Object(params)
 }
 
@@ -251,6 +255,14 @@ pub async fn acquire(
     Ok(created)
 }
 
+/// Extra arguments of the app-server child, after the `app-server` subcommand.
+///
+/// Empty on purpose: everything a turn needs travels over the protocol, so the capability token
+/// never reaches argv, where the process table would expose it.
+fn app_server_extra_args() -> Vec<String> {
+    Vec::new()
+}
+
 async fn create(
     state: &Arc<DaemonState>,
     agent: &StoredAgent,
@@ -259,7 +271,7 @@ async fn create(
         .ok_or(SessionError::MissingBinary)?;
     let (connection, events) = spawn_app_server(
         &binary,
-        &[],
+        &app_server_extra_args(),
         Some(Path::new(&agent.cwd)),
         TransportConfig::default(),
     )
@@ -342,9 +354,12 @@ async fn ensure_thread(
     if let Some(thread_id) = session.thread_id.clone() {
         return ensure_loaded(session, agent, &thread_id).await;
     }
+    // The capability token travels in this request body only: it is built here, right before the
+    // call, and never reaches argv, the agent record or a log line.
+    let mcp = crate::runner::codex_mcp_endpoint(state, agent).await;
     let response = session
         .transport
-        .request("thread/start", thread_start_params(agent))
+        .request("thread/start", thread_start_params(agent, mcp.as_ref()))
         .await
         .map_err(|error| format!("Could not start the Codex thread: {error}"))?;
     let thread_id = response
@@ -786,8 +801,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use paseo_model::agent::AgentStatus;
-    use paseo_store::{DaemonConfig, PaseoHome};
+    use paseo_model::agent::{AgentStatus, McpToolKind, McpToolRef, ToolPolicy};
+    use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
     use tokio::sync::{broadcast, mpsc};
     use tokio::task::JoinHandle;
@@ -1032,6 +1047,70 @@ mod tests {
         assert!(params.get("model").is_none(), "{params}");
         assert!(params.get("effort").is_none(), "{params}");
         assert_eq!(params["serviceTier"], "default");
+    }
+
+    #[tokio::test]
+    async fn thread_start_injects_the_paseo_server_when_the_gate_is_on() {
+        let (state, _scratch) = temp_state(None);
+        state.config.write().await.mcp = McpConfig {
+            enabled: true,
+            inject_into_agents: true,
+        };
+        let mut agent = codex_agent();
+        agent.config.tool_policy = Some(ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "paseo".to_string(),
+                tool: "list_agents".to_string(),
+            }],
+        });
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(&state, &agent, shared(transport, events, None), "hi");
+
+        let start = expect(&mut server, "thread/start").await;
+        let paseo = &start["params"]["config"]["mcp_servers"]["paseo"];
+        assert_eq!(
+            paseo["url"],
+            "http://127.0.0.1:0/mcp/agents?callerAgentId=agt_codex"
+        );
+        assert_eq!(
+            paseo["http_headers"]["Authorization"],
+            format!("Bearer {}", state.mcp_token())
+        );
+        assert_eq!(paseo["enabled_tools"], json!(["list_agents"]));
+        assert_eq!(paseo["default_tools_approval_mode"], "prompt");
+        server.respond(&start, json!({ "thread": { "id": "thr_1" } }));
+        let turn = expect(&mut server, "turn/start").await;
+        server.respond(&turn, json!({}));
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    #[test]
+    fn capability_token_never_reaches_the_child_argv() {
+        const TOKEN: &str = "capability-token-that-must-not-leak";
+        let endpoint = McpEndpoint::new(
+            "http://127.0.0.1:6767/mcp/agents?callerAgentId=agt_codex".to_string(),
+            TOKEN,
+        );
+        let params = thread_start_params(&codex_agent(), Some(&endpoint));
+        assert!(
+            params.to_string().contains(TOKEN),
+            "the bearer belongs in the request body: {params}"
+        );
+        // The child is launched as `<binary> app-server` plus these extra arguments.
+        let argv: Vec<String> = std::iter::once("app-server".to_string())
+            .chain(app_server_extra_args())
+            .collect();
+        assert!(
+            !argv.iter().any(|arg| arg.contains(TOKEN)),
+            "the token must never reach argv: {argv:?}"
+        );
     }
 
     #[test]

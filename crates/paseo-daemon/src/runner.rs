@@ -24,6 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
+use crate::codex::policy::McpEndpoint;
 use crate::permissions::{self, StdinHandle};
 use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE, CODEX};
 use crate::records::update_agent;
@@ -351,17 +352,63 @@ fn mcp_base_url(listen: &str) -> Option<String> {
     ))
 }
 
+/// The `/mcp/agents` URL of one agent, as every provider dials it.
+fn mcp_agent_url(base: &str, agent_id: &str) -> String {
+    format!("{base}?callerAgentId={agent_id}")
+}
+
 /// This turn's MCP server entry, in the shape upstream's `runtime-mcp-config.ts` builds.
 fn runtime_mcp_config(agent_id: &str, base: &str, token: &str) -> Value {
     json!({
         "mcpServers": {
             "paseo": {
                 "type": "http",
-                "url": format!("{base}?callerAgentId={agent_id}"),
+                "url": mcp_agent_url(base, agent_id),
                 "headers": { "Authorization": format!("Bearer {token}") }
             }
         }
     })
+}
+
+/// Whether this turn injects the Paseo MCP server: daemon `mcp.enabled`,
+/// `mcp.inject_into_agents`, and the agent provider's `paseoTools` policy
+/// (`runtime-mcp-config.ts:45`, `agent-manager.ts:6634-6647`).
+///
+/// Only `paseoTools.enabled == Some(false)` suppresses injection; individual `disabledTools`
+/// still inject the server and are filtered per request on `/mcp/agents`.
+async fn mcp_injection_enabled(state: &DaemonState, agent: &StoredAgent) -> bool {
+    // Read the live config per turn and drop the guard before any work: a live patch must reach
+    // the next turn without a restart.
+    let config = state.config.read().await;
+    let policy =
+        crate::tools::policy::resolve_paseo_tool_policy(&agent.provider, &config.providers);
+    config.mcp.enabled
+        && config.mcp.inject_into_agents
+        && crate::tools::policy::is_paseo_tool_policy_enabled(policy)
+}
+
+/// The MCP endpoint a Codex `thread/start` injects, or `None` when this turn is not injected.
+///
+/// Codex carries servers in the request body, so the endpoint is all it needs: no file, and no
+/// private directory to keep one in.
+pub(crate) async fn codex_mcp_endpoint(
+    state: &DaemonState,
+    agent: &StoredAgent,
+) -> Option<McpEndpoint> {
+    if !mcp_injection_enabled(state, agent).await {
+        return None;
+    }
+    let Some(base) = mcp_base_url(&state.listen) else {
+        tracing::warn!(
+            listen = %state.listen,
+            "the listen target is not an address; launching without the paseo MCP server"
+        );
+        return None;
+    };
+    Some(McpEndpoint::new(
+        mcp_agent_url(&base, &agent.id),
+        state.mcp_token(),
+    ))
 }
 
 /// The MCP config file of one turn.
@@ -425,25 +472,13 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Writes this turn's MCP config file, or answers nothing when this turn is not injected.
 ///
-/// Injection is gated by daemon `mcp.enabled`, `mcp.inject_into_agents`, and the agent provider's
-/// `paseoTools` policy (`runtime-mcp-config.ts:45`, `agent-manager.ts:6634-6647`). Only
-/// `paseoTools.enabled == Some(false)` suppresses injection; individual `disabledTools` still
-/// inject the server and are filtered per request on `/mcp/agents`.
+/// Whether a turn injects is a single decision, shared with the Codex path; this function only owns
+/// the file the Claude CLI is pointed at.
 async fn mcp_injection_file(
     state: &DaemonState,
     agent: &StoredAgent,
 ) -> std::io::Result<Option<InjectedMcpConfig>> {
-    // Read the live config per turn, copy the two gate decisions, and drop the guard before
-    // touching the filesystem: a live patch must reach the next turn without a restart.
-    let inject = {
-        let config = state.config.read().await;
-        let policy =
-            crate::tools::policy::resolve_paseo_tool_policy(&agent.provider, &config.providers);
-        config.mcp.enabled
-            && config.mcp.inject_into_agents
-            && crate::tools::policy::is_paseo_tool_policy_enabled(policy)
-    };
-    if !inject {
+    if !mcp_injection_enabled(state, agent).await {
         return Ok(None);
     }
     let agent_id = agent.id.as_str();
@@ -994,5 +1029,70 @@ mod tests {
         assert!(path.exists(), "config file should exist while held");
         drop(injected);
         assert!(!path.exists(), "config file must be removed on drop");
+    }
+
+    #[tokio::test]
+    async fn codex_endpoint_reuses_the_mcp_injection_gate() {
+        let mut agent = test_agent(None);
+        agent.provider = CODEX.to_string();
+
+        let (off, _dir, _scratch) = test_state(DaemonConfig::default());
+        assert!(
+            codex_mcp_endpoint(&off, &agent).await.is_none(),
+            "a new home has MCP disabled"
+        );
+
+        let (half, _dir2, _scratch2) = test_state(DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: false,
+            },
+            ..DaemonConfig::default()
+        });
+        assert!(
+            codex_mcp_endpoint(&half, &agent).await.is_none(),
+            "inject_into_agents=false closes the gate"
+        );
+
+        let (on, _dir3, _scratch3) = test_state(DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            ..DaemonConfig::default()
+        });
+        let endpoint = codex_mcp_endpoint(&on, &agent).await.expect("gate open");
+        let config = crate::codex::policy::thread_config(Some(&endpoint), None);
+        assert_eq!(
+            config["mcp_servers"]["paseo"]["url"],
+            "http://127.0.0.1:41234/mcp/agents?callerAgentId=agt_test"
+        );
+        assert_eq!(
+            config["mcp_servers"]["paseo"]["http_headers"]["Authorization"],
+            format!("Bearer {}", on.mcp_token())
+        );
+
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            CODEX.to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(false),
+                    disabled_tools: None,
+                }),
+            },
+        );
+        let (closed, _dir4, _scratch4) = test_state(DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            providers,
+            ..DaemonConfig::default()
+        });
+        assert!(
+            codex_mcp_endpoint(&closed, &agent).await.is_none(),
+            "paseoTools.enabled=false closes the gate for Codex too"
+        );
     }
 }

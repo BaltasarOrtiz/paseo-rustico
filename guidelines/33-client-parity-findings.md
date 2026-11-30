@@ -2440,3 +2440,25 @@ top-level list still returned 16; the next turn ran with no `--mcp-config` inher
 `rpc_error` with `handler_error` and left `config.json` untouched; a later `get_daemon_config` reported the
 live values; no per-turn config file and no `fake-claude` survived the port-PID shutdown.
 
+Review: independent read-only review over `1e39d8497..9a7e3c10c` reported 1 blocker and 5 advisories. The
+blocker was delivery, not content: this daemon claims `ownedSubscriptions` unconditionally
+(`state.rs:284`), and an owned socket hears a push only when the event name it sent to
+`session.events.set_subscription` matches, while `pushed_to` compared against `message.message_type()`,
+which is `"status"` for every status push. Upstream's subscribable name is
+`status.daemon_config_changed` (`messages.ts:3568`), and `tagged()` stamped `subscriptionId` on only
+three variants, so the client could neither receive nor attribute the event. Every integration-test socket
+was legacy because `handshake()` sent no capabilities, so the "every socket" test asserted less than its
+name claimed. Fixed in `f19383718`: `event_name()` resolves a status push to `status.<payload status>`,
+`pushed_to` filters on that name, `tagged()` stamps `subscriptionId` into the `DaemonConfigChanged` payload
+(optional, omitted on a legacy socket, and upstream's schema is `.passthrough()`, `messages.ts:4362-4367`),
+plus an owned-handshake integration test and a unit test proving a differently-named subscription hears
+nothing. The same batch fixed one change-caused advisory: the answer and the announcement were snapshotted
+after `config_write` was released, so `commit_config_patch` now returns the payload built inside the lock
+from the value it committed. Three advisories are recorded rather than fixed: the synchronous atomic writer
+retries for up to 1 s inside the handler while holding `config_write`; a whole-struct rewrite would drop a
+`config.json` key the model does not know; and a whitespace-only `removeProviders` id is rejected where
+upstream's `min(1)` accepts it as an unknown-id no-op. A scoped recheck answered FIXED for the blocker and
+for the advisory, with no new defect in the touched code, and noted one pre-existing edge outside this
+change: any future broadcast status would face the same name mismatch unless it also maps its payload name.
+
+

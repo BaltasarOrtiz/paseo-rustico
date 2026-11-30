@@ -345,6 +345,27 @@ secrets, wire compatibility, schema parity and the runner decision.
   "no change" instead of failing.
 After the batch: unit test green, `tests/daemon_config` 8/8, probe 29/29 again, clippy 0.
 
+L14 (scoped recheck, verdict FIXED): the correction was verified read-only against `f19383718`.
+- BLOCKER: FIXED. `event_name` maps the push to `status.daemon_config_changed` (`ws.rs:400-408`),
+  `pushed_to` filters on it, `tagged` stamps the id, the field is optional and omitted on a legacy socket so
+  the legacy frame is unchanged, a differently-named subscription hears nothing, and the integration test
+  asserts the pushed id equals the host-returned id. Observed: `ws::tests` 9 passed, `daemon_config` 8 passed.
+- ADVISORY: FIXED. `commit_config_patch` returns the payload built inside the lock on both paths; the swap
+  still follows a successful save and a failed save still leaves memory untouched.
+- No new defect in the touched code. Residual, pre-existing and out of scope: any future broadcast status
+  would face the same name mismatch unless it also maps its payload name.
+Final verification on the corrected tree: `cargo fmt --all --check` exit 0, `cargo clippy --workspace
+--all-targets` 0 warnings, `cargo test --workspace --no-fail-fast` exit 0 with **855 passed / 0 failed /
+0 ignored** (815 baseline), probe 29/29.
+
+Risk: item 1 (the patch rewrites the persisted `config.json` and must stay atomic and backward
+compatible), item 2 (the MCP capability token must never reach the broadcast, the response, the log or argv,
+and a live `paseoTools` change must keep filtering the catalog and the injection gate exactly), item 3
+(`set_daemon_config_response`, `daemon_config_changed`, `get_daemon_config_response` and the served
+`/mcp/agents` schemas are wire contracts the client consumes). Item 6 is not claimed as a risk because the
+broadcast name mismatch it would have covered is exactly what the review caught and the new tests now pin.
+
+
 
 
 

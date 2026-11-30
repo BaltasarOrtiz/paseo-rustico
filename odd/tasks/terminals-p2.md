@@ -202,7 +202,7 @@ T4. Stream attach: slots, restore modes, output frames, input, resize ownership,
     Files: `crates/paseo-daemon/src/terminal/mod.rs`, `crates/paseo-daemon/src/terminal/session.rs`,
     `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/tests/terminal_stream.rs`.
 
-T5. Capture and rename. S10, S12, S13. Route: inline. Status: pending.
+T5. Capture and rename. S10, S12, S13. Route: inline. Status: done (`1370a1270`).
     Files: `crates/paseo-daemon/src/terminal/session.rs`, `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/tests/terminals.rs`.
 
@@ -499,3 +499,13 @@ ConPTY never EOFs while the master is held; `wait_loop` polls `try_wait` and the
 attach and replay paths had no runnable RED of their own (the handlers did not exist); their tests assert
 the decoded frames. GREEN: `terminal_stream` 5 (3 consecutive runs), lib 374, workspace 1033 passed /
 0 failed, clippy --workspace 0, fmt clean.
+
+L9 (T5 delivered, commit `1370a1270`): `capture_terminal_request` serves the screen's lines with
+upstream's index resolution (`terminal-capture.ts:15-59`: negative counts from the end, clamped, empty when
+start > end), and `terminal.rename.request` trims the title and refuses with "Title is required",
+"Title is too long" (201 characters), "Terminal not found" and success otherwise, announcing a
+`TerminalEvent::Changed` so every directory subscription re-reads the entry. The title the shell reports
+through OSC 0/2 now reaches `TerminalInfo.title` through `vt100::Callbacks::set_window_title`.
+RED observed by mutation: with `resolve_capture_index` ignoring the request, the capture test kept
+receiving the first line and failed "capture never saw the output". GREEN: `terminals` 10, lib 375,
+clippy --workspace 0, fmt clean.

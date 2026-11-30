@@ -79,7 +79,13 @@ use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
 use crate::subscriptions::{SubscriptionReleaseRequest, SubscriptionReleaseResponse};
-use crate::terminal::{ListTerminalsRequest, ListTerminalsResponse};
+use crate::terminal::{
+    CaptureTerminalRequest, CaptureTerminalResponse, CreateTerminalRequest, CreateTerminalResponse,
+    KillTerminalRequest, KillTerminalResponse, ListTerminalsRequest, ListTerminalsResponse,
+    RenameTerminalRequest, RenameTerminalResponse, SubscribeTerminalRequest,
+    SubscribeTerminalResponse, SubscribeTerminalsRequest, TerminalInputRequest, TerminalStreamExit,
+    TerminalsChanged, UnsubscribeTerminalRequest, UnsubscribeTerminalsRequest,
+};
 use crate::timeline::{
     AgentStreamMessage, FetchAgentTimelineRequest, FetchAgentTimelineResponse,
     SetTimelineSubscriptionRequest, SetTimelineSubscriptionResponse, TimelineReplacementMessage,
@@ -251,6 +257,54 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::ListTerminalsRequest`].
     #[serde(rename = "list_terminals_response")]
     ListTerminalsResponse(ListTerminalsResponse),
+    /// Watch the terminal directory for one scope.
+    #[serde(rename = "subscribe_terminals_request")]
+    SubscribeTerminalsRequest(SubscribeTerminalsRequest),
+    /// Release one terminal directory subscription. Never answered.
+    #[serde(rename = "unsubscribe_terminals_request")]
+    UnsubscribeTerminalsRequest(UnsubscribeTerminalsRequest),
+    /// The whole terminal directory for one subscription.
+    #[serde(rename = "terminals_changed")]
+    TerminalsChanged(TerminalsChanged),
+    /// Create a PTY-backed terminal.
+    #[serde(rename = "create_terminal_request")]
+    CreateTerminalRequest(CreateTerminalRequest),
+    /// The answer to [`KnownMessage::CreateTerminalRequest`].
+    #[serde(rename = "create_terminal_response")]
+    CreateTerminalResponse(CreateTerminalResponse),
+    /// Attach to a terminal's byte stream.
+    #[serde(rename = "subscribe_terminal_request")]
+    SubscribeTerminalRequest(SubscribeTerminalRequest),
+    /// The answer to [`KnownMessage::SubscribeTerminalRequest`].
+    #[serde(rename = "subscribe_terminal_response")]
+    SubscribeTerminalResponse(SubscribeTerminalResponse),
+    /// Release one terminal stream. Never answered.
+    #[serde(rename = "unsubscribe_terminal_request")]
+    UnsubscribeTerminalRequest(UnsubscribeTerminalRequest),
+    /// Write to, resize or report a mouse event on a terminal.
+    #[serde(rename = "terminal_input")]
+    TerminalInput(TerminalInputRequest),
+    /// Kill a terminal.
+    #[serde(rename = "kill_terminal_request")]
+    KillTerminalRequest(KillTerminalRequest),
+    /// The answer to [`KnownMessage::KillTerminalRequest`].
+    #[serde(rename = "kill_terminal_response")]
+    KillTerminalResponse(KillTerminalResponse),
+    /// Read a range of a terminal's lines.
+    #[serde(rename = "capture_terminal_request")]
+    CaptureTerminalRequest(CaptureTerminalRequest),
+    /// The answer to [`KnownMessage::CaptureTerminalRequest`].
+    #[serde(rename = "capture_terminal_response")]
+    CaptureTerminalResponse(CaptureTerminalResponse),
+    /// Change a terminal's title.
+    #[serde(rename = "terminal.rename.request")]
+    TerminalRenameRequest(RenameTerminalRequest),
+    /// The answer to [`KnownMessage::TerminalRenameRequest`].
+    #[serde(rename = "terminal.rename.response")]
+    TerminalRenameResponse(RenameTerminalResponse),
+    /// One terminal observation ended.
+    #[serde(rename = "terminal_stream_exit")]
+    TerminalStreamExit(TerminalStreamExit),
     /// Describe the running daemon.
     #[serde(rename = "daemon.get_status.request")]
     DaemonGetStatusRequest(DaemonGetStatusRequest),
@@ -565,6 +619,22 @@ impl KnownMessage {
         "fetch_workspaces_response",
         "list_terminals_request",
         "list_terminals_response",
+        "subscribe_terminals_request",
+        "unsubscribe_terminals_request",
+        "terminals_changed",
+        "create_terminal_request",
+        "create_terminal_response",
+        "subscribe_terminal_request",
+        "subscribe_terminal_response",
+        "unsubscribe_terminal_request",
+        "terminal_input",
+        "kill_terminal_request",
+        "kill_terminal_response",
+        "capture_terminal_request",
+        "capture_terminal_response",
+        "terminal.rename.request",
+        "terminal.rename.response",
+        "terminal_stream_exit",
         "daemon.get_status.request",
         "daemon.get_status.response",
         "get_daemon_config_request",
@@ -891,6 +961,22 @@ impl SessionMessage {
                 KnownMessage::FetchWorkspacesRequest(_) => "fetch_workspaces_request",
                 KnownMessage::FetchWorkspacesResponse(_) => "fetch_workspaces_response",
                 KnownMessage::ListTerminalsRequest(_) => "list_terminals_request",
+                KnownMessage::SubscribeTerminalsRequest(_) => "subscribe_terminals_request",
+                KnownMessage::UnsubscribeTerminalsRequest(_) => "unsubscribe_terminals_request",
+                KnownMessage::TerminalsChanged(_) => "terminals_changed",
+                KnownMessage::CreateTerminalRequest(_) => "create_terminal_request",
+                KnownMessage::CreateTerminalResponse(_) => "create_terminal_response",
+                KnownMessage::SubscribeTerminalRequest(_) => "subscribe_terminal_request",
+                KnownMessage::SubscribeTerminalResponse(_) => "subscribe_terminal_response",
+                KnownMessage::UnsubscribeTerminalRequest(_) => "unsubscribe_terminal_request",
+                KnownMessage::TerminalInput(_) => "terminal_input",
+                KnownMessage::KillTerminalRequest(_) => "kill_terminal_request",
+                KnownMessage::KillTerminalResponse(_) => "kill_terminal_response",
+                KnownMessage::CaptureTerminalRequest(_) => "capture_terminal_request",
+                KnownMessage::CaptureTerminalResponse(_) => "capture_terminal_response",
+                KnownMessage::TerminalRenameRequest(_) => "terminal.rename.request",
+                KnownMessage::TerminalRenameResponse(_) => "terminal.rename.response",
+                KnownMessage::TerminalStreamExit(_) => "terminal_stream_exit",
                 KnownMessage::ListTerminalsResponse(_) => "list_terminals_response",
                 KnownMessage::DaemonGetStatusRequest(_) => "daemon.get_status.request",
                 KnownMessage::DaemonGetStatusResponse(_) => "daemon.get_status.response",
@@ -998,6 +1084,24 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::ListTerminalsRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SubscribeTerminalsRequest(request)) => {
+                return request.request_id.as_deref()
+            }
+            Self::Known(KnownMessage::CreateTerminalRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SubscribeTerminalRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::KillTerminalRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::CaptureTerminalRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::TerminalRenameRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::DaemonGetStatusRequest(request)) => {
@@ -1994,5 +2098,139 @@ mod p52_family_tests {
         assert_eq!(json["payload"]["icon"], json!(null));
         assert_eq!(json["payload"]["error"], json!(null));
         assert_eq!(json, absent);
+    }
+}
+
+#[cfg(test)]
+mod terminal_family_tests {
+    use serde_json::json;
+
+    use super::{KnownMessage, SessionMessage};
+
+    fn known(input: &serde_json::Value) -> SessionMessage {
+        let message = SessionMessage::from_value(input.clone()).unwrap();
+        assert!(
+            matches!(message, SessionMessage::Known(_)),
+            "{} is not modelled",
+            input["type"]
+        );
+        message
+    }
+
+    #[test]
+    fn the_terminal_family_is_in_the_catalog() {
+        for message_type in [
+            "list_terminals_request",
+            "list_terminals_response",
+            "subscribe_terminals_request",
+            "unsubscribe_terminals_request",
+            "terminals_changed",
+            "create_terminal_request",
+            "create_terminal_response",
+            "subscribe_terminal_request",
+            "subscribe_terminal_response",
+            "unsubscribe_terminal_request",
+            "terminal_input",
+            "kill_terminal_request",
+            "kill_terminal_response",
+            "capture_terminal_request",
+            "capture_terminal_response",
+            "terminal.rename.request",
+            "terminal.rename.response",
+            "terminal_stream_exit",
+        ] {
+            assert!(
+                KnownMessage::TYPES.contains(&message_type),
+                "{message_type} is missing from TYPES"
+            );
+        }
+    }
+
+    #[test]
+    fn the_terminal_requests_round_trip_and_carry_their_id() {
+        let create = json!({
+            "type": "create_terminal_request",
+            "requestId": "c-1",
+            "cwd": "H:/project",
+            "workspaceId": "wks_1",
+            "size": { "rows": 24, "cols": 80 }
+        });
+        let message = known(&create);
+        assert_eq!(message.message_type(), "create_terminal_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("c-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), create);
+
+        let attach = json!({
+            "type": "subscribe_terminal_request",
+            "terminalId": "term_1",
+            "requestId": "s-1",
+            "restore": { "mode": "full-snapshot" }
+        });
+        let message = known(&attach);
+        assert_eq!(message.request_id(), Some("s-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), attach);
+
+        let rename = json!({
+            "type": "terminal.rename.request",
+            "terminalId": "term_1",
+            "title": "Build",
+            "requestId": "r-1"
+        });
+        let message = known(&rename);
+        assert_eq!(message.message_type(), "terminal.rename.request");
+        assert_eq!(message.request_id(), Some("r-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), rename);
+    }
+
+    #[test]
+    fn the_silent_terminal_requests_are_requests_without_an_id() {
+        for silent in [
+            json!({ "type": "unsubscribe_terminals_request", "cwd": "H:/project" }),
+            json!({ "type": "unsubscribe_terminal_request", "terminalId": "term_1" }),
+            json!({ "type": "terminal_input", "terminalId": "term_1",
+                    "message": { "type": "input", "data": "ls\r" } }),
+        ] {
+            let message = known(&silent);
+            assert_eq!(message.request_id(), None, "{}", silent["type"]);
+            assert_eq!(serde_json::to_value(&message).unwrap(), silent);
+        }
+        assert!(
+            known(&json!({ "type": "unsubscribe_terminal_request", "terminalId": "t" }))
+                .is_request()
+        );
+        assert!(!known(&json!({ "type": "terminal_stream_exit",
+                "payload": { "terminalId": "t" } }))
+        .is_request());
+    }
+
+    #[test]
+    fn the_terminal_responses_round_trip() {
+        let changed = json!({
+            "type": "terminals_changed",
+            "payload": {
+                "subscriptionId": "sub-9",
+                "requestId": "t-1",
+                "terminals": [{ "id": "term_1", "name": "Terminal 1", "cwd": "H:/project" }]
+            }
+        });
+        let message = known(&changed);
+        assert_eq!(message.message_type(), "terminals_changed");
+        assert!(!message.is_request());
+        assert_eq!(serde_json::to_value(&message).unwrap(), changed);
+
+        let attached = json!({
+            "type": "subscribe_terminal_response",
+            "payload": {
+                "terminalId": "term_1",
+                "slot": 7,
+                "subscriptionId": "sub-9",
+                "error": null,
+                "requestId": "s-1"
+            }
+        });
+        let message = known(&attached);
+        assert_eq!(message.message_type(), "subscribe_terminal_response");
+        assert_eq!(serde_json::to_value(&message).unwrap(), attached);
     }
 }

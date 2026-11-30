@@ -132,6 +132,46 @@ impl TerminalFrame {
             payload: payload.into(),
         }
     }
+
+    /// Builds a single-frame restore for a client without chunked replay.
+    #[must_use]
+    pub fn restore(slot: u8, payload: impl Into<Bytes>) -> Self {
+        Self {
+            opcode: TerminalOpcode::Restore,
+            slot,
+            payload: payload.into(),
+        }
+    }
+
+    /// Builds the first frame of a chunked replay.
+    #[must_use]
+    pub fn replay_begin(slot: u8, payload: impl Into<Bytes>) -> Self {
+        Self {
+            opcode: TerminalOpcode::ReplayBegin,
+            slot,
+            payload: payload.into(),
+        }
+    }
+
+    /// Builds one chunk of a chunked replay.
+    #[must_use]
+    pub fn replay_data(slot: u8, payload: impl Into<Bytes>) -> Self {
+        Self {
+            opcode: TerminalOpcode::ReplayData,
+            slot,
+            payload: payload.into(),
+        }
+    }
+
+    /// Builds the last frame of a chunked replay.
+    #[must_use]
+    pub fn replay_end(slot: u8) -> Self {
+        Self {
+            opcode: TerminalOpcode::ReplayEnd,
+            slot,
+            payload: Bytes::new(),
+        }
+    }
 }
 
 /// Decodes a resize payload.

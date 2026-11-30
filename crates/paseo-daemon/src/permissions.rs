@@ -129,8 +129,28 @@ fn plan_actions() -> Vec<PermissionAction> {
     ]
 }
 
+/// The provider of the agent that owns a permission.
+///
+/// Every route in this module is Claude Code's stdio control channel, so an agent that vanished
+/// between the request and the lookup falls back to Claude's id.
+async fn provider_of(state: &DaemonState, agent_id: &str) -> String {
+    state
+        .agents
+        .read()
+        .await
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .map_or_else(|| CLAUDE.to_string(), |agent| agent.provider.clone())
+}
+
 /// Builds the question the app sees from Claude Code's `can_use_tool` request.
-fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> PermissionRequest {
+fn build_request(
+    id: &str,
+    provider: &str,
+    tool: &str,
+    input: &Value,
+    request: &Value,
+) -> PermissionRequest {
     let kind = kind_of(tool, input);
     let input = if kind == PermissionKind::Question {
         with_freeform_questions(input)
@@ -166,7 +186,7 @@ fn build_request(id: &str, tool: &str, input: &Value, request: &Value) -> Permis
     }
     PermissionRequest {
         id: id.to_string(),
-        provider: CLAUDE.to_string(),
+        provider: provider.to_string(),
         name: tool.to_string(),
         kind,
         title,
@@ -416,7 +436,8 @@ pub async fn on_can_use_tool(
     let input = request.get("input").cloned().unwrap_or(Value::Null);
 
     let id = format!("permission-{}", uuid::Uuid::new_v4());
-    let permission = build_request(&id, tool, &input, request);
+    let provider = provider_of(state, agent_id).await;
+    let permission = build_request(&id, &provider, tool, &input, request);
     let plan = permission.kind == PermissionKind::Plan;
     // The pending entry keeps the arguments the app was shown, which is what an answer that carries
     // no `updatedInput` is answered with.
@@ -463,7 +484,7 @@ pub async fn on_can_use_tool(
     let _ = state.agent_events.send(AgentNotice {
         agent_id: agent_id.to_string(),
         event: AgentStreamEvent::PermissionRequested {
-            provider: CLAUDE.to_string(),
+            provider,
             request: Box::new(permission),
         },
     });
@@ -511,6 +532,7 @@ pub async fn resolve(
     };
 
     let _ = pending.decide.send(decision);
+    let provider = provider_of(state, &pending.agent_id).await;
 
     update_agent(state, &pending.agent_id, |agent| {
         agent
@@ -542,7 +564,7 @@ pub async fn resolve(
     let _ = state.agent_events.send(AgentNotice {
         agent_id: pending.agent_id,
         event: AgentStreamEvent::PermissionResolved {
-            provider: CLAUDE.to_string(),
+            provider,
             request_id: permission_id.to_string(),
             resolution: response,
         },
@@ -644,5 +666,18 @@ mod tests {
             ),
             json!({ "behavior": "deny", "message": "Denied by user", "interrupt": false })
         );
+    }
+
+    #[test]
+    fn a_permission_carries_the_provider_it_was_built_for() {
+        let request = build_request(
+            "permission-1",
+            crate::providers::CODEX,
+            "Write",
+            &json!({ "file_path": "a.txt" }),
+            &json!({}),
+        );
+        assert_eq!(request.provider, "codex");
+        assert_eq!(request.name, "Write");
     }
 }

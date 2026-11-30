@@ -1,5 +1,6 @@
 //! Process lifecycle: bind, publish, serve.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -38,12 +39,24 @@ pub struct RunOptions {
     pub claude_binary: Option<std::path::PathBuf>,
 }
 
-/// Starts the daemon and serves until shutdown.
+/// Starts the daemon and serves until shutdown, looking for Codex on `PATH` when needed.
 ///
 /// # Errors
 /// Fails when the home cannot be prepared, the listen target is unsupported or the port cannot
 /// be bound.
 pub async fn run(options: RunOptions) -> anyhow::Result<()> {
+    run_with_codex(options, None).await
+}
+
+/// Starts the daemon with both provider executables chosen by the caller.
+///
+/// # Errors
+/// Fails when the home cannot be prepared, the listen target is unsupported or the port cannot
+/// be bound.
+pub async fn run_with_codex(
+    options: RunOptions,
+    codex_binary: Option<PathBuf>,
+) -> anyhow::Result<()> {
     options.home.ensure()?;
 
     let listen = options.config.resolve_listen(options.listen.as_deref());
@@ -65,13 +78,14 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     }
     let bound = local.to_string();
 
-    let state = DaemonState::new(
+    let state = DaemonState::new_with_codex(
         options.home.clone(),
         options.config,
         bound.clone(),
         password,
         options.claude_config_dir,
         options.claude_binary,
+        codex_binary,
     );
     load_projects(&state).await;
     load_workspaces(&state).await;

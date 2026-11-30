@@ -218,7 +218,18 @@ mod tests {
         let home = PaseoHome::at(
             std::env::temp_dir().join(format!("paseo-tools-{}", uuid::Uuid::new_v4())),
         );
-        DaemonState::new(home, config, "127.0.0.1:0".to_string(), None, None, None)
+        DaemonState::new_with_codex(
+            home,
+            config,
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+            Some(std::env::temp_dir().join(format!(
+                "paseo-tools-absent-codex-{}",
+                uuid::Uuid::new_v4().simple()
+            ))),
+        )
     }
 
     fn state() -> Arc<DaemonState> {

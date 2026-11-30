@@ -449,7 +449,7 @@ async fn creating_an_agent_that_cannot_run_fails_and_stores_nothing() {
     let mut ws = connect(&fixture).await;
 
     let cases = [
-        (json!({ "config": { "provider": "codex" } }), "provider"),
+        (json!({ "config": { "provider": "opencode" } }), "provider"),
         (
             json!({ "config": { "cwd": "/no/such/dir/anywhere" } }),
             "directory",

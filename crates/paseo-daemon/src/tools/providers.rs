@@ -1,9 +1,9 @@
-//! The provider tool family: which provider this daemon drives, and what it offers.
+//! The provider tool family: which providers this daemon drives, and what they offer.
 //!
-//! The catalog is the one the ws providers snapshot already publishes
-//! (`providers::claude_entry`), translated into the summaries upstream's handlers return. This
-//! daemon drives Claude Code only, so a call naming any other provider is refused with the message
-//! upstream's own snapshot manager uses for a provider it does not know.
+//! The catalog is the one the ws providers snapshot already publishes (`providers::entries`),
+//! translated into the summaries upstream's handlers return. A call naming a provider this daemon
+//! does not drive is refused with the message upstream's own snapshot manager uses for a provider
+//! it does not know.
 
 use std::sync::Arc;
 
@@ -37,9 +37,9 @@ pub(crate) async fn call(
     arguments: Value,
 ) -> Option<Result<ToolOutcome, CallError>> {
     match name {
-        "list_providers" => Some(list(state, &arguments)),
-        "list_models" => Some(models(state, arguments)),
-        "inspect_provider" => Some(inspect(state, arguments)),
+        "list_providers" => Some(list(state, &arguments).await),
+        "list_models" => Some(models(state, arguments).await),
+        "inspect_provider" => Some(inspect(state, arguments).await),
         _ => None,
     }
 }
@@ -194,9 +194,12 @@ const fn status_of(status: ProviderStatus) -> &'static str {
     }
 }
 
-/// The one entry this daemon has, built from the configured binary.
-fn entry(state: &DaemonState) -> ProviderEntry {
-    crate::providers::claude_entry(state.claude_binary.as_deref())
+/// The entry for the requested provider, or `None` when this daemon has no such provider.
+async fn entry(state: &Arc<DaemonState>, provider: &str) -> Option<ProviderEntry> {
+    crate::providers::entries(state)
+        .await
+        .into_iter()
+        .find(|entry| entry.provider == provider)
 }
 
 /// The refusal upstream's snapshot manager raises for a provider it cannot serve, or `None`.
@@ -221,20 +224,21 @@ fn unready(entry: &ProviderEntry, provider: &str) -> Option<String> {
 }
 
 /// Answers `list_providers`.
-fn list(state: &Arc<DaemonState>, arguments: &Value) -> Result<ToolOutcome, CallError> {
+async fn list(state: &Arc<DaemonState>, arguments: &Value) -> Result<ToolOutcome, CallError> {
     if !arguments.is_object() {
         return Err(CallError::InvalidArguments(
             "arguments must be an object".to_string(),
         ));
     }
-    let entry = entry(state);
+    let entries = crate::providers::entries(state).await;
+    let providers: Vec<ProviderSummary<'_>> = entries.iter().map(ProviderSummary::of).collect();
     Ok(ToolOutcome::Ok {
-        structured_content: json!({ "providers": [ProviderSummary::of(&entry)] }),
+        structured_content: json!({ "providers": providers }),
     })
 }
 
 /// Answers `list_models`.
-fn models(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
+async fn models(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
     let input: ListModels = serde_json::from_value(arguments)
         .map_err(|error| CallError::InvalidArguments(error.to_string()))?;
     if input.provider.trim().is_empty() {
@@ -242,7 +246,12 @@ fn models(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, Cal
             "provider must not be empty".to_string(),
         ));
     }
-    let entry = entry(state);
+    let Some(entry) = entry(state, &input.provider).await else {
+        return Ok(ToolOutcome::Failed(format!(
+            "Provider {} is not configured",
+            input.provider
+        )));
+    };
     if let Some(refusal) = unready(&entry, &input.provider) {
         return Ok(ToolOutcome::Failed(refusal));
     }
@@ -255,7 +264,7 @@ fn models(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, Cal
 }
 
 /// Answers `inspect_provider`.
-fn inspect(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
+async fn inspect(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
     let input: InspectProvider = serde_json::from_value(arguments)
         .map_err(|error| CallError::InvalidArguments(error.to_string()))?;
     if input.provider.trim().is_empty() {
@@ -264,7 +273,11 @@ fn inspect(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, Ca
         ));
     }
     let (provider, model) = split_provider(&input.provider)?;
-    let entry = entry(state);
+    let Some(entry) = entry(state, &provider).await else {
+        return Ok(ToolOutcome::Failed(format!(
+            "Provider {provider} is not configured"
+        )));
+    };
     if let Some(refusal) = unready(&entry, &provider) {
         return Ok(ToolOutcome::Failed(refusal));
     }
@@ -308,17 +321,30 @@ mod tests {
 
     use paseo_store::{DaemonConfig, PaseoHome};
 
-    /// A daemon state on a scratch home the test owns, pointed at one configured binary.
-    fn state(binary: Option<&Path>) -> Arc<DaemonState> {
+    /// A daemon state on a scratch home the test owns, pointed at the configured binaries.
+    fn state_with_codex(binary: Option<&Path>, codex: Option<&Path>) -> Arc<DaemonState> {
         let root = std::env::temp_dir().join(format!("paseo-tools-prov-{}", uuid::Uuid::new_v4()));
-        DaemonState::new(
+        DaemonState::new_with_codex(
             PaseoHome::at(root),
             DaemonConfig::default(),
             "127.0.0.1:0".to_string(),
             None,
             Some(std::env::temp_dir()),
             binary.map(Path::to_path_buf),
+            codex.map(Path::to_path_buf),
         )
+    }
+
+    /// A daemon state whose codex binary is absent, so nothing on PATH is ever probed.
+    fn state(binary: Option<&Path>) -> Arc<DaemonState> {
+        state_with_codex(binary, Some(&missing_codex()))
+    }
+
+    fn missing_codex() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "paseo-tools-codex-missing-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
     }
 
     /// A readable stand-in for the executable, so the entry probes as ready without running it.
@@ -373,7 +399,7 @@ mod tests {
         );
 
         let providers = listed["providers"].as_array().expect("a list");
-        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.len(), 2);
         let claude = &providers[0];
         assert_eq!(claude["id"], "claude");
         assert_eq!(claude["label"], "Claude");
@@ -385,6 +411,14 @@ mod tests {
         assert!(modes
             .iter()
             .all(|mode| mode["colorTier"].is_string() && mode["icon"].is_string()));
+
+        let codex = &providers[1];
+        assert_eq!(codex["id"], "codex");
+        assert_eq!(codex["label"], "Codex");
+        assert_eq!(codex["status"], "unavailable");
+        let codex_modes = codex["modes"].as_array().expect("a mode list");
+        assert!(codex_modes.iter().any(|mode| mode["id"] == "auto-review"));
+        assert!(codex_modes.iter().all(|mode| mode["id"] != "read-only"));
     }
 
     #[tokio::test]
@@ -440,19 +474,21 @@ mod tests {
         let state = state(Some(&missing));
 
         let unknown = refused(
-            call(&state, None, "list_models", json!({"provider": "codex"}))
+            call(&state, None, "list_models", json!({"provider": "opencode"}))
                 .await
                 .expect("list_models is a known tool"),
         );
-        assert_eq!(unknown, "Provider codex is not configured");
+        assert_eq!(unknown, "Provider opencode is not configured");
 
-        // Claude is configured but not installed here, which upstream also refuses.
-        let unready = refused(
-            call(&state, None, "list_models", json!({"provider": "claude"}))
-                .await
-                .expect("list_models is a known tool"),
-        );
-        assert!(unready.contains("does not exist"), "{unready}");
+        // Both configured providers are installed elsewhere; upstream also refuses them here.
+        for provider in ["claude", "codex"] {
+            let unready = refused(
+                call(&state, None, "list_models", json!({"provider": provider}))
+                    .await
+                    .expect("list_models is a known tool"),
+            );
+            assert!(unready.contains("does not exist"), "{provider}: {unready}");
+        }
     }
 
     #[tokio::test]
@@ -520,24 +556,26 @@ mod tests {
                 &state,
                 None,
                 "inspect_provider",
-                json!({"provider": "codex"}),
+                json!({"provider": "opencode"}),
             )
             .await
             .expect("inspect_provider is a known tool"),
         );
-        assert_eq!(unknown, "Provider codex is not configured");
+        assert_eq!(unknown, "Provider opencode is not configured");
 
-        let unready = refused(
-            call(
-                &state,
-                None,
-                "inspect_provider",
-                json!({"provider": "claude"}),
-            )
-            .await
-            .expect("inspect_provider is a known tool"),
-        );
-        assert!(unready.contains("does not exist"), "{unready}");
+        for provider in ["claude", "codex"] {
+            let unready = refused(
+                call(
+                    &state,
+                    None,
+                    "inspect_provider",
+                    json!({"provider": provider}),
+                )
+                .await
+                .expect("inspect_provider is a known tool"),
+            );
+            assert!(unready.contains("does not exist"), "{provider}: {unready}");
+        }
 
         for arguments in [
             json!({}),

@@ -11,7 +11,9 @@ use paseo_proto::lifecycle::{
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::status::{StatusMessage, StatusPayload};
 
-use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE, CLAUDE_MODES};
+use crate::providers::{
+    self, CLAUDE, CLAUDE_DEFAULT_MODE, CLAUDE_MODES, CODEX, CODEX_DEFAULT_MODE, CODEX_MODES,
+};
 use crate::records::{discard_agent, insert_agent};
 use crate::runner::{cancel_turn, start_turn, StartError};
 use crate::state::{now_rfc3339, DaemonState};
@@ -81,6 +83,16 @@ fn normalize_tool_policy(policy: Option<&ToolPolicy>) -> Result<Option<ToolPolic
     Ok(Some(ToolPolicy { preapproved }))
 }
 
+/// The default mode and the modes one provider accepts, or `None` when this daemon cannot drive
+/// it.
+fn mode_catalog(provider: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match provider {
+        CLAUDE => Some((CLAUDE_DEFAULT_MODE, &CLAUDE_MODES)),
+        CODEX => Some((CODEX_DEFAULT_MODE, &CODEX_MODES)),
+        _ => None,
+    }
+}
+
 /// What a create request must satisfy before anything is written: the workspace it belongs to,
 /// the permission mode it starts in, and its normalized tool policy.
 async fn validate(
@@ -88,9 +100,9 @@ async fn validate(
     request: &CreateAgentRequest,
 ) -> Result<ValidatedCreate, String> {
     let config = &request.config;
-    if config.provider != CLAUDE {
+    let Some((default_mode, modes)) = mode_catalog(&config.provider) else {
         return Err(format!("Unsupported provider: {}", config.provider));
-    }
+    };
     if !Path::new(&config.cwd).is_dir() {
         return Err(format!("Working directory does not exist: {}", config.cwd));
     }
@@ -111,13 +123,20 @@ async fn validate(
     let mode = config
         .mode_id
         .clone()
-        .unwrap_or_else(|| CLAUDE_DEFAULT_MODE.to_string());
-    if !CLAUDE_MODES.contains(&mode.as_str()) {
+        .unwrap_or_else(|| default_mode.to_string());
+    if !modes.contains(&mode.as_str()) {
         return Err(format!("Unknown mode: {mode}"));
     }
     let tool_policy = normalize_tool_policy(config.tool_policy.as_ref())?;
-    if providers::find_claude(state.claude_binary.as_deref()).is_none() {
-        return Err(StartError::MissingBinary.to_string());
+    if config.provider == CLAUDE {
+        if providers::find_claude(state.claude_binary.as_deref()).is_none() {
+            return Err(StartError::MissingBinary.to_string());
+        }
+    } else if providers::find_codex(state.codex_binary.as_deref()).is_none() {
+        return Err(
+            "The codex executable was not found. Install Codex or set PASEO_CODEX_BINARY"
+                .to_string(),
+        );
     }
     Ok(ValidatedCreate {
         workspace_id,
@@ -136,7 +155,7 @@ fn new_record(
     let now = now_rfc3339();
     StoredAgent {
         id: uuid::Uuid::new_v4().to_string(),
-        provider: CLAUDE.to_string(),
+        provider: config.provider.clone(),
         cwd: config.cwd.clone(),
         workspace_id: Some(validated.workspace_id),
         created_at: now.clone(),
@@ -351,23 +370,47 @@ mod tests {
 
     impl Scratch {
         async fn new() -> Self {
+            Self::new_configured(false).await
+        }
+
+        async fn new_with_codex() -> Self {
+            Self::new_configured(true).await
+        }
+
+        async fn new_configured(codex: bool) -> Self {
             let root =
                 std::env::temp_dir().join(format!("paseo-lifecycle-{}", uuid::Uuid::new_v4()));
             let home_root = root.join("home");
             let work_dir = root.join("work");
             let claude_bin = root.join("fake-claude");
+            let codex_bin = root.join("fake-codex");
             std::fs::create_dir_all(&work_dir).expect("create scratch work dir");
             std::fs::write(&claude_bin, b"stub").expect("create stub binary");
+            if codex {
+                std::fs::write(&codex_bin, b"stub").expect("create codex stub binary");
+            }
 
             let cwd = work_dir.to_string_lossy().into_owned();
-            let state = DaemonState::new(
-                PaseoHome::at(home_root),
-                DaemonConfig::default(),
-                "127.0.0.1:0".to_string(),
-                None,
-                Some(root.join("claude-config")),
-                Some(claude_bin),
-            );
+            let state = if codex {
+                DaemonState::new_with_codex(
+                    PaseoHome::at(home_root),
+                    DaemonConfig::default(),
+                    "127.0.0.1:0".to_string(),
+                    None,
+                    Some(root.join("claude-config")),
+                    Some(claude_bin),
+                    Some(codex_bin),
+                )
+            } else {
+                DaemonState::new(
+                    PaseoHome::at(home_root),
+                    DaemonConfig::default(),
+                    "127.0.0.1:0".to_string(),
+                    None,
+                    Some(root.join("claude-config")),
+                    Some(claude_bin),
+                )
+            };
             let workspace: Workspace = serde_json::from_value(json!({
                 "workspaceId": "wks_1",
                 "projectId": "prj_1",
@@ -607,5 +650,49 @@ mod tests {
             !raw.contains("toolPolicy"),
             "record without policy should omit toolPolicy: {raw}"
         );
+    }
+
+    #[tokio::test]
+    async fn create_agent_accepts_codex_and_its_manifest_default_mode() {
+        let scratch = Scratch::new_with_codex().await;
+        let mut request = scratch.request(None);
+        request.config.provider = "codex".to_string();
+
+        match create_agent(&scratch.state, &request).await {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreated { agent, .. },
+            })) => {
+                assert_eq!(agent.provider, "codex");
+                assert_eq!(agent.current_mode_id.as_deref(), Some("auto-review"));
+            }
+            other => panic!("expected AgentCreated for codex, got {other:?}"),
+        }
+
+        let mut auto = scratch.request(None);
+        auto.config.provider = "codex".to_string();
+        auto.config.mode_id = Some("auto".to_string());
+        match create_agent(&scratch.state, &auto).await {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreated { agent, .. },
+            })) => assert_eq!(agent.current_mode_id.as_deref(), Some("auto")),
+            other => panic!("expected AgentCreated for codex/auto, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_agent_rejects_a_claude_mode_for_codex() {
+        let scratch = Scratch::new_with_codex().await;
+        let mut request = scratch.request(None);
+        request.config.provider = "codex".to_string();
+        request.config.mode_id = Some("plan".to_string());
+
+        match create_agent(&scratch.state, &request).await {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreateFailed { error, .. },
+            })) => assert_eq!(error, "Unknown mode: plan"),
+            other => panic!("expected AgentCreateFailed for codex/plan, got {other:?}"),
+        }
+
+        assert!(scratch.state.agents.read().await.is_empty());
     }
 }

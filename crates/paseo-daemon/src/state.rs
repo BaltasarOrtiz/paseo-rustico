@@ -183,6 +183,10 @@ pub struct DaemonState {
     pub claude_config_dir: Option<PathBuf>,
     /// The `claude` executable to launch, or `None` to look for one on `PATH` when needed.
     pub claude_binary: Option<PathBuf>,
+    /// The `codex` executable to launch, or `None` to look for one on `PATH` when needed.
+    pub codex_binary: Option<PathBuf>,
+    /// The probed Codex model catalog, kept until it goes stale.
+    pub codex_catalog: tokio::sync::Mutex<Option<crate::providers::CachedCodexCatalog>>,
     /// Projections already built from a transcript, so paging one does not re-read the file.
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
@@ -197,7 +201,7 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    /// Builds the state for a starting daemon.
+    /// Builds the state for a starting daemon, looking for Codex on `PATH` when a turn needs it.
     #[must_use]
     pub fn new(
         home: PaseoHome,
@@ -206,6 +210,48 @@ impl DaemonState {
         password: Option<String>,
         claude_config_dir: Option<PathBuf>,
         claude_binary: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::build(
+            home,
+            config,
+            listen,
+            password,
+            claude_config_dir,
+            claude_binary,
+            None,
+        )
+    }
+
+    /// Builds the state for a starting daemon with both provider executables chosen by the caller.
+    #[must_use]
+    pub fn new_with_codex(
+        home: PaseoHome,
+        config: DaemonConfig,
+        listen: String,
+        password: Option<String>,
+        claude_config_dir: Option<PathBuf>,
+        claude_binary: Option<PathBuf>,
+        codex_binary: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::build(
+            home,
+            config,
+            listen,
+            password,
+            claude_config_dir,
+            claude_binary,
+            codex_binary,
+        )
+    }
+
+    fn build(
+        home: PaseoHome,
+        config: DaemonConfig,
+        listen: String,
+        password: Option<String>,
+        claude_config_dir: Option<PathBuf>,
+        claude_binary: Option<PathBuf>,
+        codex_binary: Option<PathBuf>,
     ) -> Arc<Self> {
         let server_id = home.server_id().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read the server id; falling back to a random one");
@@ -237,6 +283,8 @@ impl DaemonState {
             directory_generation: uuid::Uuid::new_v4().to_string(),
             claude_config_dir: claude_config_dir.or_else(crate::history::claude::config_dir),
             claude_binary,
+            codex_binary,
+            codex_catalog: tokio::sync::Mutex::new(None),
             timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),

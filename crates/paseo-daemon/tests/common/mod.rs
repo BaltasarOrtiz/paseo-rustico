@@ -68,6 +68,26 @@ impl Harness {
             password,
             claude_dir,
             claude_binary,
+            Some(absent_codex()),
+            DaemonConfig::default(),
+        )
+        .await
+    }
+
+    /// Starts a daemon with both provider executables chosen by the test.
+    pub async fn start_full_with_codex(
+        home: PaseoHome,
+        password: Option<&str>,
+        claude_dir: Option<std::path::PathBuf>,
+        claude_binary: Option<std::path::PathBuf>,
+        codex_binary: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::start_configured(
+            home,
+            password,
+            claude_dir,
+            claude_binary,
+            codex_binary,
             DaemonConfig::default(),
         )
         .await
@@ -75,7 +95,15 @@ impl Harness {
 
     /// Starts a daemon on a scratch home with a caller-supplied configuration.
     pub async fn start_with_config(config: DaemonConfig) -> Self {
-        Self::start_configured(Self::scratch_home(), None, None, None, config).await
+        Self::start_configured(
+            Self::scratch_home(),
+            None,
+            None,
+            None,
+            Some(absent_codex()),
+            config,
+        )
+        .await
     }
 
     /// The shared start path: spawn the daemon, then wait for its pid record.
@@ -84,6 +112,7 @@ impl Harness {
         password: Option<&str>,
         claude_dir: Option<std::path::PathBuf>,
         claude_binary: Option<std::path::PathBuf>,
+        codex_binary: Option<std::path::PathBuf>,
         config: DaemonConfig,
     ) -> Self {
         let password = password.map(ToOwned::to_owned);
@@ -100,7 +129,9 @@ impl Harness {
                     claude_config_dir: claude_dir,
                     claude_binary,
                 };
-                if let Err(error) = paseo_daemon::run(options).await {
+                if let Err(error) =
+                    paseo_daemon::server::run_with_codex(options, codex_binary).await
+                {
                     eprintln!("daemon exited: {error:#}");
                 }
             }
@@ -140,7 +171,15 @@ impl Harness {
         let _ = PidRecord::remove(&self.home.pid_path());
         let config = DaemonConfig::load(&self.home.config_path()).unwrap_or_default();
         self.remove_home_on_drop = false;
-        Self::start_configured(self.home.clone(), None, None, None, config).await
+        Self::start_configured(
+            self.home.clone(),
+            None,
+            None,
+            None,
+            Some(absent_codex()),
+            config,
+        )
+        .await
     }
 
     pub async fn connect(&self) -> Ws {
@@ -243,6 +282,14 @@ pub fn hello(protocol_version: u32) -> Value {
         "clientType": "cli",
         "protocolVersion": protocol_version
     })
+}
+
+/// A path no codex binary can be installed at, so a test daemon never probes one on `PATH`.
+pub fn absent_codex() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "paseo-it-absent-codex-{}",
+        uuid::Uuid::new_v4().simple()
+    ))
 }
 
 pub async fn handshake(ws: &mut Ws) {

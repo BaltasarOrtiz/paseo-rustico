@@ -77,18 +77,23 @@ async fn run() -> anyhow::Result<()> {
             DaemonAction::Run { listen } => {
                 let config = DaemonConfig::load(&home.config_path())
                     .with_context(|| format!("cannot load {}", home.config_path().display()))?;
-                paseo_daemon::run(paseo_daemon::RunOptions {
-                    home,
-                    config,
-                    listen,
-                    password: std::env::var("PASEO_PASSWORD")
-                        .ok()
-                        .filter(|value| !value.is_empty()),
-                    claude_config_dir: None,
-                    claude_binary: std::env::var_os("PASEO_CLAUDE_BINARY")
+                paseo_daemon::server::run_with_codex(
+                    paseo_daemon::RunOptions {
+                        home,
+                        config,
+                        listen,
+                        password: std::env::var("PASEO_PASSWORD")
+                            .ok()
+                            .filter(|value| !value.is_empty()),
+                        claude_config_dir: None,
+                        claude_binary: std::env::var_os("PASEO_CLAUDE_BINARY")
+                            .filter(|value| !value.is_empty())
+                            .map(std::path::PathBuf::from),
+                    },
+                    std::env::var_os("PASEO_CODEX_BINARY")
                         .filter(|value| !value.is_empty())
                         .map(std::path::PathBuf::from),
-                })
+                )
                 .await
             }
         },

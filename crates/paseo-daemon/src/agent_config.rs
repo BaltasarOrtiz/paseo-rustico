@@ -25,7 +25,7 @@ use paseo_proto::agent_config::{
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use serde_json::Value;
 
-use crate::providers::{self, CLAUDE, CLAUDE_MODES};
+use crate::providers::{self, CLAUDE, CLAUDE_MODES, CODEX, CODEX_MODES};
 use crate::records::update_agent;
 use crate::state::{now_rfc3339, DaemonState};
 
@@ -61,24 +61,44 @@ async fn check(state: &Arc<DaemonState>, agent_id: &str) -> Result<StoredAgent, 
     let agent = find_agent(state, agent_id)
         .await
         .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
-    if agent.provider != CLAUDE {
+    if agent.provider != CLAUDE && agent.provider != CODEX {
         return Err(format!("Unsupported provider: {}", agent.provider));
     }
     Ok(agent)
 }
 
+/// The modes one provider accepts, and the name its errors use.
+fn valid_modes(provider: &str) -> (&'static [&'static str], &'static str) {
+    if provider == CODEX {
+        (&CODEX_MODES, "Codex")
+    } else {
+        (&CLAUDE_MODES, "Claude")
+    }
+}
+
 /// Why a mode id cannot be stored, or `None` when it can.
-fn invalid_mode(mode_id: &str) -> Option<String> {
-    (!CLAUDE_MODES.contains(&mode_id)).then(|| {
+fn invalid_mode(provider: &str, mode_id: &str) -> Option<String> {
+    let (valid, name) = valid_modes(provider);
+    (!valid.contains(&mode_id)).then(|| {
         format!(
-            "Invalid mode '{mode_id}' for Claude provider. Valid modes: {}",
-            CLAUDE_MODES.join(", ")
+            "Invalid mode '{mode_id}' for {name} provider. Valid modes: {}",
+            valid.join(", ")
         )
     })
 }
 
 /// Why a thinking option id cannot be stored, or `None` when it can.
-fn invalid_thinking(option_id: &str) -> Option<String> {
+///
+/// Codex's catalog is dynamic and not loaded when a setting is written, so any non-empty id is
+/// accepted; the provider rejects an unknown one at the next turn.
+fn invalid_thinking(provider: &str, option_id: &str) -> Option<String> {
+    if provider == CODEX {
+        return option_id.trim().is_empty().then(|| {
+            format!(
+                "Invalid thinking option '{option_id}' for Codex provider. Any non-empty id is accepted"
+            )
+        });
+    }
     let valid = providers::claude_thinking_option_ids();
     (!valid.contains(&option_id)).then(|| {
         format!(
@@ -108,8 +128,8 @@ pub(crate) async fn store_mode(
 }
 
 async fn apply_mode(state: &Arc<DaemonState>, request: &SetAgentModeRequest) -> Result<(), String> {
-    check(state, &request.agent_id).await?;
-    if let Some(error) = invalid_mode(&request.mode_id) {
+    let agent = check(state, &request.agent_id).await?;
+    if let Some(error) = invalid_mode(&agent.provider, &request.mode_id) {
         return Err(error);
     }
     store_mode(state, &request.agent_id, &request.mode_id).await
@@ -176,9 +196,12 @@ async fn apply_thinking(
     state: &Arc<DaemonState>,
     request: &SetAgentThinkingRequest,
 ) -> Result<(), String> {
-    check(state, &request.agent_id).await?;
+    let agent = check(state, &request.agent_id).await?;
     let thinking = request.thinking_option_id.clone();
-    if let Some(error) = thinking.as_deref().and_then(invalid_thinking) {
+    if let Some(error) = thinking
+        .as_deref()
+        .and_then(|option| invalid_thinking(&agent.provider, option))
+    {
         return Err(error);
     }
     let updated = update_agent(state, &request.agent_id, |agent| {
@@ -223,19 +246,23 @@ async fn apply_bundle(
     state: &Arc<DaemonState>,
     request: &AgentConfigApplyRequest,
 ) -> Result<Option<AgentProviderNotice>, String> {
-    check(state, &request.agent_id).await?;
+    let agent = check(state, &request.agent_id).await?;
     let config = &request.config;
     if patches_options(config) {
         return Err(OPTIONS_NOT_SUPPORTED.to_string());
     }
-    if let Some(error) = config.mode_id.as_deref().and_then(invalid_mode) {
+    if let Some(error) = config
+        .mode_id
+        .as_deref()
+        .and_then(|mode| invalid_mode(&agent.provider, mode))
+    {
         return Err(error);
     }
     let thinking = config.thinking_option_id.clone();
     if let Some(error) = thinking
         .as_ref()
         .and_then(Option::as_deref)
-        .and_then(invalid_thinking)
+        .and_then(|option| invalid_thinking(&agent.provider, option))
     {
         return Err(error);
     }
@@ -324,6 +351,34 @@ mod tests {
         assert_eq!(
             normalized_model(Some(" claude-opus-5-5 ")),
             Some("claude-opus-5-5".to_string())
+        );
+    }
+
+    #[test]
+    fn codex_modes_are_validated_against_the_codex_catalog() {
+        assert!(invalid_mode(CODEX, "auto").is_none());
+        assert!(invalid_mode(CODEX, "auto-review").is_none());
+        assert!(invalid_mode(CODEX, "full-access").is_none());
+
+        let error = invalid_mode(CODEX, "plan").expect("plan is a Claude-only mode");
+        assert!(error.contains("Codex"), "{error}");
+        assert!(!error.contains("Claude"), "{error}");
+    }
+
+    #[test]
+    fn codex_accepts_any_non_empty_thinking_option() {
+        assert!(invalid_thinking(CODEX, "high").is_none());
+        assert!(invalid_thinking(CODEX, "whatever-the-model-said").is_none());
+        assert!(invalid_thinking(CODEX, "   ").is_some());
+    }
+
+    #[test]
+    fn claude_mode_errors_keep_their_wording() {
+        assert_eq!(
+            invalid_mode(CLAUDE, "nope").as_deref(),
+            Some(
+                "Invalid mode 'nope' for Claude provider. Valid modes: plan, default, acceptEdits, auto, bypassPermissions"
+            )
         );
     }
 }

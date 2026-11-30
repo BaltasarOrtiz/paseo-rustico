@@ -1402,7 +1402,7 @@ mod tests {
             "create_agent",
             json!({
                 "title": "Fix",
-                "provider": "codex/gpt-5.4",
+                "provider": "opencode/gpt-5.4",
                 "initialPrompt": "Fix",
                 "workspaceId": "wks_1"
             }),
@@ -1411,7 +1411,7 @@ mod tests {
         .expect("registered")
         .expect("well formed");
 
-        assert_eq!(failure(outcome), "Unsupported provider: codex");
+        assert_eq!(failure(outcome), "Unsupported provider: opencode");
         assert!(state.agents.read().await.is_empty());
     }
 

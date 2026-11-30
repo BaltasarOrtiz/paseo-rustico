@@ -878,9 +878,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::AgentConfigApplyRequest(request)) => {
             Some(agent_config::apply_config(state, request).await)
         }
-        SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => Some(
-            providers::snapshot_message(request, state.claude_binary.as_deref()),
-        ),
+        SessionMessage::Known(KnownMessage::GetProvidersSnapshotRequest(request)) => {
+            Some(providers::snapshot_message(state, request).await)
+        }
         SessionMessage::Known(KnownMessage::FetchAgentRequest(request)) => {
             Some(agent_response(state, request).await)
         }
@@ -1639,12 +1639,12 @@ pub(crate) fn agent_snapshot(agent: &StoredAgent) -> AgentSnapshot {
         status: agent.last_status,
         capabilities: AgentCapabilities::stored(),
         current_mode_id: agent.last_mode_id.clone(),
-        // The app's mode control reads this list, so a Claude agent carries the four modes the
-        // provider snapshot offers; any other provider is one this daemon cannot drive.
-        available_modes: if agent.provider == providers::CLAUDE {
-            providers::claude_modes()
-        } else {
-            Vec::new()
+        // The app's mode control reads this list, so an agent carries the modes its own provider
+        // snapshot offers; any other provider is one this daemon cannot drive.
+        available_modes: match agent.provider.as_str() {
+            providers::CLAUDE => providers::claude_modes(),
+            providers::CODEX => providers::codex_modes(),
+            _ => Vec::new(),
         },
         persistence: agent
             .persistence

@@ -160,7 +160,7 @@ fn is_unacknowledged(
     !in_thread
         && sent
             .iter()
-            .any(|message| message.client_message_id == message_id)
+            .any(|message| message.client_message_id == message_id && !message.acknowledged)
 }
 
 fn names_message(item: &Value, message_id: &str) -> bool {
@@ -230,6 +230,7 @@ mod tests {
         let sent = vec![SentMessage {
             text: "one".to_string(),
             client_message_id: "client-3".to_string(),
+            acknowledged: false,
         }];
         assert!(is_unacknowledged(&thread(), &sent, "client-3"));
         assert_eq!(
@@ -242,6 +243,17 @@ mod tests {
         assert_eq!(
             resolve_or_refuse(&thread(), &sent, "missing").unwrap_err(),
             "Codex could not find user message missing in the current thread"
+        );
+        // A prompt a turn already acknowledged keeps the not-found wording even when a fork took
+        // its row out of the thread.
+        let acknowledged = vec![SentMessage {
+            text: "two".to_string(),
+            client_message_id: "client-4".to_string(),
+            acknowledged: true,
+        }];
+        assert_eq!(
+            resolve_or_refuse(&thread(), &acknowledged, "client-4").unwrap_err(),
+            "Codex could not find user message client-4 in the current thread"
         );
     }
 

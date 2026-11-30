@@ -98,6 +98,17 @@ pub struct SentMessage {
     pub text: String,
     /// The id the caller gave it.
     pub client_message_id: String,
+    /// Whether the provider already acknowledged it with a turn.
+    pub acknowledged: bool,
+}
+
+/// Marks the oldest prompt of the agent the provider had not acknowledged as acknowledged.
+fn acknowledge_oldest(messages: &mut HashMap<String, Vec<SentMessage>>, agent_id: &str) {
+    if let Some(entry) = messages.get_mut(agent_id) {
+        if let Some(message) = entry.iter_mut().find(|message| !message.acknowledged) {
+            message.acknowledged = true;
+        }
+    }
 }
 
 /// Drops the bookkeeping that only means something while an agent exists.
@@ -394,7 +405,22 @@ impl DaemonState {
             .push(SentMessage {
                 text: text.to_string(),
                 client_message_id: client_message_id.to_string(),
+                acknowledged: false,
             });
+    }
+
+    /// Marks the oldest submitted prompt the provider had not acknowledged as acknowledged.
+    ///
+    /// A rewind to a prompt that already ran must not read as one still in flight, which is why
+    /// the turn boundary is the acknowledgement and not the row still being in the thread.
+    pub fn acknowledge_client_message(&self, agent_id: &str) {
+        acknowledge_oldest(
+            &mut self
+                .sent_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            agent_id,
+        );
     }
 
     /// Whether an HTTP bearer token grants access. Always true when no password is configured,
@@ -532,7 +558,23 @@ mod tests {
         SentMessage {
             text: text.to_string(),
             client_message_id: id.to_string(),
+            acknowledged: false,
         }
+    }
+
+    #[test]
+    fn the_oldest_unacknowledged_prompt_is_the_one_a_turn_acknowledges() {
+        let mut messages = HashMap::from([(
+            "agt_a".to_string(),
+            vec![sent("one", "client-1"), sent("two", "client-2")],
+        )]);
+        acknowledge_oldest(&mut messages, "agt_a");
+        assert!(messages["agt_a"][0].acknowledged);
+        assert!(!messages["agt_a"][1].acknowledged);
+        acknowledge_oldest(&mut messages, "agt_a");
+        assert!(messages["agt_a"][1].acknowledged);
+        // An agent with nothing sent, or one that is gone, is not a panic.
+        acknowledge_oldest(&mut messages, "agt_missing");
     }
 
     #[test]

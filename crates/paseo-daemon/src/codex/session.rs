@@ -820,6 +820,9 @@ async fn event_loop(
                 reason = transport.closed() => match events.try_recv() {
                     // Everything the child wrote before it went away still belongs to this turn.
                     Ok(note) => Some(note),
+                    // A child this daemon closed itself (archive or delete giving up on the cancel
+                    // wait, a rewind, a retired session) cannot fail a turn that nobody waits for.
+                    Err(_) if reason == TransportError::Closed => return TurnResult::Canceled,
                     Err(_) => return TurnResult::Failed(exit_message(&reason)),
                 },
             }
@@ -2641,6 +2644,31 @@ mod tests {
                 .is_none(),
             "the closed session must not stay registered"
         );
+    }
+
+    #[tokio::test]
+    async fn closing_the_child_from_the_daemon_settles_the_turn_canceled() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport, events, Some("thr_1"));
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), Arc::clone(&session));
+        let (cancel, handle) = spawn_turn(&state, &agent, session, "hello");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify("turn/started", json!({ "turn": { "id": "turn_1" } }));
+        cancel.send(()).expect("cancel");
+        // The interrupt is in flight, so the turn is already inside its event loop.
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        // Archiving and deleting give up on the cancel wait and close the child themselves.
+        forget(&state, &agent.id);
+        assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
     }
 
     #[tokio::test]

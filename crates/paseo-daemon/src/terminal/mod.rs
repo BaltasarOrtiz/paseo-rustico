@@ -24,23 +24,44 @@ pub fn default_shell() -> String {
     }
 }
 
-/// The program and arguments a create request runs.
-fn program_and_args(spec: &CreateSpec) -> (String, Vec<String>) {
+/// The program, arguments and optional wrapper script a create request runs.
+///
+/// A `.cmd` or `.bat` target cannot be started by `CreateProcess` directly, so it becomes a generated
+/// batch file and `cmd.exe /d /s /c <script>`. The line is built for cmd.exe, not for an argv parser:
+/// portable-pty re-quotes every argument with MSVCRT rules, so a hand-quoted line passed as one
+/// argument is corrupted again (`windows-command.ts:50-100`).
+pub(crate) fn program_and_args(
+    spec: &CreateSpec,
+    script_dir: &Path,
+    id: &str,
+) -> Result<(String, Vec<String>, Option<std::path::PathBuf>), TerminalError> {
     let program = spec.command.clone().unwrap_or_else(default_shell);
     let args = spec.args.clone();
-    if cfg!(windows) && is_command_script(&program) {
-        let mut line = quote(&program);
-        for argument in &args {
-            line.push(' ');
-            line.push_str(&quote(argument));
-        }
-        let shell = default_shell();
-        return (
-            shell,
-            vec!["/d".to_string(), "/s".to_string(), "/c".to_string(), line],
-        );
+    if !cfg!(windows) || !is_command_script(&program) {
+        return Ok((program, args, None));
     }
-    (program, args)
+    let line = windows_script_line(&program, &args)?;
+    std::fs::create_dir_all(script_dir).map_err(|error| TerminalError::Spawn(error.to_string()))?;
+    let path = script_dir.join(format!("{id}.cmd"));
+    if path
+        .to_string_lossy()
+        .chars()
+        .any(|character| "&|<>^%!".contains(character))
+    {
+        return Err(TerminalError::Spawn(
+            "the terminal script path carries a cmd.exe metacharacter".to_string(),
+        ));
+    }
+    std::fs::write(&path, format!("@echo off\r\n{line}\r\n"))
+        .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+    let shell = default_shell();
+    let args = vec![
+        "/d".to_string(),
+        "/s".to_string(),
+        "/c".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    Ok((shell, args, Some(path)))
 }
 
 /// Whether the program is a batch script `ConPTY` cannot start on its own.
@@ -51,10 +72,40 @@ fn is_command_script(program: &str) -> bool {
     })
 }
 
-/// Quotes one token for a cmd.exe command line, doubling embedded quotes.
-fn quote(token: &str) -> String {
-    if token.is_empty() || token.contains([' ', '\t', '"']) {
-        return format!("\"{}\"", token.replace('"', "\"\""));
+/// The line a generated batch file runs for one program and its arguments.
+///
+/// Inside a batch file quotes make `&`, `|`, `<`, `>` and `^` literal and `%%` yields a literal
+/// percent. An argument with a double quote cannot be quoted twice safely through `cmd.exe`, so it is
+/// refused instead of silently split; upstream escapes it twice for its own `/c` line
+/// (`windows-command.ts:50-61`).
+fn windows_script_line(program: &str, args: &[String]) -> Result<String, TerminalError> {
+    let mut tokens = vec![quote_script_argument(program)?];
+    for argument in args {
+        tokens.push(quote_script_argument(argument)?);
     }
-    token.to_string()
+    Ok(tokens.join(" "))
+}
+
+/// Quotes one argument for a batch file line, doubling any percent sign.
+fn quote_script_argument(argument: &str) -> Result<String, TerminalError> {
+    if argument.contains(['\r', '\n']) {
+        return Err(TerminalError::Spawn(
+            "cmd.exe cannot pass an argument with a line break".to_string(),
+        ));
+    }
+    if argument.contains('"') {
+        return Err(TerminalError::Spawn(
+            "cmd.exe cannot pass an argument with a double quote".to_string(),
+        ));
+    }
+    let escaped = argument.replace('%', "%%");
+    let needs_quotes = escaped.is_empty()
+        || escaped
+            .chars()
+            .any(|character| character.is_whitespace() || "&|<>^()".contains(character));
+    Ok(if needs_quotes {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    })
 }

@@ -300,3 +300,73 @@ async fn an_owned_stream_tags_its_exit() {
     assert_eq!(exit["payload"]["subscriptionId"], json!(subscription_id));
     assert_eq!(exit["payload"]["terminalId"], json!(terminal_id));
 }
+
+#[tokio::test]
+async fn an_owned_release_detaches_the_terminal_stream() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake_with(&mut ws, json!({ "owned_subscriptions": true })).await;
+
+    let answer = ask(
+        &mut ws,
+        json!({ "type": "create_terminal_request", "requestId": "c-1", "cwd": forwarded(&cwd) }),
+        "create_terminal_response",
+    )
+    .await;
+    let terminal_id = answer["payload"]["terminal"]["id"]
+        .as_str()
+        .expect("terminal id")
+        .to_string();
+    let attached = attach(&mut ws, &terminal_id, "live").await;
+    let subscription_id = attached["subscriptionId"]
+        .as_str()
+        .expect("owned id")
+        .to_string();
+    let slot = u8::try_from(attached["slot"].as_u64().expect("slot")).expect("slot fits");
+
+    let released = ask(
+        &mut ws,
+        json!({ "type": "subscription.release.request", "requestId": "rel-1",
+                "subscriptionId": subscription_id }),
+        "subscription.release.response",
+    )
+    .await;
+    assert_eq!(
+        released["payload"]["subscriptionId"],
+        json!(subscription_id)
+    );
+
+    send_input(&mut ws, slot, "echo after-release\r").await;
+    let mut seen = String::new();
+    while let Some(item) = next_binary_or_timeout(&mut ws, Duration::from_millis(600)).await {
+        seen.push_str(&String::from_utf8_lossy(&item.payload));
+    }
+    assert!(
+        !seen.contains("after-release"),
+        "the released stream still received output: {seen:?}"
+    );
+    ask(
+        &mut ws,
+        json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": terminal_id }),
+        "kill_terminal_response",
+    )
+    .await;
+}
+
+/// The next binary terminal frame within the window, or `None`.
+async fn next_binary_or_timeout(ws: &mut Ws, wait: Duration) -> Option<TerminalFrame> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let message = tokio::time::timeout(left, ws.socket.next()).await.ok()??;
+        if let Message::Binary(bytes) = message.ok()? {
+            return TerminalFrame::decode(&bytes).ok();
+        }
+    }
+}

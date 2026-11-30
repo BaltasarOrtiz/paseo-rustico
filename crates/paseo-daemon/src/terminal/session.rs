@@ -22,6 +22,9 @@ pub enum TerminalError {
     /// The directory the request named is not absolute.
     #[error("cwd must be absolute path")]
     RelativeCwd,
+    /// The directory the request named does not exist or is not a directory.
+    #[error("cwd does not exist or is not a directory: {0}")]
+    MissingCwd(String),
     /// The PTY could not be created or the program could not be started.
     #[error("{0}")]
     Spawn(String),
@@ -41,6 +44,8 @@ pub struct Terminal {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     /// The socket that last claimed the viewport.
     owner: Mutex<Option<String>>,
+    /// Set once the reader thread has stopped.
+    read_finished: Arc<AtomicBool>,
     /// The tail of the previous chunk, kept only while it could be an unfinished query.
     pending: Mutex<Vec<u8>>,
     exited: AtomicBool,
@@ -95,6 +100,7 @@ impl Terminal {
             child,
 
             owner: Mutex::new(None),
+            read_finished: Arc::new(AtomicBool::new(false)),
             pending: Mutex::new(Vec::new()),
             exited: AtomicBool::new(false),
         }
@@ -116,6 +122,17 @@ impl Terminal {
     #[must_use]
     pub fn workspace_id(&self) -> Option<&str> {
         self.workspace_id.as_deref()
+    }
+
+    /// The flag the reader thread sets when it stops.
+    pub(crate) fn read_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.read_finished)
+    }
+
+    /// Whether the reader thread has stopped, which is how a test proves a killed terminal is gone.
+    #[must_use]
+    pub fn read_finished(&self) -> bool {
+        self.read_finished.load(Ordering::Acquire)
     }
 
     /// Whether the process is gone.
@@ -450,20 +467,28 @@ fn pending_tail(bytes: &[u8]) -> Vec<u8> {
 /// process died: `wait_loop` owns that verdict.
 pub(crate) fn read_loop(
     mut reader: Box<dyn Read + Send>,
-    terminal: Arc<Terminal>,
+    terminal: std::sync::Weak<Terminal>,
+    read_finished: Arc<AtomicBool>,
     on_output: impl Fn(&[u8]) + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
         loop {
+            // The thread holds no strong reference: when the terminal drops, its master closes and
+            // this read returns, so a killed terminal does not pin a thread and a screen forever.
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
+                    let Some(terminal) = terminal.upgrade() else {
+                        break;
+                    };
                     terminal.feed(&buffer[..read]);
+                    drop(terminal);
                     on_output(&buffer[..read]);
                 }
             }
         }
+        read_finished.store(true, Ordering::Release);
     })
 }
 

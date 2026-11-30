@@ -443,3 +443,50 @@ async fn terminal_collection_is_claimed() {
         "features = {features}"
     );
 }
+
+#[tokio::test]
+async fn an_owned_release_stops_the_directory_pushes() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake_owned(&mut ws).await;
+
+    let first = ask(
+        &mut ws,
+        json!({ "type": "subscribe_terminals_request", "requestId": "s-1", "cwd": forwarded(&cwd) }),
+        "terminals_changed",
+    )
+    .await;
+    let subscription_id = first["payload"]["subscriptionId"]
+        .as_str()
+        .expect("owned id")
+        .to_string();
+    let released = ask(
+        &mut ws,
+        json!({ "type": "subscription.release.request", "requestId": "rel-1",
+                "subscriptionId": subscription_id }),
+        "subscription.release.response",
+    )
+    .await;
+    assert_eq!(
+        released["payload"]["subscriptionId"],
+        json!(subscription_id)
+    );
+
+    let created = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = created["terminal"]["id"].as_str().expect("id").to_string();
+    while let Some(frame) = ws.try_next_json(Duration::from_millis(300)).await {
+        assert_ne!(
+            frame["message"]["type"], "terminals_changed",
+            "a released directory still pushed: {frame}"
+        );
+    }
+    ask(
+        &mut ws,
+        json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": id }),
+        "kill_terminal_response",
+    )
+    .await;
+}

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use paseo_proto::terminal::{TerminalInfo, TerminalSize};
@@ -74,6 +75,8 @@ impl CreateSpec {
 /// The registry of running terminals.
 pub struct TerminalManager {
     registry: Arc<Registry>,
+    /// Where the wrapper scripts for `.cmd`/`.bat` targets live.
+    script_dir: PathBuf,
 }
 
 struct Registry {
@@ -88,14 +91,21 @@ impl Default for TerminalManager {
 }
 
 impl TerminalManager {
-    /// Builds an empty registry.
+    /// Builds an empty registry that keeps its wrapper scripts under the system temp directory.
     #[must_use]
     pub fn new() -> Self {
+        Self::at(std::env::temp_dir().join("paseo-terminal-scripts"))
+    }
+
+    /// Builds an empty registry whose `.cmd`/`.bat` wrapper scripts live under `script_dir`.
+    #[must_use]
+    pub fn at(script_dir: PathBuf) -> Self {
         Self {
             registry: Arc::new(Registry {
                 terminals: Mutex::new(HashMap::new()),
                 events: broadcast::channel(EVENT_BACKLOG).0,
             }),
+            script_dir,
         }
     }
 
@@ -164,6 +174,9 @@ impl TerminalManager {
         if !Path::new(&spec.cwd).is_absolute() {
             return Err(TerminalError::RelativeCwd);
         }
+        if !Path::new(&spec.cwd).is_dir() {
+            return Err(TerminalError::MissingCwd(spec.cwd.clone()));
+        }
         let name = spec.name.clone().unwrap_or_else(|| {
             let in_directory = self
                 .registry
@@ -175,32 +188,36 @@ impl TerminalManager {
                 .count();
             format!("Terminal {}", in_directory + 1)
         });
+        let id = format!("term_{}", uuid::Uuid::new_v4().simple());
+        let (program, args, script) = program_and_args(spec, &self.script_dir, &id)?;
         let pty = native_pty_system();
         let pair = pty
             .openpty(pty_size(spec.size))
             .map_err(|error| TerminalError::Spawn(error.to_string()))?;
-        let (program, args) = program_and_args(spec);
         let mut command = portable_pty::CommandBuilder::new(program);
         command.args(args);
         command.cwd(&spec.cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "kitty");
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+        let child = match pair.slave.spawn_command(command) {
+            Ok(child) => child,
+            Err(error) => {
+                remove_script(script.as_deref());
+                return Err(TerminalError::Spawn(error.to_string()));
+            }
+        };
         drop(pair.slave);
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| TerminalError::Spawn(error.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+        let reader = pair.master.try_clone_reader().map_err(|error| {
+            remove_script(script.as_deref());
+            TerminalError::Spawn(error.to_string())
+        })?;
+        let writer = pair.master.take_writer().map_err(|error| {
+            remove_script(script.as_deref());
+            TerminalError::Spawn(error.to_string())
+        })?;
         let child = Arc::new(Mutex::new(child));
         let terminal = Arc::new(Terminal::new(
-            format!("term_{}", uuid::Uuid::new_v4().simple()),
+            id.clone(),
             name,
             spec.cwd.clone(),
             spec.workspace_id.clone(),
@@ -210,7 +227,6 @@ impl TerminalManager {
             pair.master,
             Arc::clone(&child),
         ));
-        let id = terminal.id().to_string();
         self.registry
             .terminals
             .lock()
@@ -220,13 +236,15 @@ impl TerminalManager {
         let output_id = id.clone();
         let exit_registry = Arc::clone(&self.registry);
         let exit_id = id.clone();
-        let _reader = read_loop(reader, Arc::clone(&terminal), move |bytes| {
+        let read_flag = terminal.read_flag();
+        let _reader = read_loop(reader, Arc::downgrade(&terminal), read_flag, move |bytes| {
             let _ = output_registry.events.send(TerminalEvent::Output {
                 terminal_id: output_id.clone(),
                 data: Arc::from(bytes),
             });
         });
         let _waiter = wait_loop(child, Arc::clone(&terminal), move || {
+            remove_script(script.as_deref());
             exit_registry
                 .terminals
                 .lock()
@@ -302,6 +320,13 @@ const fn pty_size(size: TerminalSize) -> portable_pty::PtySize {
     }
 }
 
+/// Deletes a wrapper script once its terminal is gone, ignoring an already missing file.
+fn remove_script(script: Option<&Path>) {
+    if let Some(path) = script {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Whether the candidate path is the root or lives under it, by path components.
 #[must_use]
 pub fn is_within(root: &str, candidate: &str) -> bool {
@@ -372,6 +397,85 @@ mod tests {
         terminal.feed(b"\x1b]2;fed-title\x07");
         assert_eq!(terminal.info().title.as_deref(), Some("fed-title"));
         manager.kill(terminal.id());
+    }
+
+    #[test]
+    fn a_batch_script_runs_with_a_spaced_path_and_metacharacter_arguments() {
+        let root = std::env::temp_dir().join(format!("paseo script {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("script directory");
+        let script = root.join("hello.cmd");
+        // %1 keeps its quotes, so the expanded line does not split at the ampersand.
+        std::fs::write(&script, "@echo off\r\necho ARG=[%1]\r\n").expect("write script");
+        let manager = TerminalManager::new();
+        let spec = CreateSpec {
+            command: Some(script.to_string_lossy().into_owned()),
+            args: vec!["hello world & more".to_string()],
+            ..CreateSpec::shell(root.to_string_lossy().into_owned(), None)
+        };
+        let terminal = manager.create(&spec).expect("spawn the script");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !terminal
+            .screen_text()
+            .contains("ARG=[\"hello world & more\"]")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the script did not receive its argument: {:?}",
+                terminal.screen_text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        manager.kill(terminal.id());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_cwd_is_refused() {
+        let manager = TerminalManager::new();
+        let missing = std::env::temp_dir().join(format!("paseo-missing-{}", uuid::Uuid::new_v4()));
+        let error = manager
+            .create(&CreateSpec::shell(missing.to_string_lossy(), None))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cwd does not exist or is not a directory"),
+            "error = {error}"
+        );
+    }
+
+    #[test]
+    fn a_killed_terminal_stops_its_reader() {
+        let manager = TerminalManager::new();
+        let (program, args) = if cfg!(windows) {
+            (
+                "ping.exe".to_string(),
+                vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "sleep 25".to_string()],
+            )
+        };
+        let spec = CreateSpec {
+            command: Some(program),
+            args,
+            ..CreateSpec::shell(std::env::temp_dir().to_string_lossy().into_owned(), None)
+        };
+        let terminal = manager.create(&spec).expect("spawn");
+        let flag = terminal.read_flag();
+        manager.kill(terminal.id());
+        // The test must release its own handle: the master is what unblocks the reader.
+        drop(terminal);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !flag.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "the reader thread outlived its terminal"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -294,6 +294,7 @@ impl DaemonState {
             tracing::warn!(%error, "could not read the server id; falling back to a random one");
             uuid::Uuid::new_v4().to_string()
         });
+        let terminal_scripts = home.root().join("terminal-scripts");
         Arc::new(Self {
             home,
             config: RwLock::new(config),
@@ -326,7 +327,7 @@ impl DaemonState {
             codex_permissions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
             codex_timelines: Mutex::new(HashMap::new()),
-            terminals: crate::terminal::TerminalManager::new(),
+            terminals: crate::terminal::TerminalManager::at(terminal_scripts),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
             mcp_token: uuid::Uuid::new_v4().to_string(),

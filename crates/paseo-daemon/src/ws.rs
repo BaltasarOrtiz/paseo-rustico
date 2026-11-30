@@ -1788,6 +1788,12 @@ fn release(
     subscriptions.checkout_diffs.remove(id);
     subscriptions.files.remove(id);
     subscriptions.modern_diffs.remove(id);
+    subscriptions
+        .terminal_streams
+        .retain(|_, stream| stream.id.as_deref() != Some(id.as_str()));
+    subscriptions
+        .terminal_directories
+        .retain(|_, directory| directory.id.as_deref() != Some(id.as_str()));
     SessionMessage::Known(KnownMessage::SubscriptionReleaseResponse(
         paseo_proto::subscriptions::SubscriptionReleaseResponse::to(request),
     ))

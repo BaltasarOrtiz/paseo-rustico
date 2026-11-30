@@ -623,3 +623,48 @@ async fn a_compaction_is_shown_once_for_both_channels() {
     assert_eq!(compactions.len(), 1, "events = {events:?}");
     assert_eq!(compactions[0]["item"]["status"], "completed");
 }
+
+#[tokio::test]
+async fn a_notification_row_reaches_only_a_capable_socket() {
+    use common::Ws as Socket;
+
+    let fixture = start(DaemonConfig::default()).await;
+    let mut legacy: Socket = fixture.harness.connect().await;
+    handshake(&mut legacy).await;
+    let mut modern = fixture.harness.connect().await;
+    modern
+        .send(json!({
+            "type": "hello",
+            "clientId": "it-notifications",
+            "clientType": "cli",
+            "protocolVersion": 1,
+            "capabilities": { "timeline_notifications": true }
+        }))
+        .await;
+    assert_eq!(
+        modern.next_json().await["message"]["payload"]["status"],
+        "server_info"
+    );
+
+    let agent_id = create_codex(&mut legacy, &fixture, &json!({})).await;
+    subscribe(&mut legacy, &agent_id).await;
+    subscribe(&mut modern, &agent_id).await;
+
+    send_prompt(&mut legacy, &agent_id, "!warn").await;
+
+    let capable = collect_until_settled(&mut modern, &agent_id).await;
+    assert!(
+        capable.iter().any(|event| event["type"] == "timeline"
+            && event["item"]["type"] == "notification"
+            && event["item"]["message"] == "careful"),
+        "events = {capable:?}"
+    );
+
+    let plain = collect_until_settled(&mut legacy, &agent_id).await;
+    assert!(
+        !plain
+            .iter()
+            .any(|event| event["type"] == "timeline" && event["item"]["type"] == "notification"),
+        "events = {plain:?}"
+    );
+}

@@ -193,6 +193,12 @@ fn handle_turn(lines: &mut impl Iterator<Item = String>, request: &Value) {
                 "turn": { "status": "failed", "error": { "message": "the fake turn failed" } }
             }),
         );
+    } else if prompt.starts_with("!warn") {
+        notify(
+            "warning",
+            &json!({ "threadId": THREAD_ID, "message": "careful" }),
+        );
+        complete("completed");
     } else if prompt.starts_with("!compact") {
         notify(
             "item/completed",

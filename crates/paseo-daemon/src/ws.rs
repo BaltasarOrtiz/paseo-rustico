@@ -41,9 +41,10 @@ use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, 
 use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
 use paseo_proto::terminal::ListTerminalsResponse;
 use paseo_proto::timeline::{
-    AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
+    AgentStreamEvent, AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
     FetchAgentTimelineResponse, SetTimelineSubscriptionResponse, TimelineCursor, TimelineDirection,
-    TimelineReplacementMessage, TimelineReplacementPayload, TimelineWindow,
+    TimelineEntry, TimelineItem, TimelineReplacementMessage, TimelineReplacementPayload,
+    TimelineWindow,
 };
 
 use crate::history::{self, projection::PageRequest};
@@ -64,6 +65,9 @@ const DIRECTORY_MAX_LIMIT: u32 = 200;
 
 /// How often a transcript watched by a socket is checked for new rows.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The capability a client advertises when it understands `notification` timeline rows.
+const TIMELINE_NOTIFICATIONS: &str = "timeline_notifications";
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -149,7 +153,18 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         .capabilities
         .as_ref()
         .is_some_and(|capabilities| capabilities.is_enabled("owned_subscriptions"));
-    serve_messages(&mut socket, state, owned).await;
+    // Older clients reject a notification timeline row, so the daemon must not send one
+    // (`client-capabilities.ts:42-45`, `session.ts:1584-1590`).
+    let notifications = hello
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.is_enabled(TIMELINE_NOTIFICATIONS));
+    let subscriptions = SocketState {
+        owned,
+        notifications,
+        ..SocketState::default()
+    };
+    serve_messages(&mut socket, state, subscriptions).await;
 }
 
 fn authenticate(state: &DaemonState, hello: &Hello) -> Result<(), RejectReason> {
@@ -266,7 +281,11 @@ async fn forward_feed(
     send_all(socket, message).await
 }
 
-async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: bool) {
+async fn serve_messages(
+    socket: &mut WebSocket,
+    state: Arc<DaemonState>,
+    mut subscriptions: SocketState,
+) {
     // One subscription id per accepted socket, so a subscribe-less fetch can echo a stable id
     // for the socket's lifetime without claiming `ownedSubscriptions`.
     let subscription_id = format!("legacy:{}", uuid::Uuid::new_v4());
@@ -279,10 +298,6 @@ async fn serve_messages(socket: &mut WebSocket, state: Arc<DaemonState>, owned: 
         changes: state.agent_changes.subscribe(),
         notices: state.agent_events.subscribe(),
         pushes: state.push_events.subscribe(),
-    };
-    let mut subscriptions = SocketState {
-        owned,
-        ..SocketState::default()
     };
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -448,9 +463,10 @@ async fn timeline_updates(
     state: &Arc<DaemonState>,
     subscriptions: &mut SocketState,
 ) -> Vec<SessionMessage> {
-    let mut updates = stream_updates(state, &mut subscriptions.timelines, None).await;
+    let allow = subscriptions.notifications;
+    let mut updates = stream_updates(state, &mut subscriptions.timelines, None, allow).await;
     for (id, watched) in &mut subscriptions.owned_timelines {
-        updates.extend(stream_updates(state, watched, Some(id)).await);
+        updates.extend(stream_updates(state, watched, Some(id), allow).await);
     }
     updates
 }
@@ -460,6 +476,8 @@ async fn timeline_updates(
 struct SocketState {
     /// Whether the client's hello asked for owned subscriptions, for the life of the socket.
     owned: bool,
+    /// Whether the client accepts `notification` timeline rows (`timeline_notifications`).
+    notifications: bool,
     /// Set by subscribing `fetch_agents_request`s: the latest one on a legacy socket, all of them on an
     /// owned one, where each holds its own scope.
     directories: Vec<AgentSubscription>,
@@ -578,8 +596,22 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<SessionMessage>) -> bool
     true
 }
 
+/// Whether a live event is a timeline row only a capable client accepts.
+fn hides_notification(event: &AgentStreamEvent) -> bool {
+    matches!(
+        event,
+        AgentStreamEvent::Timeline {
+            item: TimelineItem::Notification { .. },
+            ..
+        }
+    )
+}
+
 /// The `agent_stream` for a turn event, when the socket watches that agent.
 fn turn_messages(subscriptions: &SocketState, notice: &AgentNotice) -> Vec<SessionMessage> {
+    if !subscriptions.notifications && hides_notification(&notice.event) {
+        return Vec::new();
+    }
     let message = |tag: Option<&str>| {
         SessionMessage::Known(KnownMessage::AgentStream(Box::new(
             AgentStreamMessage::turn(
@@ -667,6 +699,7 @@ async fn stream_updates(
     state: &Arc<DaemonState>,
     watched: &mut HashMap<String, WatchedTimeline>,
     tag: Option<&str>,
+    notifications: bool,
 ) -> Vec<SessionMessage> {
     let mut messages = Vec::new();
     for (id, position) in watched.iter_mut() {
@@ -701,6 +734,9 @@ async fn stream_updates(
             continue;
         }
         for row in snapshot.rows.iter().skip(position.sent_rows) {
+            if !notifications && matches!(row.item, TimelineItem::Notification { .. }) {
+                continue;
+            }
             messages.push(SessionMessage::Known(KnownMessage::AgentStream(Box::new(
                 AgentStreamMessage::timeline(
                     id.clone(),
@@ -907,7 +943,7 @@ async fn dispatch(
             ))
         }
         SessionMessage::Known(KnownMessage::FetchAgentTimelineRequest(request)) => {
-            Some(timeline_response(state, request).await)
+            Some(timeline_response(state, request, subscriptions.notifications).await)
         }
         SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
             Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
@@ -1454,6 +1490,7 @@ async fn agent_response(state: &DaemonState, request: &FetchAgentRequest) -> Ses
 async fn timeline_response(
     state: &Arc<DaemonState>,
     request: &FetchAgentTimelineRequest,
+    notifications: bool,
 ) -> SessionMessage {
     let direction = request.direction.unwrap_or(if request.cursor.is_some() {
         TimelineDirection::After
@@ -1504,6 +1541,7 @@ async fn timeline_response(
                 &mut page,
                 &sent_messages(state, &agent.id),
             );
+            retain_visible(&mut page.entries, notifications);
             let cursor_at = |seq: Option<u64>| {
                 seq.map(|seq| TimelineCursor {
                     epoch: epoch.clone(),
@@ -1540,6 +1578,13 @@ async fn timeline_response(
     SessionMessage::Known(KnownMessage::FetchAgentTimelineResponse(Box::new(
         FetchAgentTimelineResponse { payload },
     )))
+}
+
+/// Drops the rows a socket did not say it understands.
+fn retain_visible(entries: &mut Vec<TimelineEntry>, notifications: bool) {
+    if !notifications {
+        entries.retain(|entry| !matches!(entry.item, TimelineItem::Notification { .. }));
+    }
 }
 
 /// The ids callers gave this agent's messages, in the order they were given.
@@ -2183,8 +2228,11 @@ async fn diff_updates(
 #[cfg(test)]
 mod tests {
     use super::{
-        config_payload, constant_time_eq, derive_workspace_status, dispatch, pushed_to, SocketState,
+        config_payload, constant_time_eq, derive_workspace_status, dispatch, pushed_to,
+        retain_visible, SocketState,
     };
+
+    use paseo_proto::timeline::{TimelineEntry, TimelineItem};
 
     use std::sync::Arc;
 
@@ -2534,5 +2582,40 @@ mod tests {
             1,
             "a legacy socket hears everything"
         );
+    }
+
+    #[test]
+    fn a_socket_without_the_capability_never_sees_a_notification_row() {
+        let entry = |item: TimelineItem| TimelineEntry {
+            provider: "codex".to_string(),
+            item,
+            timestamp: "2026-01-02T03:04:05Z".to_string(),
+            seq_start: 1,
+            seq_end: 1,
+            source_seq_ranges: Vec::new(),
+            collapsed: Vec::new(),
+        };
+        let rows = || {
+            vec![
+                entry(TimelineItem::Notification {
+                    level: "warning".to_string(),
+                    message: "careful".to_string(),
+                }),
+                entry(TimelineItem::AssistantMessage {
+                    text: "hello".to_string(),
+                    message_id: None,
+                }),
+            ]
+        };
+        let mut legacy = rows();
+        retain_visible(&mut legacy, false);
+        assert_eq!(legacy.len(), 1);
+        assert!(matches!(
+            legacy[0].item,
+            TimelineItem::AssistantMessage { .. }
+        ));
+        let mut modern = rows();
+        retain_visible(&mut modern, true);
+        assert_eq!(modern.len(), 2);
     }
 }

@@ -545,14 +545,52 @@ async fn drive_turn(
         return TurnResult::Failed("Codex app-server did not return thread id".to_string());
     };
     let params = turn_start_params(agent, &thread_id, prompt);
-    if let Err(error) = session
-        .transport
-        .request_with_timeout("turn/start", params, TURN_START_TIMEOUT)
-        .await
-    {
-        return TurnResult::Failed(format!("Could not start the Codex turn: {error}"));
+    match start_native_turn(&session.transport, params, &mut cancelled).await {
+        Ok(cancel_requested) => {
+            event_loop(
+                session,
+                state,
+                &agent.id,
+                &thread_id,
+                cancelled,
+                cancel_requested,
+            )
+            .await
+        }
+        Err(SetupError::Canceled) => {
+            // The turn never got its acknowledgement, so nothing is left to interrupt: the child
+            // goes with the cancel, exactly as a cancelled setup call does.
+            session.transport.close();
+            TurnResult::Canceled
+        }
+        Err(SetupError::Failed(message)) => {
+            TurnResult::Failed(format!("Could not start the Codex turn: {message}"))
+        }
     }
-    event_loop(session, state, &agent.id, &thread_id, cancelled).await
+}
+
+/// Starts the native turn, honouring a cancel while the acknowledgement is in flight.
+///
+/// A cancel that races the acknowledgement is not a dead child: the ack normally lands at once, so
+/// it gets `INTERRUPT_TIMEOUT` to arrive and the turn is interrupted from the event loop instead.
+/// The returned flag tells the loop that the cancel was already asked for.
+async fn start_native_turn(
+    transport: &CodexTransport,
+    params: Value,
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<bool, SetupError> {
+    let call = transport.request_with_timeout("turn/start", params, TURN_START_TIMEOUT);
+    tokio::pin!(call);
+    tokio::select! {
+        answer = &mut call => answer
+            .map(|_| false)
+            .map_err(|error| SetupError::Failed(error.to_string())),
+        _ = &mut *cancelled => match tokio::time::timeout(INTERRUPT_TIMEOUT, &mut call).await {
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(error)) => Err(SetupError::Failed(error.to_string())),
+            Err(_) => Err(SetupError::Canceled),
+        },
+    }
 }
 
 async fn ensure_thread(
@@ -738,6 +776,7 @@ async fn event_loop(
     agent_id: &str,
     thread_id: &str,
     mut cancelled: oneshot::Receiver<()>,
+    cancel_requested: bool,
 ) -> TurnResult {
     let transport = session.transport.clone();
     let buffers = &mut session.buffers;
@@ -748,7 +787,11 @@ async fn event_loop(
         agent_id,
         thread_id,
         native_turn_id: None,
-        phase: CancelPhase::Armed,
+        phase: if cancel_requested {
+            CancelPhase::Pending
+        } else {
+            CancelPhase::Armed
+        },
         usage: None,
     };
     let mut pending: VecDeque<CodexNotification> = VecDeque::new();
@@ -2588,6 +2631,45 @@ mod tests {
         cancel.send(()).expect("cancel");
         assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
         assert!(probe.is_closed(), "a cancelled setup must close the child");
+        assert!(
+            state
+                .codex_sessions
+                .lock()
+                .unwrap()
+                .get(&agent.id)
+                .is_none(),
+            "the closed session must not stay registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_turn_start_never_answers_closes_the_child() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let probe = transport.clone();
+        let session = shared(transport, events, Some("thr_1"));
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), Arc::clone(&session));
+        let (cancel, handle) = spawn_turn(&state, &agent, session, "hello");
+        let list = expect(&mut server, "thread/loaded/list").await;
+        server.respond(&list, json!({ "data": ["thr_1"] }));
+        // `turn/start` is in flight and the child never answers it.
+        let _turn = expect(&mut server, "turn/start").await;
+        cancel.send(()).expect("cancel");
+        let settled = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("a cancel during turn/start must settle the turn");
+        assert_eq!(settled.unwrap(), TurnResult::Canceled);
+        assert!(
+            probe.is_closed(),
+            "a cancelled turn/start must close the child"
+        );
         assert!(
             state
                 .codex_sessions

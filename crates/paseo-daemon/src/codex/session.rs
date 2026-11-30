@@ -281,6 +281,9 @@ async fn create(
         .handshake()
         .await
         .map_err(|error| SessionError::Handshake(error.to_string()))?;
+    // A child may ask for permission at any point after the handshake, so its handlers are in
+    // place before the first turn and they answer through the Codex registry only.
+    crate::codex::permissions::install(&transport, state, &agent.id);
     let thread_id = agent
         .persistence
         .as_ref()
@@ -478,6 +481,14 @@ async fn event_loop(
                         }
                     }
                     "turn/completed" => return settle_turn(&note.params, usage),
+                    "serverRequest/resolved" => {
+                        crate::codex::permissions::resolve_server_request(
+                            state,
+                            agent_id,
+                            &note.params,
+                        )
+                        .await;
+                    }
                     "thread/tokenUsage/updated" => {
                         if let Some(parsed) = usage_from(&note.params) {
                             usage = Some(parsed);
@@ -1538,6 +1549,77 @@ mod tests {
             json!({ "turn": { "status": "interrupted" } }),
         );
         assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+    }
+
+    #[tokio::test]
+    async fn a_server_request_resolution_cancels_the_pending_elicitation() {
+        use paseo_proto::permissions::{PermissionRequest, PermissionResponse};
+
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        crate::codex::permissions::install(&transport, &state, &agent.id);
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+
+        server.send(json!({
+            "id": 9,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "serverName": "paseo",
+                "mode": "form",
+                "message": "Approve the tool",
+                "requestedSchema": {}
+            }
+        }));
+        let request: PermissionRequest = match next_event(&mut notices).await {
+            AgentStreamEvent::PermissionRequested { request, .. } => *request,
+            other => panic!("expected a permission request, got {other:?}"),
+        };
+        assert_eq!(request.name, "CodexMcpElicitation");
+
+        server.notify("serverRequest/resolved", json!({ "requestId": 9 }));
+        let response = server.next().await;
+        assert_eq!(response["id"], 9);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "cancel", "content": null, "_meta": null })
+        );
+        match next_event(&mut notices).await {
+            AgentStreamEvent::PermissionResolved {
+                provider,
+                request_id,
+                resolution,
+            } => {
+                assert_eq!(provider, "codex");
+                assert_eq!(request_id, request.id);
+                assert_eq!(
+                    resolution,
+                    PermissionResponse::Deny {
+                        selected_action_id: None,
+                        message: None,
+                        interrupt: Some(true)
+                    }
+                );
+            }
+            other => panic!("expected a permission resolution, got {other:?}"),
+        }
+        assert!(state.codex_permissions.lock().unwrap().is_empty());
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
     }
 
     #[tokio::test]

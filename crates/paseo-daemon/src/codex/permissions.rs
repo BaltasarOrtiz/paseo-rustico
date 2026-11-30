@@ -1,0 +1,1263 @@
+//! Permission prompts between `codex app-server` and the app.
+//!
+//! The child asks its client before it runs a command, applies a file change, asks the user a
+//! question or opens an MCP elicitation. Each one is a JSON-RPC request from the child, so it is
+//! held in this module's own registry — never Claude's stdin registry — and answered with the
+//! literal shape its method expects.
+
+use std::sync::Arc;
+
+use paseo_proto::permissions::{PermissionKind, PermissionRequest, PermissionResponse};
+use serde_json::{json, Map, Value};
+use tokio::sync::oneshot;
+
+use crate::codex::transport::{request_handler, CodexTransport};
+use crate::providers::CODEX;
+use crate::state::DaemonState;
+
+/// The child asks to run a command.
+pub const COMMAND_APPROVAL: &str = "item/commandExecution/requestApproval";
+
+/// The child asks to apply a file change.
+pub const FILE_CHANGE_APPROVAL: &str = "item/fileChange/requestApproval";
+
+/// The child asks the user a question.
+pub const USER_INPUT: &str = "item/tool/requestUserInput";
+
+/// The same question under the name older builds send.
+pub const LEGACY_USER_INPUT: &str = "tool/requestUserInput";
+
+/// The child asks to open an MCP elicitation.
+pub const ELICITATION: &str = "mcpServer/elicitation/request";
+
+/// Every method a child asks through (`codex-app-server-agent.ts:4416-4430`).
+pub const METHODS: [&str; 5] = [
+    COMMAND_APPROVAL,
+    FILE_CHANGE_APPROVAL,
+    USER_INPUT,
+    LEGACY_USER_INPUT,
+    ELICITATION,
+];
+
+/// What a pending Codex request must be answered with.
+#[derive(Debug, Clone)]
+pub enum PendingKind {
+    /// A command or a file change: `{ "decision": ... }`.
+    Tool,
+    /// A user-input form: `{ "answers": ... }`, keyed by question id.
+    Question {
+        /// The questions the app was shown, already normalized.
+        questions: Vec<Value>,
+    },
+    /// An MCP elicitation: `{ "action": ..., "content": ..., "_meta": null }`.
+    Elicitation,
+}
+
+/// One child request waiting for the app.
+pub struct PendingCodexPermission {
+    /// The agent that asks.
+    pub agent_id: String,
+    /// The child's numeric JSON-RPC id, which is what `serverRequest/resolved` names.
+    pub request_id: u64,
+    /// How the answer is written.
+    pub kind: PendingKind,
+    /// Hands the JSON-RPC result to the task that answers the child.
+    pub decide: oneshot::Sender<Value>,
+}
+
+fn registry(
+    state: &DaemonState,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, PendingCodexPermission>> {
+    state
+        .codex_permissions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Which request a handler serves.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Command,
+    FileChange,
+    UserInput,
+    Elicitation,
+}
+
+/// Installs the handlers a Codex child asks through on the session's transport.
+///
+/// Every handler holds its question in this module's registry, so Claude's stdin writer can never
+/// answer a Codex request and this registry can never answer one of Claude's.
+pub fn install(transport: &CodexTransport, state: &Arc<DaemonState>, agent_id: &str) {
+    for (method, kind) in [
+        (COMMAND_APPROVAL, Kind::Command),
+        (FILE_CHANGE_APPROVAL, Kind::FileChange),
+        (USER_INPUT, Kind::UserInput),
+        (LEGACY_USER_INPUT, Kind::UserInput),
+        (ELICITATION, Kind::Elicitation),
+    ] {
+        let state = Arc::clone(state);
+        let agent = agent_id.to_string();
+        transport.set_request_handler(
+            method,
+            request_handler(move |id, params| {
+                let state = Arc::clone(&state);
+                let agent = agent.clone();
+                async move { handle(state, &agent, id, kind, params).await }
+            }),
+        );
+    }
+}
+
+async fn handle(
+    state: Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    kind: Kind,
+    params: Value,
+) -> Result<Value, String> {
+    match kind {
+        Kind::Command => command_approval(&state, agent_id, request_id, &params).await,
+        Kind::FileChange => file_change_approval(&state, agent_id, request_id, &params).await,
+        Kind::UserInput => user_input(&state, agent_id, request_id, &params).await,
+        Kind::Elicitation => elicitation(&state, agent_id, request_id, &params).await,
+    }
+}
+
+/// Shows the question to the app and waits for its answer, as the JSON-RPC result.
+async fn ask(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    permission: PermissionRequest,
+    kind: PendingKind,
+) -> Result<Value, String> {
+    let id = permission.id.clone();
+    let (decide, decided) = oneshot::channel();
+    registry(state).insert(
+        id,
+        PendingCodexPermission {
+            agent_id: agent_id.to_string(),
+            request_id,
+            kind,
+            decide,
+        },
+    );
+    crate::permissions::announce_request(state, agent_id, &permission).await;
+    decided
+        .await
+        .map_err(|_| "Codex permission request was withdrawn".to_string())
+}
+
+/// The `threadId` and `turnId` every request carries, as the app's metadata.
+fn identity_metadata(params: &Value) -> Map<String, Value> {
+    let mut metadata = Map::new();
+    for key in ["threadId", "turnId"] {
+        if let Some(value) = params.get(key).filter(|value| !value.is_null()) {
+            metadata.insert(key.to_string(), value.clone());
+        }
+    }
+    metadata
+}
+
+/// A non-empty, trimmed string field.
+fn text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+async fn command_approval(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    params: &Value,
+) -> Result<Value, String> {
+    let item_id = text(params, "itemId").unwrap_or_default();
+    let command = text(params, "command");
+    let approval_id = text(params, "approvalId").unwrap_or_else(|| item_id.clone());
+    let mut input = Map::new();
+    if let Some(command) = &command {
+        input.insert("command".to_string(), json!(command));
+    }
+    if let Some(cwd) = text(params, "cwd") {
+        input.insert("cwd".to_string(), json!(cwd));
+    }
+    let input = Value::Object(input);
+    let mut metadata = identity_metadata(params);
+    metadata.insert("itemId".to_string(), json!(item_id));
+    let permission = PermissionRequest {
+        id: format!("permission-{approval_id}"),
+        provider: CODEX.to_string(),
+        name: "CodexBash".to_string(),
+        kind: PermissionKind::Tool,
+        title: Some(command.map_or_else(
+            || "Run command".to_string(),
+            |command| format!("Run command: {command}"),
+        )),
+        description: text(params, "reason"),
+        detail: Some(crate::history::claude::tool_detail("shell", &input, None)),
+        input: input.as_object().cloned(),
+        suggestions: None,
+        actions: None,
+        metadata: Some(metadata),
+    };
+    ask(state, agent_id, request_id, permission, PendingKind::Tool).await
+}
+
+async fn file_change_approval(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    params: &Value,
+) -> Result<Value, String> {
+    let item_id = text(params, "itemId").unwrap_or_default();
+    let reason = text(params, "reason");
+    let mut metadata = identity_metadata(params);
+    metadata.insert("itemId".to_string(), json!(item_id));
+    // Upstream shows the pending tool call's detail; this daemon keeps none, so the reason is all
+    // the app can be told without inventing a file the child never named here.
+    let detail = json!({ "type": "unknown", "input": { "reason": reason }, "output": null });
+    let permission = PermissionRequest {
+        id: format!("permission-{item_id}"),
+        provider: CODEX.to_string(),
+        name: "CodexFileChange".to_string(),
+        kind: PermissionKind::Tool,
+        title: Some("Apply file changes".to_string()),
+        description: reason,
+        detail: Some(detail),
+        input: None,
+        suggestions: None,
+        actions: None,
+        metadata: Some(metadata),
+    };
+    ask(state, agent_id, request_id, permission, PendingKind::Tool).await
+}
+
+async fn user_input(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    params: &Value,
+) -> Result<Value, String> {
+    let item_id = text(params, "itemId").unwrap_or_default();
+    let questions = ready_questions(params.get("questions").unwrap_or(&Value::Null));
+    let mut metadata = identity_metadata(params);
+    metadata.insert("itemId".to_string(), json!(item_id));
+    metadata.insert("questions".to_string(), Value::Array(questions.clone()));
+    let permission = PermissionRequest {
+        id: format!("permission-{item_id}"),
+        provider: CODEX.to_string(),
+        name: "request_user_input".to_string(),
+        kind: PermissionKind::Question,
+        title: Some("Question".to_string()),
+        description: None,
+        detail: Some(json!({
+            "type": "plain_text",
+            "text": formatted_questions(&questions),
+            "icon": "brain",
+        })),
+        input: Some(Map::from_iter([(
+            "questions".to_string(),
+            Value::Array(questions.clone()),
+        )])),
+        suggestions: None,
+        actions: None,
+        metadata: Some(metadata),
+    };
+    ask(
+        state,
+        agent_id,
+        request_id,
+        permission,
+        PendingKind::Question { questions },
+    )
+    .await
+}
+
+/// Whether an elicitation names fields the child requires an answer for.
+fn has_required_fields(params: &Value) -> bool {
+    params
+        .get("requestedSchema")
+        .and_then(|schema| schema.get("required"))
+        .and_then(Value::as_array)
+        .is_some_and(|required| !required.is_empty())
+}
+
+async fn elicitation(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    request_id: u64,
+    params: &Value,
+) -> Result<Value, String> {
+    let mode = text(params, "mode").unwrap_or_default();
+    if mode == "url" || has_required_fields(params) {
+        return Ok(json!({ "action": "decline", "content": null, "_meta": null }));
+    }
+    let server = text(params, "serverName").unwrap_or_default();
+    let mut metadata = Map::new();
+    metadata.insert("threadId".to_string(), json!(text(params, "threadId")));
+    metadata.insert(
+        "turnId".to_string(),
+        params.get("turnId").cloned().unwrap_or(Value::Null),
+    );
+    metadata.insert("serverName".to_string(), json!(server));
+    metadata.insert(
+        "elicitationId".to_string(),
+        params.get("elicitationId").cloned().unwrap_or(Value::Null),
+    );
+    let input = json!({
+        "mode": mode,
+        "requestedSchema": params.get("requestedSchema").cloned().unwrap_or(Value::Null),
+        "url": params.get("url").cloned().unwrap_or(Value::Null),
+    });
+    let permission = PermissionRequest {
+        id: format!("permission-{}", uuid::Uuid::new_v4()),
+        provider: CODEX.to_string(),
+        name: "CodexMcpElicitation".to_string(),
+        kind: PermissionKind::Tool,
+        title: Some(format!("MCP approval: {server}")),
+        description: text(params, "message"),
+        detail: None,
+        input: input.as_object().cloned(),
+        suggestions: None,
+        actions: None,
+        metadata: Some(metadata),
+    };
+    ask(
+        state,
+        agent_id,
+        request_id,
+        permission,
+        PendingKind::Elicitation,
+    )
+    .await
+}
+
+/// The questions upstream keeps: an id, a header, the question itself, and an option needs a label.
+fn ready_questions(raw: &Value) -> Vec<Value> {
+    raw.as_array()
+        .map(|items| items.iter().filter_map(ready_question).collect())
+        .unwrap_or_default()
+}
+
+fn ready_question(item: &Value) -> Option<Value> {
+    let id = text(item, "id")?;
+    let header = text(item, "header")?;
+    let question = text(item, "question")?;
+    let options: Vec<Value> = item
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| options.iter().filter_map(ready_option).collect())
+        .unwrap_or_default();
+    let mut ready = Map::new();
+    ready.insert("id".to_string(), json!(id));
+    ready.insert("header".to_string(), json!(header));
+    ready.insert("question".to_string(), json!(question));
+    ready.insert("options".to_string(), Value::Array(options));
+    for flag in ["multiSelect", "isOther", "isSecret"] {
+        if item.get(flag).and_then(Value::as_bool) == Some(true) {
+            ready.insert(flag.to_string(), json!(true));
+        }
+    }
+    Some(Value::Object(ready))
+}
+
+fn ready_option(option: &Value) -> Option<Value> {
+    let label = text(option, "label")?;
+    let mut ready = Map::from_iter([("label".to_string(), json!(label))]);
+    if let Some(description) = text(option, "description") {
+        ready.insert("description".to_string(), json!(description));
+    }
+    Some(Value::Object(ready))
+}
+
+/// The one-line-per-question text upstream shows above the form.
+fn formatted_questions(questions: &[Value]) -> String {
+    questions
+        .iter()
+        .map(|question| {
+            let header = question.get("header").and_then(Value::as_str).unwrap_or("");
+            let text = question
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut lines = vec![format!("{header}: {text}")];
+            let labels: Vec<&str> = question
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|options| {
+                    options
+                        .iter()
+                        .filter_map(|option| option.get("label").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !labels.is_empty() {
+                lines.push(format!("Options: {}", labels.join(", ")));
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim()
+        .to_string()
+}
+
+/// The label one question was answered with, as the app wrote it under the header or the text.
+fn chosen_labels(question: &Value, answers: &Map<String, Value>) -> Vec<String> {
+    let raw = ["header", "question"].iter().find_map(|key| {
+        question
+            .get(*key)
+            .and_then(Value::as_str)
+            .and_then(|name| answers.get(name))
+            .and_then(Value::as_str)
+    });
+    let Some(raw) = raw.map(str::trim).filter(|answer| !answer.is_empty()) else {
+        return Vec::new();
+    };
+    if question.get("multiSelect").and_then(Value::as_bool) == Some(true) {
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    vec![raw.to_string()]
+}
+
+fn first_option(question: &Value) -> Option<String> {
+    question
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| options.first())
+        .and_then(|option| option.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
+/// The `answers` map a question answer delivers, keyed by question id.
+fn answers(questions: &[Value], response: Option<&PermissionResponse>) -> Value {
+    // A refusal delivers nothing at all, which is how upstream answers a dismissed question.
+    if !matches!(response, Some(PermissionResponse::Allow { .. })) {
+        return Value::Object(Map::new());
+    }
+    let provided = response
+        .and_then(|response| match response {
+            PermissionResponse::Allow { updated_input, .. } => updated_input.as_ref(),
+            PermissionResponse::Deny { .. } => None,
+        })
+        .and_then(|input| input.get("answers"))
+        .and_then(Value::as_object);
+    let mut out = Map::new();
+    for question in questions {
+        let Some(id) = question.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let labels = provided
+            .map(|answers| chosen_labels(question, answers))
+            .filter(|labels| !labels.is_empty())
+            .or_else(|| first_option(question).map(|label| vec![label]))
+            .unwrap_or_default();
+        if !labels.is_empty() {
+            out.insert(id.to_string(), json!({ "answers": labels }));
+        }
+    }
+    Value::Object(out)
+}
+
+/// The literal decision a tool or elicitation answer maps to (`codex-app-server-agent.ts:709-715`).
+fn decision(response: &PermissionResponse) -> &'static str {
+    match response {
+        PermissionResponse::Allow { .. } => "accept",
+        PermissionResponse::Deny {
+            interrupt: Some(true),
+            ..
+        } => "cancel",
+        PermissionResponse::Deny { .. } => "decline",
+    }
+}
+
+fn tool_decision(response: &PermissionResponse) -> Value {
+    json!({ "decision": decision(response) })
+}
+
+fn elicitation_decision(response: &PermissionResponse) -> Value {
+    let action = decision(response);
+    let content = if action == "accept" {
+        json!({})
+    } else {
+        Value::Null
+    };
+    json!({ "action": action, "content": content, "_meta": null })
+}
+
+/// What the child is told when its request is abandoned because the turn is gone.
+fn withdrawal(kind: &PendingKind) -> Value {
+    match kind {
+        PendingKind::Tool => json!({ "decision": "cancel" }),
+        PendingKind::Question { .. } => json!({ "answers": {} }),
+        PendingKind::Elicitation => json!({ "action": "cancel", "content": null, "_meta": null }),
+    }
+}
+
+/// Answers a pending Codex request with the app's response.
+///
+/// `false` when nothing is pending under that id for that agent, which is how a second answer and a
+/// foreign agent's answer are ignored.
+pub async fn resolve(
+    state: &Arc<DaemonState>,
+    permission_id: &str,
+    agent_id: Option<&str>,
+    response: &PermissionResponse,
+) -> bool {
+    let entry = {
+        let mut pending = registry(state);
+        let Some(entry) = pending.get(permission_id) else {
+            return false;
+        };
+        if agent_id.is_some_and(|agent| agent != entry.agent_id) {
+            return false;
+        }
+        let Some(entry) = pending.remove(permission_id) else {
+            return false;
+        };
+        entry
+    };
+    let result = match &entry.kind {
+        PendingKind::Tool => tool_decision(response),
+        PendingKind::Question { questions } => {
+            json!({ "answers": answers(questions, Some(response)) })
+        }
+        PendingKind::Elicitation => elicitation_decision(response),
+    };
+    let _ = entry.decide.send(result);
+    crate::permissions::settle_request(state, &entry.agent_id, permission_id, response).await;
+    true
+}
+
+/// Clears the agent's pending requests because its turn is over.
+///
+/// The child is answered with a refusal so it stops waiting, but the app sees no resolution: it
+/// never answered, and upstream clears these without one too.
+pub async fn cancel_all(state: &Arc<DaemonState>, agent_id: &str) {
+    let taken: Vec<(String, PendingCodexPermission)> = {
+        let mut pending = registry(state);
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, entry)| entry.agent_id == agent_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter()
+            .filter_map(|id| pending.remove(id).map(|entry| (id.clone(), entry)))
+            .collect()
+    };
+    for (id, entry) in taken {
+        let _ = entry.decide.send(withdrawal(&entry.kind));
+        crate::permissions::forget_pending(state, agent_id, &id).await;
+    }
+}
+
+/// A question the app withdraws instead of answering.
+fn withdrawn() -> PermissionResponse {
+    PermissionResponse::Deny {
+        selected_action_id: None,
+        message: None,
+        interrupt: Some(true),
+    }
+}
+
+/// Handles `serverRequest/resolved`: the child withdrew an MCP elicitation it asked.
+///
+/// The notification names the child's request id, so exactly that pending elicitation is cancelled.
+/// A resolution that names nothing pending cancels nothing — never the wrong request. Only a
+/// resolution without a usable id falls back to the agent's only pending elicitation, which is what
+/// an older child that does not name the request needs.
+pub async fn resolve_server_request(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    params: &Value,
+) -> bool {
+    let named = params.get("requestId").and_then(Value::as_u64);
+    let elicitations: Vec<(String, u64)> = registry(state)
+        .iter()
+        .filter(|(_, entry)| {
+            entry.agent_id == agent_id && matches!(entry.kind, PendingKind::Elicitation)
+        })
+        .map(|(id, entry)| (id.clone(), entry.request_id))
+        .collect();
+    let target = match named {
+        Some(named) => elicitations
+            .iter()
+            .find(|(_, request_id)| *request_id == named)
+            .map(|(id, _)| id.clone()),
+        None => match elicitations.as_slice() {
+            [(id, _)] => Some(id.clone()),
+            _ => None,
+        },
+    };
+    let Some(id) = target else {
+        tracing::debug!(
+            ?named,
+            pending = elicitations.len(),
+            "codex a server request resolution matches no pending elicitation"
+        );
+        return false;
+    };
+    resolve(state, &id, Some(agent_id), &withdrawn()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use paseo_model::agent::StoredAgent;
+    use paseo_proto::permissions::{
+        AgentPermissionResponseMessage, PermissionRequest, PermissionResponse,
+    };
+    use paseo_proto::session::{KnownMessage, SessionMessage};
+    use paseo_proto::timeline::AgentStreamEvent;
+    use paseo_store::{DaemonConfig, PaseoHome};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::codex::TransportConfig;
+    use crate::state::AgentNotice;
+
+    struct Child {
+        requests: mpsc::UnboundedReceiver<Value>,
+        outbound: mpsc::UnboundedSender<String>,
+        reader: JoinHandle<()>,
+        writer: JoinHandle<()>,
+    }
+
+    impl Child {
+        fn start() -> (DuplexStream, Self) {
+            let (client, server) = tokio::io::duplex(256 * 1024);
+            let (requests, request_rx) = mpsc::unbounded_channel();
+            let (outbound, mut outbound_rx) = mpsc::unbounded_channel::<String>();
+            let (read_half, write_half) = tokio::io::split(server);
+            let reader = tokio::spawn(async move {
+                let mut lines = BufReader::new(read_half).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                        let _ = requests.send(value);
+                    }
+                }
+            });
+            let writer = tokio::spawn(async move {
+                let mut writer = write_half;
+                while let Some(line) = outbound_rx.recv().await {
+                    if writer.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = writer.flush().await;
+                }
+            });
+            (
+                client,
+                Self {
+                    requests: request_rx,
+                    outbound,
+                    reader,
+                    writer,
+                },
+            )
+        }
+
+        async fn next(&mut self) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+                .await
+                .expect("the child sees an answer within 5 s")
+                .expect("the child sees an answer")
+        }
+
+        fn send(&self, value: &Value) {
+            self.outbound
+                .send(format!("{value}\n"))
+                .expect("child write");
+        }
+
+        fn ask(&self, id: u64, method: &str, params: &Value) {
+            self.send(&json!({ "id": id, "method": method, "params": params }));
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            self.reader.abort();
+            self.writer.abort();
+        }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("paseo-codex-perm-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn codex_agent() -> StoredAgent {
+        serde_json::from_value(json!({
+            "id": "agt_codex",
+            "provider": "codex",
+            "cwd": "/tmp/project",
+            "createdAt": "2026-11-30T00:00:00Z",
+            "updatedAt": "2026-11-30T00:00:00Z",
+            "config": { "modeId": "auto", "model": "gpt-5.4" }
+        }))
+        .expect("codex agent")
+    }
+
+    async fn fixture() -> (
+        std::sync::Arc<DaemonState>,
+        StoredAgent,
+        Scratch,
+        CodexTransport,
+        Child,
+    ) {
+        let scratch = Scratch::new();
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(&home).expect("home directory");
+        let state = DaemonState::new_with_codex(
+            PaseoHome::at(home),
+            DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut child) = Child::start();
+        let (read, write) = tokio::io::split(client);
+        let (transport, _events) = CodexTransport::start(read, write, TransportConfig::default());
+        let handshaking = transport.clone();
+        let handshake = tokio::spawn(async move { handshaking.handshake().await });
+        let init = child.next().await;
+        assert_eq!(init["method"], "initialize");
+        child.send(&json!({ "id": init["id"], "result": {} }));
+        let initialized = child.next().await;
+        assert_eq!(initialized["method"], "initialized");
+        handshake.await.expect("handshake task").expect("handshake");
+        install(&transport, &state, &agent.id);
+        (state, agent, scratch, transport, child)
+    }
+
+    async fn pending_entries(state: &std::sync::Arc<DaemonState>, agent_id: &str) -> Vec<Value> {
+        state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|stored| stored.id == agent_id)
+            .expect("the agent record")
+            .pending_permissions
+            .clone()
+    }
+
+    async fn next_event(receiver: &mut broadcast::Receiver<AgentNotice>) -> AgentStreamEvent {
+        let notice = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("event within 5 s")
+            .expect("event");
+        notice.event
+    }
+
+    async fn asked(receiver: &mut broadcast::Receiver<AgentNotice>) -> PermissionRequest {
+        match next_event(receiver).await {
+            AgentStreamEvent::PermissionRequested { provider, request } => {
+                assert_eq!(provider, "codex");
+                *request
+            }
+            other => panic!("expected a permission request, got {other:?}"),
+        }
+    }
+
+    async fn answered(
+        receiver: &mut broadcast::Receiver<AgentNotice>,
+    ) -> (String, PermissionResponse) {
+        match next_event(receiver).await {
+            AgentStreamEvent::PermissionResolved {
+                provider,
+                request_id,
+                resolution,
+            } => {
+                assert_eq!(provider, "codex");
+                (request_id, resolution)
+            }
+            other => panic!("expected a permission resolution, got {other:?}"),
+        }
+    }
+
+    fn allow() -> PermissionResponse {
+        PermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: None,
+            updated_permissions: None,
+        }
+    }
+
+    fn deny() -> PermissionResponse {
+        PermissionResponse::Deny {
+            selected_action_id: None,
+            message: None,
+            interrupt: None,
+        }
+    }
+
+    fn interrupt() -> PermissionResponse {
+        PermissionResponse::Deny {
+            selected_action_id: None,
+            message: Some("stop".to_string()),
+            interrupt: Some(true),
+        }
+    }
+
+    async fn answer(
+        state: &std::sync::Arc<DaemonState>,
+        agent_id: &str,
+        request_id: &str,
+        response: PermissionResponse,
+    ) {
+        crate::permissions::answer(
+            state,
+            &AgentPermissionResponseMessage {
+                agent_id: agent_id.to_string(),
+                request_id: request_id.to_string(),
+                response,
+            },
+        )
+        .await;
+    }
+
+    const COMMAND: &str = "item/commandExecution/requestApproval";
+
+    fn command_params() -> Value {
+        json!({
+            "itemId": "item_7",
+            "approvalId": "apr_2",
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "command": "ls -la",
+            "cwd": "/tmp/project",
+            "reason": "list the directory"
+        })
+    }
+
+    #[tokio::test]
+    async fn an_allowed_command_answers_accept() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        let mut pushes = state.push_events.subscribe();
+
+        child.ask(4, COMMAND, &command_params());
+        let request = asked(&mut notices).await;
+        assert_eq!(request.id, "permission-apr_2");
+        assert_eq!(request.name, "CodexBash");
+        assert!(matches!(
+            request.kind,
+            paseo_proto::permissions::PermissionKind::Tool
+        ));
+        assert_eq!(request.title.as_deref(), Some("Run command: ls -la"));
+        assert_eq!(request.description.as_deref(), Some("list the directory"));
+        assert_eq!(request.input.as_ref().unwrap()["command"], "ls -la");
+        assert_eq!(request.detail.as_ref().unwrap()["type"], "shell");
+        assert_eq!(request.metadata.as_ref().unwrap()["itemId"], "item_7");
+        match pushes.try_recv().expect("a push message") {
+            SessionMessage::Known(KnownMessage::AgentPermissionRequest(message)) => {
+                assert_eq!(message.payload.agent_id, "agt_codex");
+                assert_eq!(message.payload.request.id, "permission-apr_2");
+            }
+            other => panic!("expected agent_permission_request, got {other:?}"),
+        }
+
+        answer(&state, &agent.id, "permission-apr_2", allow()).await;
+        let response = child.next().await;
+        assert_eq!(response["id"], 4);
+        assert_eq!(response["result"], json!({ "decision": "accept" }));
+        let (id, resolution) = answered(&mut notices).await;
+        assert_eq!(id, "permission-apr_2");
+        assert_eq!(resolution, allow());
+    }
+
+    #[tokio::test]
+    async fn a_denied_command_with_interrupt_answers_cancel() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        assert_eq!(asked(&mut notices).await.id, "permission-apr_2");
+        answer(&state, &agent.id, "permission-apr_2", interrupt()).await;
+        let response = child.next().await;
+        assert_eq!(response["result"], json!({ "decision": "cancel" }));
+    }
+
+    #[tokio::test]
+    async fn a_plain_denied_command_answers_decline() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        assert_eq!(asked(&mut notices).await.id, "permission-apr_2");
+        answer(&state, &agent.id, "permission-apr_2", deny()).await;
+        let response = child.next().await;
+        assert_eq!(response["result"], json!({ "decision": "decline" }));
+    }
+
+    #[tokio::test]
+    async fn a_file_change_approval_is_a_codex_file_change() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(
+            5,
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "item_9", "threadId": "thr_1", "turnId": "turn_1", "reason": "add a file" }),
+        );
+        let request = asked(&mut notices).await;
+        assert_eq!(request.id, "permission-item_9");
+        assert_eq!(request.name, "CodexFileChange");
+        assert_eq!(request.title.as_deref(), Some("Apply file changes"));
+        assert_eq!(request.description.as_deref(), Some("add a file"));
+        answer(&state, &agent.id, "permission-item_9", allow()).await;
+        let response = child.next().await;
+        assert_eq!(response["id"], 5);
+        assert_eq!(response["result"], json!({ "decision": "accept" }));
+    }
+
+    fn question_params() -> Value {
+        json!({
+            "itemId": "item_11",
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "questions": [{
+                "id": "q1",
+                "header": "Provider",
+                "question": "Which provider should I use?",
+                "options": [{ "label": "Claude" }, { "label": "Codex" }]
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn an_allowed_question_answers_the_chosen_label() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(6, "item/tool/requestUserInput", &question_params());
+        let request = asked(&mut notices).await;
+        assert_eq!(request.id, "permission-item_11");
+        assert_eq!(request.name, "request_user_input");
+        assert!(matches!(
+            request.kind,
+            paseo_proto::permissions::PermissionKind::Question
+        ));
+        assert_eq!(
+            request.metadata.as_ref().unwrap()["questions"][0]["id"],
+            "q1"
+        );
+
+        let allow = PermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: Some(Map::from_iter([(
+                "answers".to_string(),
+                json!({ "Provider": "Codex" }),
+            )])),
+            updated_permissions: None,
+        };
+        answer(&state, &agent.id, "permission-item_11", allow).await;
+        let response = child.next().await;
+        assert_eq!(
+            response["result"],
+            json!({ "answers": { "q1": { "answers": ["Codex"] } } })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_question_answers_an_empty_map() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(6, "tool/requestUserInput", &question_params());
+        assert_eq!(asked(&mut notices).await.name, "request_user_input");
+        answer(&state, &agent.id, "permission-item_11", deny()).await;
+        let response = child.next().await;
+        assert_eq!(response["result"], json!({ "answers": {} }));
+    }
+
+    fn elicitation_params(mode: &str, schema: &Value) -> Value {
+        json!({
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "serverName": "paseo",
+            "mode": mode,
+            "message": "Approve the tool",
+            "requestedSchema": schema
+        })
+    }
+
+    #[tokio::test]
+    async fn a_url_elicitation_is_declined_without_asking() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(
+            7,
+            "mcpServer/elicitation/request",
+            &elicitation_params("url", &json!({})),
+        );
+        let response = child.next().await;
+        assert_eq!(response["id"], 7);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "decline", "content": null, "_meta": null })
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notices.recv())
+                .await
+                .is_err(),
+            "the app must not be asked"
+        );
+        assert_eq!(
+            pending_entries(&state, &agent.id).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_elicitation_with_required_fields_is_declined_without_asking() {
+        let (_state, _agent, _scratch, _transport, mut child) = fixture().await;
+        child.ask(
+            8,
+            "mcpServer/elicitation/request",
+            &elicitation_params("form", &json!({ "required": ["token"] })),
+        );
+        let response = child.next().await;
+        assert_eq!(
+            response["result"],
+            json!({ "action": "decline", "content": null, "_meta": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_form_elicitation_answers_accept() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(
+            9,
+            "mcpServer/elicitation/request",
+            &elicitation_params("form", &json!({ "required": [] })),
+        );
+        let request = asked(&mut notices).await;
+        assert!(request.id.starts_with("permission-"));
+        assert_eq!(request.name, "CodexMcpElicitation");
+        assert_eq!(request.title.as_deref(), Some("MCP approval: paseo"));
+        answer(&state, &agent.id, &request.id, allow()).await;
+        let response = child.next().await;
+        assert_eq!(response["id"], 9);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "accept", "content": {}, "_meta": null })
+        );
+    }
+
+    fn form_elicitation() -> Value {
+        elicitation_params("form", &json!({}))
+    }
+
+    #[tokio::test]
+    async fn a_resolution_cancels_only_the_elicitation_it_names() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(9, "mcpServer/elicitation/request", &form_elicitation());
+        let first = asked(&mut notices).await;
+        child.ask(10, "mcpServer/elicitation/request", &form_elicitation());
+        let second = asked(&mut notices).await;
+
+        assert!(resolve_server_request(&state, &agent.id, &json!({ "requestId": 10 })).await);
+        let response = child.next().await;
+        assert_eq!(response["id"], 10);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "cancel", "content": null, "_meta": null })
+        );
+        assert_eq!(answered(&mut notices).await.0, second.id);
+        assert_eq!(state.codex_permissions.lock().unwrap().len(), 1);
+        assert!(state
+            .codex_permissions
+            .lock()
+            .unwrap()
+            .contains_key(&first.id));
+
+        // The one that was not named is still the app's to answer.
+        answer(&state, &agent.id, &first.id, allow()).await;
+        let response = child.next().await;
+        assert_eq!(response["id"], 9);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "accept", "content": {}, "_meta": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resolution_that_names_nothing_pending_cancels_nothing() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(9, "mcpServer/elicitation/request", &form_elicitation());
+        assert_eq!(asked(&mut notices).await.name, "CodexMcpElicitation");
+        child.ask(10, "mcpServer/elicitation/request", &form_elicitation());
+        assert_eq!(asked(&mut notices).await.name, "CodexMcpElicitation");
+
+        assert!(!resolve_server_request(&state, &agent.id, &json!({ "requestId": 99 })).await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), child.requests.recv())
+                .await
+                .is_err(),
+            "no child request may be answered"
+        );
+        assert_eq!(state.codex_permissions.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_id_less_resolution_falls_back_to_the_only_elicitation() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(9, "mcpServer/elicitation/request", &form_elicitation());
+        assert_eq!(asked(&mut notices).await.name, "CodexMcpElicitation");
+
+        assert!(resolve_server_request(&state, &agent.id, &json!({})).await);
+        let response = child.next().await;
+        assert_eq!(response["id"], 9);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "cancel", "content": null, "_meta": null })
+        );
+        assert_eq!(state.codex_permissions.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_turn_boundary_clears_pending_without_a_resolution() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        assert_eq!(asked(&mut notices).await.id, "permission-apr_2");
+
+        crate::permissions::cancel_all(&state, &agent.id).await;
+
+        let response = child.next().await;
+        assert_eq!(response["result"], json!({ "decision": "cancel" }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notices.recv())
+                .await
+                .is_err(),
+            "an abandoned request is not a resolution the app answered"
+        );
+        assert_eq!(state.codex_permissions.lock().unwrap().len(), 0);
+        assert_eq!(
+            pending_entries(&state, &agent.id).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn another_agent_cannot_answer_this_permission() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        assert_eq!(asked(&mut notices).await.id, "permission-apr_2");
+
+        answer(&state, "agt_other", "permission-apr_2", allow()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), child.requests.recv())
+                .await
+                .is_err(),
+            "a foreign agent must not answer for the owner"
+        );
+        assert_eq!(
+            state
+                .codex_permissions
+                .lock()
+                .unwrap()
+                .get("permission-apr_2")
+                .map(|entry| entry.agent_id.clone()),
+            Some(agent.id.clone())
+        );
+
+        answer(&state, &agent.id, "permission-apr_2", allow()).await;
+        assert_eq!(
+            child.next().await["result"],
+            json!({ "decision": "accept" })
+        );
+    }
+
+    #[test]
+    fn question_prompts_keep_only_well_formed_ones() {
+        let ready = ready_questions(&json!([
+            { "id": "q1", "header": "A", "question": "One?",
+              "options": [{ "label": "x", "description": "d" }, { "label": "" }],
+              "multiSelect": true, "isOther": false },
+            { "id": "", "header": "B", "question": "Two?" },
+            { "header": "C", "question": "Three?" }
+        ]));
+        assert_eq!(
+            ready,
+            vec![json!({
+                "id": "q1", "header": "A", "question": "One?",
+                "options": [{ "label": "x", "description": "d" }],
+                "multiSelect": true
+            })]
+        );
+    }
+
+    #[test]
+    fn a_multi_select_answer_splits_on_commas() {
+        let questions = ready_questions(&json!([{
+            "id": "q1",
+            "header": "Provider",
+            "question": "Which providers?",
+            "options": [{ "label": "Claude" }, { "label": "Codex" }],
+            "multiSelect": true
+        }]));
+        let allow = PermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: Some(Map::from_iter([(
+                "answers".to_string(),
+                json!({ "Which providers?": "Claude, Codex" }),
+            )])),
+            updated_permissions: None,
+        };
+        assert_eq!(
+            answers(&questions, Some(&allow)),
+            json!({ "q1": { "answers": ["Claude", "Codex"] } })
+        );
+    }
+
+    #[test]
+    fn a_decided_command_maps_allow_cancel_and_decline() {
+        assert_eq!(tool_decision(&allow()), json!({ "decision": "accept" }));
+        assert_eq!(tool_decision(&interrupt()), json!({ "decision": "cancel" }));
+        assert_eq!(tool_decision(&deny()), json!({ "decision": "decline" }));
+        assert_eq!(
+            elicitation_decision(&interrupt()),
+            json!({ "action": "cancel", "content": null, "_meta": null })
+        );
+        assert_eq!(
+            elicitation_decision(&deny()),
+            json!({ "action": "decline", "content": null, "_meta": null })
+        );
+    }
+}

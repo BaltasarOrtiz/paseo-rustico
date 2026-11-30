@@ -74,15 +74,20 @@ pub struct CodexNotification {
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'static>>;
 
 /// Answers a request the child sends, for example a permission question.
-pub type RequestHandler = Arc<dyn Fn(Value) -> HandlerFuture + Send + Sync + 'static>;
+///
+/// The handler receives the child's numeric request id next to the params: that id is the only way
+/// to answer the exact request later, for instance when the child resolves an elicitation itself.
+/// A line without a numeric id is not a request this client answers, so it stays a notification
+/// and a handler always sees the id it must echo.
+pub type RequestHandler = Arc<dyn Fn(u64, Value) -> HandlerFuture + Send + Sync + 'static>;
 
 /// Wraps an async closure as a [`RequestHandler`].
 pub fn request_handler<F, Fut>(handle: F) -> RequestHandler
 where
-    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    F: Fn(u64, Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value, String>> + Send + 'static,
 {
-    Arc::new(move |params| Box::pin(handle(params)))
+    Arc::new(move |id, params| Box::pin(handle(id, params)))
 }
 
 /// How a client instance behaves: line cap, default timeout, and whether the handshake is required
@@ -341,7 +346,7 @@ impl Inner {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let response = match handler {
-                Some(handle) => match handle(params).await {
+                Some(handle) => match handle(id, params).await {
                     Ok(result) => json!({ "id": id, "result": result }),
                     Err(message) => json!({ "id": id, "error": { "message": message } }),
                 },
@@ -1107,14 +1112,14 @@ mod tests {
         let (transport, _events, mut peer) = harness(loose());
         transport.set_request_handler(
             "item/ask",
-            request_handler(|params| async move { Ok(json!({ "echo": params })) }),
+            request_handler(|id, params| async move { Ok(json!({ "id": id, "echo": params })) }),
         );
         peer.send("{\"id\":3,\"method\":\"item/ask\",\"params\":{\"x\":1}}\n")
             .await;
 
         assert_eq!(
             peer.next_json().await,
-            json!({ "id": 3, "result": { "echo": { "x": 1 } } })
+            json!({ "id": 3, "result": { "id": 3, "echo": { "x": 1 } } })
         );
     }
 
@@ -1123,7 +1128,7 @@ mod tests {
         let (transport, _events, mut peer) = harness(loose());
         transport.set_request_handler(
             "item/ask",
-            request_handler(|_params| async move { Err("the user said no".to_string()) }),
+            request_handler(|_id, _params| async move { Err("the user said no".to_string()) }),
         );
         peer.send("{\"id\":4,\"method\":\"item/ask\"}\n").await;
 

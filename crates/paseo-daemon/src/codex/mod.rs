@@ -6,6 +6,7 @@
 //! `thread/start` + `turn/start`, mapping its notifications onto the timeline this daemon
 //! already serves.
 
+pub mod permissions;
 pub mod policy;
 pub mod session;
 pub mod transport;

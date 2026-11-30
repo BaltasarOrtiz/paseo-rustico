@@ -421,6 +421,100 @@ fn announce(state: &DaemonState, message: SessionMessage) {
     let _ = state.push_events.send(message);
 }
 
+/// Shows a permission question to the app and marks the agent as waiting for it.
+///
+/// Every route that asks the user goes through here, so the push message, the stream event and the
+/// attention notification are the same for every provider.
+pub(crate) async fn announce_request(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    permission: &PermissionRequest,
+) {
+    let entry = serde_json::to_value(permission).unwrap_or(Value::Null);
+    let timestamp = now_rfc3339();
+    let waiting = update_agent(state, agent_id, |agent| {
+        agent.pending_permissions.push(entry);
+        agent.requires_attention = true;
+        agent.attention_reason = Some(AttentionReason::Permission);
+        agent.attention_timestamp = Some(timestamp.clone());
+    })
+    .await;
+
+    announce(
+        state,
+        SessionMessage::Known(KnownMessage::AgentPermissionRequest(Box::new(
+            AgentPermissionRequestMessage {
+                payload: AgentPermissionRequestPayload {
+                    agent_id: agent_id.to_string(),
+                    request: permission.clone(),
+                    subscription_id: None,
+                },
+            },
+        ))),
+    );
+    let _ = state.agent_events.send(AgentNotice {
+        agent_id: agent_id.to_string(),
+        event: AgentStreamEvent::PermissionRequested {
+            provider: permission.provider.clone(),
+            request: Box::new(permission.clone()),
+        },
+    });
+    // The agent says it is waiting before anyone is told, so a fetch after the question sees it.
+    if let Some(waiting) = waiting {
+        crate::attention::announce(state, &waiting, AttentionReason::Permission, &timestamp);
+    }
+}
+
+/// Drops a permission from the agent's record and clears the attention it raised.
+pub(crate) async fn forget_pending(state: &Arc<DaemonState>, agent_id: &str, permission_id: &str) {
+    update_agent(state, agent_id, |agent| {
+        agent
+            .pending_permissions
+            .retain(|entry| entry.get("id").and_then(Value::as_str) != Some(permission_id));
+        if agent.pending_permissions.is_empty()
+            && agent.attention_reason == Some(AttentionReason::Permission)
+        {
+            agent.requires_attention = false;
+            agent.attention_reason = None;
+            agent.attention_timestamp = None;
+        }
+    })
+    .await;
+}
+
+/// Announces that a permission question was answered, and how.
+pub(crate) async fn settle_request(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    permission_id: &str,
+    resolution: &PermissionResponse,
+) {
+    let provider = provider_of(state, agent_id).await;
+    forget_pending(state, agent_id, permission_id).await;
+
+    announce(
+        state,
+        SessionMessage::Known(KnownMessage::AgentPermissionResolved(
+            AgentPermissionResolvedMessage {
+                payload: AgentPermissionResolvedPayload {
+                    agent_id: agent_id.to_string(),
+                    request_id: permission_id.to_string(),
+                    resolution: resolution.clone(),
+                    subscription_id: None,
+                },
+            },
+        )),
+    );
+    let _ = state.agent_events.send(AgentNotice {
+        agent_id: agent_id.to_string(),
+        event: AgentStreamEvent::PermissionResolved {
+            provider,
+            request_id: permission_id.to_string(),
+            resolution: resolution.clone(),
+        },
+    });
+}
+
 /// Claude Code asks for permission to use a tool.
 pub async fn on_can_use_tool(
     state: &Arc<DaemonState>,
@@ -458,41 +552,7 @@ pub async fn on_can_use_tool(
             },
         );
 
-    // The agent says it is waiting before anyone is told, so a fetch after the question sees it.
-    let entry = serde_json::to_value(&permission).unwrap_or(Value::Null);
-    let timestamp = now_rfc3339();
-    let waiting = update_agent(state, agent_id, |agent| {
-        agent.pending_permissions.push(entry);
-        agent.requires_attention = true;
-        agent.attention_reason = Some(AttentionReason::Permission);
-        agent.attention_timestamp = Some(timestamp.clone());
-    })
-    .await;
-
-    announce(
-        state,
-        SessionMessage::Known(KnownMessage::AgentPermissionRequest(Box::new(
-            AgentPermissionRequestMessage {
-                payload: AgentPermissionRequestPayload {
-                    agent_id: agent_id.to_string(),
-                    request: permission.clone(),
-                    subscription_id: None,
-                },
-            },
-        ))),
-    );
-    let _ = state.agent_events.send(AgentNotice {
-        agent_id: agent_id.to_string(),
-        event: AgentStreamEvent::PermissionRequested {
-            provider,
-            request: Box::new(permission),
-        },
-    });
-    // A question means the agent cannot go on without somebody, so the app is told even when it is
-    // not watching this agent's timeline.
-    if let Some(waiting) = waiting {
-        crate::attention::announce(state, &waiting, AttentionReason::Permission, &timestamp);
-    }
+    announce_request(state, agent_id, &permission).await;
 
     let stdin = Arc::clone(stdin);
     let cli_request_id = cli_request_id.to_string();
@@ -532,43 +592,7 @@ pub async fn resolve(
     };
 
     let _ = pending.decide.send(decision);
-    let provider = provider_of(state, &pending.agent_id).await;
-
-    update_agent(state, &pending.agent_id, |agent| {
-        agent
-            .pending_permissions
-            .retain(|entry| entry.get("id").and_then(Value::as_str) != Some(permission_id));
-        if agent.pending_permissions.is_empty()
-            && agent.attention_reason == Some(AttentionReason::Permission)
-        {
-            agent.requires_attention = false;
-            agent.attention_reason = None;
-            agent.attention_timestamp = None;
-        }
-    })
-    .await;
-
-    announce(
-        state,
-        SessionMessage::Known(KnownMessage::AgentPermissionResolved(
-            AgentPermissionResolvedMessage {
-                payload: AgentPermissionResolvedPayload {
-                    agent_id: pending.agent_id.clone(),
-                    request_id: permission_id.to_string(),
-                    resolution: response.clone(),
-                    subscription_id: None,
-                },
-            },
-        )),
-    );
-    let _ = state.agent_events.send(AgentNotice {
-        agent_id: pending.agent_id,
-        event: AgentStreamEvent::PermissionResolved {
-            provider,
-            request_id: permission_id.to_string(),
-            resolution: response,
-        },
-    });
+    settle_request(state, &pending.agent_id, permission_id, &response).await;
     true
 }
 
@@ -594,7 +618,10 @@ fn pending_ids(state: &DaemonState, agent_id: &str, cli_request_id: Option<&str>
 }
 
 /// Withdraws every question the agent still has pending, because its turn is over.
+///
+/// Codex requests are cleared from their own registry, silently: the app never answered them.
 pub async fn cancel_all(state: &Arc<DaemonState>, agent_id: &str) {
+    crate::codex::permissions::cancel_all(state, agent_id).await;
     for id in pending_ids(state, agent_id, None) {
         resolve(state, &id, Some(agent_id), withdrawn()).await;
     }
@@ -608,7 +635,20 @@ pub async fn cancel_by_cli_id(state: &Arc<DaemonState>, agent_id: &str, cli_requ
 }
 
 /// The app's answer to a question.
+///
+/// A Codex request lives in its own registry, so it is looked up there first; an id that belongs to
+/// neither is ignored either way.
 pub async fn answer(state: &Arc<DaemonState>, message: &AgentPermissionResponseMessage) {
+    if crate::codex::permissions::resolve(
+        state,
+        &message.request_id,
+        Some(&message.agent_id),
+        &message.response,
+    )
+    .await
+    {
+        return;
+    }
     let known = resolve(
         state,
         &message.request_id,

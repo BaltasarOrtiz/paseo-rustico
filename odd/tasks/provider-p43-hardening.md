@@ -113,7 +113,20 @@ S11. Tests, RED-first: each race gets a deterministic unit test that pins the in
     guard removes the impossible re-poll by construction and the test pins the drain contract.
 
 S12. Deliberate divergences, filled with evidence as each unit lands (never silently):
-     1. <none yet>
+     1. The compaction row carries an additive `turnId`; upstream's row shape has none. Clients ignore
+        unknown keys, and a row without the turn keeps today's bytes (T6).
+     2. A child this daemon closed itself settles the turn `Canceled`, not `Failed` (T4). Upstream reaches
+        the same result by cancelling the run with a reason; the daemon has no reason channel, so the close
+        reason is the signal.
+     3. A cancel that races the `turn/start` acknowledgement gets `INTERRUPT_TIMEOUT` (2 s) for the ack to
+        land and is then interrupted from the loop; upstream cancels the run and lets the provider interrupt.
+        When the ack never lands the child is closed, the same cleanup a cancelled setup call uses (T2).
+     4. The failed-read window is `HISTORY_RETRY_BACKOFF` (5 s), the daemon's own bound: upstream reads off
+        the socket path and has no equivalent timer (T5).
+     5. The close future is rebuilt each step instead of pinned, so a spent close is impossible by
+        construction; no behaviour changes (T3).
+     6. `agent.rewind.request` and `agent.rewind.response` were missing from `KnownMessage::TYPES`, so a
+        malformed one was not reported as such; listed in T8. No wire change.
 
 S13. Closure: full verification at the head of the branch, both probes, independent read-only review of the
     complete diff, one bounded correction batch, scoped recheck. High-risk items expected to fire: item 4
@@ -134,21 +147,21 @@ T2. Race 9c: a cancel during `turn/start` settles canceled with no orphan turn. 
 T3. Race 9d: the pinned close future is not polled after completion. S1, S4, S10, S11. Route: inline.
     Status: done (`43f267a25`). Files: `crates/paseo-daemon/src/codex/session.rs`.
 
-T4. Race 9e: an archived turn settles canceled. S1, S5, S10, S11. Route: inline. Status: pending.
+T4. Race 9e: an archived turn settles canceled. S1, S5, S10, S11. Route: inline. Status: done (`92cdbfb90`).
     Files: `crates/paseo-daemon/src/runner.rs`, `crates/paseo-daemon/src/removal.rs`,
     `crates/paseo-daemon/src/codex/session.rs`.
 
-T5. Advisory #22: a failed history read backs off. S1, S6, S10, S11. Route: inline. Status: pending.
+T5. Advisory #22: a failed history read backs off. S1, S6, S10, S11. Route: inline. Status: done (`93b3b4035`).
     Files: `crates/paseo-daemon/src/codex/history.rs`, `crates/paseo-daemon/src/state.rs`.
 
-T6. Advisory #24: the compaction row carries its turnId. S1, S7, S10, S11. Route: inline. Status: pending.
+T6. Advisory #24: the compaction row carries its turnId. S1, S7, S10, S11. Route: inline. Status: done (`2531f9ebc`).
     Files: `crates/paseo-proto/src/timeline.rs`, `crates/paseo-daemon/src/codex/session.rs`,
     `crates/paseo-daemon/src/codex/history.rs`.
 
-T7. Advisory #25: the pre-acknowledgement rewind refusal. S1, S8, S10, S11. Route: inline. Status: pending.
+T7. Advisory #25: the pre-acknowledgement rewind refusal. S1, S8, S10, S11. Route: inline. Status: done (`c7fdf2040`).
     Files: `crates/paseo-daemon/src/codex/rewind.rs`, `crates/paseo-daemon/src/state.rs`.
 
-T8. Advisory #26: the missing mapping, cursor and wire tests. S1, S11. Route: inline. Status: pending.
+T8. Advisory #26: the missing mapping, cursor and wire tests. S1, S11. Route: inline. Status: done (`6f6090280`).
     Files: `crates/paseo-daemon/src/codex/history.rs`, `crates/paseo-proto/src/lifecycle.rs`,
     `crates/paseo-proto/src/session.rs`.
 
@@ -378,3 +391,39 @@ are read first and a spent close is never polled again. No RED exists: the trans
 notification before it terminates the transport, so the pre-fix shape passed the new
 `a_notification_queued_when_the_child_exits_still_reaches_the_turn` test when probed (recorded in S11).
 GREEN: lib 356, `codex_runner` 14, clippy 0, fmt clean.
+
+L7 (T4 delivered, commit `92cdbfb90`): a transport the daemon closed itself settles the turn
+`Canceled`. `transport.close()` is what archive and delete use when their cancel wait expires, and the
+event loop now reads `TransportError::Closed` as the daemon's own cancel instead of a child crash, so the
+archived record is not resurrected with `Error`, `requires_attention`, `last_error` or `turn_failed`. A real
+child exit still fails. RED: `closing_the_child_from_the_daemon_settles_the_turn_canceled` answered
+`Failed("... client is closed")`; the first attempt closed the child while `turn/start` was still in
+flight and proved nothing, so the test now waits for the interrupt. GREEN: lib 357, `codex_runner` 14,
+`claude_runner` 22, `removal` 12, clippy 0, fmt clean.
+
+L8 (T5 delivered, commit `93b3b4035`): `CachedCodexHistory` carries `retry_after`; a failed read records
+`Instant::now() + HISTORY_RETRY_BACKOFF` (5 s), serves the previous or empty reading inside the window
+without touching the child, and `history::invalidate` clears the window so a settled turn, archive, delete
+or rewind still reads. RED: with the short-circuit disabled the second look renewed the window
+(`a_failed_read_backs_off_until_the_reading_is_invalidated` failed); GREEN: lib 358, clippy 0, fmt clean.
+
+L9 (T6 delivered, commit `2531f9ebc`): `TimelineItem::Compaction` gained an additive `turnId`
+(`skip_serializing_if`), populated from `thread/compacted`'s and `item/completed`'s `turnId` through the one
+`compaction_row` builder and from the history row's turn. Claude's compaction stays without one. RED: with
+the notification site passing `None`, `a_compaction_row_carries_the_turn_it_belongs_to` failed
+`left: None, right: Some("turn_1")`; the proto round trip is new coverage. GREEN: lib 360, proto 158,
+clippy 0, fmt clean.
+
+L10 (T7 delivered, commit `c7fdf2040`): an id the daemon sent for the agent but the thread does not hold
+yet is refused with upstream's exact "Cannot rewind before the provider acknowledges the submitted prompt"
+(`agent-manager.ts:4392-4394`); an id the thread holds, or one nobody sent, keeps the current wording. The
+decision lives in `resolve_or_refuse`, so the three wordings are one unit under test. RED: with the
+pre-acknowledgement arm disabled the wording test failed; GREEN: lib 361, clippy 0, fmt clean.
+
+L11 (T8 delivered, commit `6f6090280`): the missing #26 cases landed - the repeated-cursor guard (extracted
+as `next_cursor`), `fileChange`/`mcpToolCall`/`webSearch` mappings, the item-then-turn timestamp fallbacks
+and millisecond conversion, and the `agent.rewind.request`/`response` round trip plus their catalog entry.
+The catalog test found a real P4.2 gap: both rewind types were missing from `KnownMessage::TYPES`, so
+`is_malformed_known` did not recognize them; listed now, no wire change. The fetch gate has no reachable
+case of its own: the fetch serves provider history rows, which never carry `notification`. GREEN: proto
+160, lib 364, clippy --workspace 0, fmt clean.

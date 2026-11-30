@@ -93,6 +93,19 @@ impl Harness {
         .await
     }
 
+    /// Starts a daemon on `home` whose Codex provider runs `codex_binary`.
+    ///
+    /// The home is the caller's, so a test can seed its project and workspace registries first.
+    /// The configuration is the caller's too: a test that needs MCP injection passes one with
+    /// `mcp` enabled, and the default leaves it off.
+    pub async fn start_with_codex(
+        home: PaseoHome,
+        codex_binary: std::path::PathBuf,
+        config: DaemonConfig,
+    ) -> Self {
+        Self::start_configured(home, None, None, None, Some(codex_binary), config).await
+    }
+
     /// Starts a daemon on a scratch home with a caller-supplied configuration.
     pub async fn start_with_config(config: DaemonConfig) -> Self {
         Self::start_configured(
@@ -282,6 +295,19 @@ pub fn hello(protocol_version: u32) -> Value {
         "clientType": "cli",
         "protocolVersion": protocol_version
     })
+}
+
+/// Reads the JSON rows a fake provider appended to its capture file, in order.
+///
+/// A missing or partially written file yields the rows it has: the fake appends one line at a
+/// time, so the last line can still be short while a child is finishing.
+pub fn read_codex_capture(path: &std::path::Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
 }
 
 /// A path no codex binary can be installed at, so a test daemon never probes one on `PATH`.

@@ -1,0 +1,488 @@
+//! Codex agents end to end: provider snapshot, turns, threads, approvals, MCP and cancel.
+//!
+//! The daemon launches `fake-codex` instead of a real `codex app-server`, so nothing here talks to
+//! the hosted service and no credentials are involved. The fake appends what the daemon sent to the file named
+//! by `FAKE_CODEX_CAPTURE`, which is how a test asserts the exact wire content.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use common::{handshake, read_codex_capture, Harness, Ws};
+
+const PROJECTS: &str = r#"[
+  {
+    "projectId": "prj_codex",
+    "rootPath": "H:/GitHub Projects/paseo-rustico",
+    "kind": "git",
+    "displayName": "paseo-rustico",
+    "projectKey": null,
+    "customName": null,
+    "customIconRevision": null,
+    "createdAt": "2026-11-27T00:00:00Z",
+    "updatedAt": "2026-11-27T00:00:00Z",
+    "archivedAt": null
+  }
+]"#;
+
+/// The fake reads its capture path from the process environment, which every test in this binary
+/// shares, so one test at a time runs.
+static CAPTURE: Mutex<()> = Mutex::const_new(());
+
+struct Fixture {
+    harness: Harness,
+    cwd: String,
+    capture: PathBuf,
+    /// Held until the fixture is dropped, keeping the shared capture environment stable.
+    _serialized: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    /// The captured events of one kind, in order.
+    fn events(&self, kind: &str) -> Vec<Value> {
+        read_codex_capture(&self.capture)
+            .into_iter()
+            .filter(|row| row["event"] == kind)
+            .collect()
+    }
+
+    /// The first captured event of one kind.
+    fn first(&self, kind: &str) -> Value {
+        self.events(kind)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no {kind} event was captured"))
+    }
+}
+
+async fn start(config: DaemonConfig) -> Fixture {
+    let serialized = CAPTURE.lock().await;
+    let capture = std::env::temp_dir().join(format!(
+        "paseo-codex-capture-{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::env::set_var("FAKE_CODEX_CAPTURE", &capture);
+    let home = Harness::scratch_home();
+    let cwd = std::env::temp_dir().join(format!("paseo-codex-cwd-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&cwd).expect("create the agent directory");
+    let cwd = cwd.to_string_lossy().into_owned();
+    seed(&home, &cwd);
+    let harness = Harness::start_with_codex(
+        home,
+        PathBuf::from(env!("CARGO_BIN_EXE_fake-codex")),
+        config,
+    )
+    .await;
+    Fixture {
+        harness,
+        cwd,
+        capture,
+        _serialized: serialized,
+    }
+}
+
+fn seed(home: &PaseoHome, cwd: &str) {
+    let projects = home.projects_path();
+    fs::create_dir_all(projects.parent().expect("the projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(&projects, PROJECTS).expect("write the projects registry");
+    fs::write(home.workspaces_path(), workspaces(cwd)).expect("write the workspaces registry");
+}
+
+fn workspaces(cwd: &str) -> String {
+    json!([{
+        "workspaceId": "ws_codex",
+        "projectId": "prj_codex",
+        "cwd": cwd,
+        "kind": "local_checkout",
+        "displayName": "main",
+        "title": null,
+        "branch": "main",
+        "isPaseoOwnedWorktree": false,
+        "createdAt": "2026-11-27T00:00:00Z",
+        "updatedAt": "2026-11-27T00:00:00Z",
+        "archivedAt": null
+    }])
+    .to_string()
+}
+
+fn mcp_config() -> DaemonConfig {
+    DaemonConfig {
+        mcp: McpConfig {
+            enabled: true,
+            inject_into_agents: true,
+        },
+        ..DaemonConfig::default()
+    }
+}
+
+async fn connect(fixture: &Fixture) -> Ws {
+    let mut ws = fixture.harness.connect().await;
+    handshake(&mut ws).await;
+    ws
+}
+
+/// Reads frames until one is a session message of `wanted`, returning that message.
+async fn next_message(ws: &mut Ws, wanted: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "no {wanted} arrived");
+        let message = ws.next_json().await["message"].clone();
+        if message["type"] == wanted {
+            return message;
+        }
+    }
+}
+
+async fn request(ws: &mut Ws, message: Value, wanted: &str) -> Value {
+    ws.send(json!({ "type": "session", "message": message }))
+        .await;
+    next_message(ws, wanted).await
+}
+
+async fn create_codex(ws: &mut Ws, fixture: &Fixture, config: &Value) -> String {
+    let mut base = serde_json::Map::new();
+    base.insert("provider".to_string(), json!("codex"));
+    base.insert("cwd".to_string(), json!(fixture.cwd));
+    if let Some(extra) = config.as_object() {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    let reply = request(
+        ws,
+        json!({
+            "type": "create_agent_request",
+            "requestId": "create-1",
+            "workspaceId": "ws_codex",
+            "config": Value::Object(base)
+        }),
+        "status",
+    )
+    .await;
+    assert_eq!(
+        reply["payload"]["status"], "agent_created",
+        "reply = {reply}"
+    );
+    reply["payload"]["agentId"]
+        .as_str()
+        .expect("an agent id")
+        .to_string()
+}
+
+async fn subscribe(ws: &mut Ws, agent_id: &str) {
+    let reply = request(
+        ws,
+        json!({
+            "type": "agent.timeline.set_subscription.request",
+            "requestId": "sub",
+            "agentIds": [agent_id]
+        }),
+        "agent.timeline.set_subscription.response",
+    )
+    .await;
+    assert_eq!(reply["payload"]["agentIds"], json!([agent_id]));
+}
+
+async fn send_prompt(ws: &mut Ws, agent_id: &str, text: &str) -> Value {
+    request(
+        ws,
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": "send-1",
+            "agentId": agent_id,
+            "text": text
+        }),
+        "send_agent_message_response",
+    )
+    .await["payload"]
+        .clone()
+}
+
+async fn fetch_agent(ws: &mut Ws, agent_id: &str) -> Value {
+    request(
+        ws,
+        json!({ "type": "fetch_agent_request", "requestId": "fa", "agentId": agent_id }),
+        "fetch_agent_response",
+    )
+    .await["payload"]["agent"]
+        .clone()
+}
+
+async fn wait_for_status(ws: &mut Ws, agent_id: &str, status: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let agent = fetch_agent(ws, agent_id).await;
+        if agent["status"] == status {
+            return agent;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{agent_id} never reached {status}: {agent}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Every `agent_stream` of this agent up to the event that ends the turn.
+async fn collect_until_settled(ws: &mut Ws, agent_id: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the turn never settled: {events:?}"
+        );
+        let message = ws.next_json().await["message"].clone();
+        if message["type"] != "agent_stream" || message["payload"]["agentId"] != agent_id {
+            continue;
+        }
+        let event = message["payload"]["event"].clone();
+        let settled = matches!(
+            event["type"].as_str(),
+            Some("turn_completed" | "turn_failed" | "turn_canceled")
+        );
+        events.push(event);
+        if settled {
+            return events;
+        }
+    }
+}
+
+fn assistant_text(events: &[Value]) -> String {
+    events
+        .iter()
+        .filter(|event| event["type"] == "timeline" && event["item"]["type"] == "assistant_message")
+        .filter_map(|event| event["item"]["text"].as_str())
+        .collect()
+}
+
+async fn answer(ws: &mut Ws, agent_id: &str, permission_id: &str, response: Value) {
+    ws.send(json!({ "type": "session", "message": {
+        "type": "agent_permission_response",
+        "agentId": agent_id,
+        "requestId": permission_id,
+        "response": response
+    } }))
+    .await;
+}
+
+#[tokio::test]
+async fn the_snapshot_serves_the_codex_models_from_model_list() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+
+    let reply = request(
+        &mut ws,
+        json!({ "type": "get_providers_snapshot_request", "requestId": "ps-1" }),
+        "get_providers_snapshot_response",
+    )
+    .await;
+
+    let codex = &reply["payload"]["entries"][1];
+    assert_eq!(codex["provider"], "codex");
+    assert_eq!(codex["status"], "ready", "codex = {codex}");
+    assert_eq!(codex["defaultModeId"], "auto-review");
+    let model = &codex["models"][0];
+    assert_eq!(model["id"], "gpt-5.4");
+    assert_eq!(model["label"], "GPT-5.4");
+    assert_eq!(model["isDefault"], true);
+    assert_eq!(model["defaultThinkingOptionId"], "high");
+    let thinking: Vec<&str> = model["thinkingOptions"]
+        .as_array()
+        .expect("thinking options")
+        .iter()
+        .map(|option| option["id"].as_str().expect("an option id"))
+        .collect();
+    assert_eq!(thinking, ["low", "high"]);
+}
+
+#[tokio::test]
+async fn a_codex_turn_streams_text_and_persists_the_thread() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(
+        &mut ws,
+        &fixture,
+        &json!({ "model": "gpt-5.4", "thinkingOptionId": "high" }),
+    )
+    .await;
+    subscribe(&mut ws, &agent_id).await;
+
+    let accepted = send_prompt(&mut ws, &agent_id, "hello codex").await;
+    assert_eq!(accepted["accepted"], true, "payload = {accepted}");
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+
+    let started = events
+        .iter()
+        .find(|event| event["type"] == "turn_started")
+        .expect("a turn_started event");
+    assert_eq!(started["provider"], "codex");
+    assert_eq!(assistant_text(&events), "Hello world");
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "turn_completed")
+        .expect("a completed turn");
+    assert_eq!(completed["provider"], "codex");
+
+    let idle = wait_for_status(&mut ws, &agent_id, "idle").await;
+    assert!(idle["activeTurn"].is_null(), "agent = {idle}");
+    assert_eq!(idle["persistence"]["provider"], "codex");
+    assert_eq!(idle["persistence"]["sessionId"], "thread-1");
+
+    let turn_start = fixture.first("turn_start");
+    assert_eq!(turn_start["params"]["threadId"], "thread-1");
+    assert_eq!(turn_start["params"]["model"], "gpt-5.4");
+    assert_eq!(turn_start["params"]["effort"], "high");
+}
+
+#[tokio::test]
+async fn a_second_prompt_reuses_the_thread() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+
+    send_prompt(&mut ws, &agent_id, "first").await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+    send_prompt(&mut ws, &agent_id, "second").await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+
+    assert_eq!(
+        fixture.events("thread_start").len(),
+        1,
+        "the thread is started once and reused"
+    );
+    assert_eq!(fixture.events("turn_start").len(), 2);
+}
+
+#[tokio::test]
+async fn a_command_approval_round_trips_and_the_turn_completes() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+
+    send_prompt(&mut ws, &agent_id, "!approve please").await;
+
+    let message = next_message(&mut ws, "agent_permission_request").await;
+    assert_eq!(message["payload"]["agentId"], agent_id.as_str());
+    let permission = &message["payload"]["request"];
+    assert_eq!(permission["provider"], "codex");
+    assert_eq!(permission["name"], "CodexBash");
+    assert_eq!(permission["kind"], "tool");
+    assert_eq!(permission["input"]["command"], "rm -rf build");
+    assert_eq!(permission["description"], "clear the build directory");
+    let permission_id = permission["id"]
+        .as_str()
+        .expect("a permission id")
+        .to_string();
+
+    answer(
+        &mut ws,
+        &agent_id,
+        &permission_id,
+        json!({ "behavior": "allow" }),
+    )
+    .await;
+    let idle = wait_for_status(&mut ws, &agent_id, "idle").await;
+    assert!(idle["activeTurn"].is_null(), "agent = {idle}");
+
+    let decisions = fixture.events("decision");
+    assert_eq!(decisions.len(), 1, "decisions = {decisions:?}");
+    assert_eq!(decisions[0]["result"], json!({ "decision": "accept" }));
+}
+
+#[tokio::test]
+async fn mcp_injection_carries_the_server_and_preapproval_without_the_token_in_argv() {
+    let fixture = start(mcp_config()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(
+        &mut ws,
+        &fixture,
+        &json!({
+            "modeId": "auto",
+            "toolPolicy": {
+                "preapproved": [
+                    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                ]
+            }
+        }),
+    )
+    .await;
+    send_prompt(&mut ws, &agent_id, "hello").await;
+    wait_for_status(&mut ws, &agent_id, "idle").await;
+
+    let start = fixture.first("thread_start");
+    let params = &start["params"];
+    assert_eq!(params["approvalPolicy"], "on-request");
+    let server = &params["config"]["mcp_servers"]["paseo"];
+    let url = server["url"].as_str().expect("an injected url");
+    assert!(
+        url.contains(&format!("/mcp/agents?callerAgentId={agent_id}")),
+        "url = {url}"
+    );
+    let authorization = server["http_headers"]["Authorization"]
+        .as_str()
+        .expect("a bearer header");
+    let token = authorization
+        .strip_prefix("Bearer ")
+        .expect("a bearer token");
+    assert_eq!(server["enabled_tools"], json!(["list_workspaces"]));
+    assert_eq!(server["default_tools_approval_mode"], "prompt");
+    assert_eq!(
+        server["tools"]["list_workspaces"]["approval_mode"],
+        "approve"
+    );
+
+    let argv = fixture.events("argv");
+    assert_eq!(argv.len(), 1, "one child, one argv: {argv:?}");
+    assert_eq!(argv[0]["args"], json!(["app-server"]));
+    assert!(
+        !argv[0].to_string().contains(token),
+        "the capability token must never reach argv: {}",
+        argv[0]
+    );
+}
+
+#[tokio::test]
+async fn cancel_interrupts_the_turn_and_settles_it_canceled() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "!slow").await;
+    wait_for_status(&mut ws, &agent_id, "running").await;
+
+    ws.send(json!({ "type": "session", "message": {
+        "type": "cancel_agent_request", "requestId": "c1", "agentId": agent_id
+    } }))
+    .await;
+
+    let mut events: Vec<Value> = Vec::new();
+    let mut answered = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(answered && events.iter().any(|event| event["type"] == "turn_canceled")) {
+        assert!(
+            Instant::now() < deadline,
+            "the cancel never settled: {events:?}"
+        );
+        let message = ws.next_json().await["message"].clone();
+        match message["type"].as_str() {
+            Some("cancel_agent_response") => {
+                assert_eq!(message["payload"]["agent"]["status"], "idle");
+                answered = true;
+            }
+            Some("agent_stream") => events.push(message["payload"]["event"].clone()),
+            _ => {}
+        }
+    }
+
+    let interrupt = fixture.first("interrupt");
+    assert_eq!(interrupt["params"]["threadId"], "thread-1");
+    assert_eq!(interrupt["params"]["turnId"], "turn-1");
+}

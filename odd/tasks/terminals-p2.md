@@ -168,12 +168,12 @@ S16. Delivery. The parent owns git: one conventional commit per unit with explic
 ## Tasks
 
 T1. Terminal wire: terminal messages, TerminalInfo, directory and stream payloads, replay helpers. S1,
-    S2, S3, S4, S12, S13. Route: inline. Status: pending.
+    S2, S3, S4, S12, S13. Route: inline. Status: done (`9ecf7d08a`).
     Files: `crates/paseo-proto/src/terminal.rs`, `crates/paseo-proto/src/binary.rs`,
     `crates/paseo-proto/src/session.rs`.
 
 T2. A per-socket outbound queue, and the Codex history fetch off the socket loop (#21). S12, S13.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`9c27b80d6`).
     Files: `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/tests/codex_runner.rs`,
     `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
@@ -434,3 +434,26 @@ so #27 stays latent (`codex/session.rs:1106` is its only producer).
 L4 (scope authorized, verbatim answers): "P2 terminales con PTY (Recomendada)" and
 "portable-pty + vt100 (Recomendada)". Dependencies `portable-pty 0.9.0` (MIT) and `vt100 0.18.1` (MIT,
 MSRV 1.85) are authorized by these answers and by no other statement.
+
+L5 (T1 delivered, commit `9ecf7d08a`): the terminal wire is modelled in `paseo-proto`. `terminal.rs` now holds
+`TerminalInfo`, `TerminalSize`, the directory subscription pair (`subscribe_terminals_request`,
+`unsubscribe_terminals_request`, `terminals_changed`), create, attach (`RestoreMode` kebab-case), input with
+`TerminalClientMessage` (input, resize with `ResizeIntent`, mouse as `Other`), kill, capture with
+`stripAnsi` defaulting to `true`, rename and `terminal_stream_exit`; `binary.rs` gained the
+`restore`/`replay_begin`/`replay_data`/`replay_end` frame builders. `session.rs` lists all 17 new types in
+`KnownMessage::TYPES`, maps each in `message_type` and returns the request id of the seven that carry one.
+RED, observed by mutation: removing `"terminal_input"` from `TYPES` failed
+`the_terminal_family_is_in_the_catalog` with "terminal_input is missing from TYPES"; restored. GREEN: proto
+174 passed (was 160), clippy 0, fmt clean. `ListTerminalsResponse::empty` stays as a thin wrapper so the
+existing dispatch arm keeps compiling until T3.
+
+L6 (T2 delivered, commit `9c27b80d6`): the socket no longer awaits a Codex read. `serve_messages` owns an
+unbounded `SessionMessage` queue drained by its own `select!` arm, `fetch_timeline` spawns the Codex
+`fetch_agent_timeline_request` and answers through that queue, and the one-second poll reads
+`codex::history::cached_snapshot` instead of the child, skipping the tick while the cache is cold. RED,
+observed by mutation: with the arm awaiting inline the new test timed out at `common/mod.rs:236`
+("timed out waiting for a frame"), because the held read owned the socket task. The fake gained
+`FAKE_CODEX_HOLD_HISTORY`, armed by a file so the subscription's own read is unaffected. GREEN:
+`codex_runner` 15 passed (6 consecutive runs), lib 367, clippy 0, fmt clean. `agent.timeline.set_subscription`
+still awaits its cold read once: it populates socket state, so moving it needs a socket-state redesign; it is
+recorded here rather than silently dropped.

@@ -125,6 +125,9 @@ fn definitions() -> Vec<ToolDef> {
 
 impl ToolCatalog for CoreCatalog {
     fn definitions(&self) -> Vec<ToolDef> {
+        if matches!(self.caller, CallerState::Unknown(_)) {
+            return Vec::new();
+        }
         definitions()
             .into_iter()
             .filter(|tool| policy::is_paseo_tool_enabled(self.policy.as_ref(), &tool.name))
@@ -231,6 +234,26 @@ mod tests {
             Err(other) => panic!("expected a refusal, got {other:?}"),
             Ok(_) => panic!("expected a refusal, got a successful call"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_caller_agent_gets_empty_definitions() {
+        let default_state = state();
+        let default_catalog = catalog(&default_state, Some("not-an-agent")).await;
+        assert!(
+            default_catalog.definitions().is_empty(),
+            "unknown caller must fail closed on tools/list with default config"
+        );
+
+        let restricted_state = state_with_config(claude_policy_config(ProviderPaseoToolsPolicy {
+            enabled: Some(true),
+            disabled_tools: Some(vec!["list_workspaces".to_string()]),
+        }));
+        let restricted_catalog = catalog(&restricted_state, Some("not-an-agent")).await;
+        assert!(
+            restricted_catalog.definitions().is_empty(),
+            "unknown caller must fail closed on tools/list under provider policy"
+        );
     }
 
     #[tokio::test]

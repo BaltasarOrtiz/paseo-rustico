@@ -56,9 +56,21 @@ fn normalize_tool_policy(policy: Option<&ToolPolicy>) -> Result<Option<ToolPolic
         if server.is_empty() {
             return Err("Invalid toolPolicy: grant server must not be empty".to_string());
         }
+        if !crate::tools::policy::is_valid_mcp_grant_name(server) {
+            return Err(
+                "Invalid toolPolicy: grant server may only contain ASCII letters, digits, '_', '-', and '.' (no commas, wildcards, whitespace, or rule syntax)"
+                    .to_string(),
+            );
+        }
         let tool = grant.tool.trim();
         if tool.is_empty() {
             return Err("Invalid toolPolicy: grant tool must not be empty".to_string());
+        }
+        if !crate::tools::policy::is_valid_mcp_grant_name(tool) {
+            return Err(
+                "Invalid toolPolicy: grant tool may only contain ASCII letters, digits, '_', '-', and '.' (no commas, wildcards, whitespace, or rule syntax)"
+                    .to_string(),
+            );
         }
         preapproved.push(McpToolRef {
             kind: grant.kind,
@@ -498,6 +510,64 @@ mod tests {
                 "error should name tool: {error}"
             ),
             other => panic!("expected AgentCreateFailed for blank tool, got {other:?}"),
+        }
+
+        assert!(scratch.state.agents.read().await.is_empty());
+        assert!(
+            !scratch.state.home.agents_path().exists(),
+            "failed creates must not write any agent record on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_agent_rejects_injection_and_invalid_chars_in_tool_policy() {
+        let scratch = Scratch::new().await;
+        let bad_values = [
+            "list_workspaces,Bash",
+            "*",
+            "Bash(*)",
+            "list workspaces",
+            "bad\nline",
+        ];
+
+        for bad in bad_values {
+            let bad_server = scratch.request(Some(ToolPolicy {
+                preapproved: vec![McpToolRef {
+                    kind: McpToolKind::Mcp,
+                    server: bad.to_string(),
+                    tool: "list_workspaces".to_string(),
+                }],
+            }));
+            match create_agent(&scratch.state, &bad_server).await {
+                SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                    payload: StatusPayload::AgentCreateFailed { error, .. },
+                })) => assert!(
+                    error.to_lowercase().contains("server"),
+                    "error for server {bad:?} should name server: {error}"
+                ),
+                other => {
+                    panic!("expected AgentCreateFailed for invalid server {bad:?}, got {other:?}")
+                }
+            }
+
+            let bad_tool = scratch.request(Some(ToolPolicy {
+                preapproved: vec![McpToolRef {
+                    kind: McpToolKind::Mcp,
+                    server: "paseo".to_string(),
+                    tool: bad.to_string(),
+                }],
+            }));
+            match create_agent(&scratch.state, &bad_tool).await {
+                SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                    payload: StatusPayload::AgentCreateFailed { error, .. },
+                })) => assert!(
+                    error.to_lowercase().contains("tool"),
+                    "error for tool {bad:?} should name tool: {error}"
+                ),
+                other => {
+                    panic!("expected AgentCreateFailed for invalid tool {bad:?}, got {other:?}")
+                }
+            }
         }
 
         assert!(scratch.state.agents.read().await.is_empty());

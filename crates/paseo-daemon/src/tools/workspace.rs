@@ -403,8 +403,32 @@ fn foreign_host(server_id: Option<&str>, own: &str) -> Option<String> {
     })
 }
 
-/// The directory the worktree is cut from: the request's `path` (resolved against `caller.cwd`
-/// when relative), else the named project's root, else `caller.cwd`.
+/// Expands a leading `~`, `~/...`, or `~\...` against `USERPROFILE` or `HOME`, matching
+/// `tools/agents.rs::expand_user_path`.
+fn expand_tilde(trimmed: &str) -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|value| !value.is_empty());
+    let Some(home) = home else {
+        return trimmed.to_string();
+    };
+    if trimmed == "~" {
+        return home;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        let mut path = std::path::PathBuf::from(home);
+        path.push(rest);
+        return path.to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+/// The directory the worktree is cut from: the request's `path` (with `~` expanded, then resolved
+/// against `caller.cwd` when relative), else the named project's root, else `caller.cwd`.
 ///
 /// Mirrors upstream `packages/server/src/server/agent/tools/paseo-tools.ts:915-935, 1492-1576`;
 /// a caller-less request that supplies neither `path` nor `projectId` is refused instead of
@@ -420,15 +444,16 @@ async fn source_cwd(
         .map(str::trim)
         .filter(|path| !path.is_empty())
     {
-        if Path::new(trimmed).is_relative() {
+        let expanded = expand_tilde(trimmed);
+        if Path::new(&expanded).is_relative() {
             if let Some(agent) = caller {
                 return Ok(Path::new(&agent.cwd)
-                    .join(trimmed)
+                    .join(&expanded)
                     .to_string_lossy()
                     .into_owned());
             }
         }
-        return Ok(trimmed.to_string());
+        return Ok(expanded);
     }
     if let Some(project_id) = &input.project_id {
         let projects = state.projects.read().await;
@@ -930,6 +955,51 @@ mod tests {
         let cwd = summary["cwd"].as_str().expect("a cwd");
         assert!(cwd.contains("/.worktrees/caller-rel"), "{cwd}");
         assert!(Path::new(cwd).is_dir(), "the worktree exists on disk");
+    }
+
+    #[tokio::test]
+    async fn source_cwd_expands_tilde_instead_of_joining_onto_caller_cwd() {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .expect("USERPROFILE or HOME must be set");
+        let state = state();
+        let caller_cwd = PathBuf::from(&home).join("caller-workspace");
+        let caller = caller_agent("agt_caller", &slash(&caller_cwd));
+
+        let tilde_sub: CreateWorkspace =
+            serde_json::from_value(json!({"isolation": "worktree", "path": "~/repo"}))
+                .expect("parse CreateWorkspace");
+        let resolved = source_cwd(&state, Some(&caller), &tilde_sub)
+            .await
+            .expect("source_cwd resolves ~/repo");
+        assert_eq!(
+            PathBuf::from(&resolved),
+            PathBuf::from(&home).join("repo"),
+            "~/repo must expand against home, not join onto caller.cwd ({resolved})"
+        );
+        assert!(
+            !resolved.contains("caller-workspace"),
+            "expanded path must not be joined onto caller.cwd: {resolved}"
+        );
+
+        let bare_tilde: CreateWorkspace =
+            serde_json::from_value(json!({"isolation": "worktree", "path": "~"}))
+                .expect("parse CreateWorkspace");
+        let resolved_home = source_cwd(&state, Some(&caller), &bare_tilde)
+            .await
+            .expect("source_cwd resolves ~");
+        assert_eq!(PathBuf::from(&resolved_home), PathBuf::from(&home));
+
+        let backslash_tilde: CreateWorkspace =
+            serde_json::from_value(json!({"isolation": "worktree", "path": "~\\sub\\repo"}))
+                .expect("parse CreateWorkspace");
+        let resolved_bs = source_cwd(&state, Some(&caller), &backslash_tilde)
+            .await
+            .expect("source_cwd resolves ~\\sub\\repo");
+        assert_eq!(
+            PathBuf::from(&resolved_bs),
+            PathBuf::from(&home).join("sub\\repo")
+        );
     }
 
     #[tokio::test]

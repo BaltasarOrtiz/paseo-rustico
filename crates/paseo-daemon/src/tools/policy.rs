@@ -47,6 +47,19 @@ pub(crate) fn is_paseo_tool_enabled(
         .is_some_and(|list| list.iter().any(|item| item == tool_name))
 }
 
+/// Whether a `toolPolicy.preapproved` server or tool name is safe to emit inside
+/// Claude's comma-separated `--allowedTools=mcp__<server>__<tool>` argument.
+///
+/// Rejects empty strings, commas (which would smuggle extra tool approvals), wildcards (`*`),
+/// parentheses, whitespace, and control characters.
+#[must_use]
+pub(crate) fn is_valid_mcp_grant_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +149,35 @@ mod tests {
         assert_eq!(resolve_paseo_tool_policy("claude-custom", &providers), None);
         assert_eq!(resolve_paseo_tool_policy("codex", &providers), None);
         assert_eq!(resolve_paseo_tool_policy("unknown", &providers), None);
+    }
+
+    #[test]
+    fn mcp_grant_name_validator_rejects_injection_and_accepts_safe_identifiers() {
+        for valid in ["paseo", "list_workspaces", "my-server.v1", "A0_b-c.2"] {
+            assert!(
+                is_valid_mcp_grant_name(valid),
+                "expected {valid:?} to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            " ",
+            "list_workspaces,Bash",
+            "*",
+            "mcp__paseo__*",
+            "Bash(*)",
+            "list workspaces",
+            "a\nb",
+            "a\tb",
+            "a/b",
+            "a:b",
+            "paseo\0",
+        ] {
+            assert!(
+                !is_valid_mcp_grant_name(invalid),
+                "expected {invalid:?} to be rejected"
+            );
+        }
     }
 }

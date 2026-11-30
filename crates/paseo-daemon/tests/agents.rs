@@ -304,9 +304,78 @@ async fn page_limit_reports_more_entries() {
     assert_eq!(payload["pageInfo"]["prevCursor"], json!(null));
 }
 
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("paseo-{label}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temporary working directory");
+        Self(path)
+    }
+
+    fn slash(&self) -> String {
+        self.0.to_string_lossy().replace('\\', "/")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_home_for_cwd(cwd: &str) -> PaseoHome {
+    let home = Harness::scratch_home();
+    let projects_path = home.projects_path();
+    fs::create_dir_all(projects_path.parent().expect("projects path has a parent"))
+        .expect("create the projects directory");
+    fs::write(
+        &projects_path,
+        json!([
+            {
+                "projectId": "prj_policy0001",
+                "rootPath": cwd,
+                "kind": "directory",
+                "displayName": "policy-test",
+                "projectKey": null,
+                "customName": null,
+                "customIconRevision": null,
+                "createdAt": "2026-11-27T00:00:00Z",
+                "updatedAt": "2026-11-27T00:00:00Z",
+                "archivedAt": null
+            }
+        ])
+        .to_string(),
+    )
+    .expect("write the projects registry");
+    fs::write(
+        home.workspaces_path(),
+        json!([
+            {
+                "workspaceId": "ws_active",
+                "projectId": "prj_policy0001",
+                "cwd": cwd,
+                "kind": "directory",
+                "displayName": "main",
+                "title": null,
+                "branch": null,
+                "isPaseoOwnedWorktree": false,
+                "createdAt": "2026-11-27T00:00:00Z",
+                "updatedAt": "2026-11-27T00:00:00Z",
+                "archivedAt": null
+            }
+        ])
+        .to_string(),
+    )
+    .expect("write the workspaces registry");
+    home
+}
+
 #[tokio::test]
 async fn create_agent_request_persists_trimmed_tool_policy_and_rejects_blank_grants() {
-    let home = scratch_home_with_agents();
+    let work_dir = TempDir::new("agents-policy-cwd");
+    let cwd = work_dir.slash();
+    let home = scratch_home_for_cwd(&cwd);
     let fake_claude = home.root().join("fake-claude");
     fs::write(&fake_claude, b"stub").expect("write stub claude binary");
     let harness = Harness::start_full(home, None, None, Some(fake_claude)).await;
@@ -321,7 +390,7 @@ async fn create_agent_request_persists_trimmed_tool_policy_and_rejects_blank_gra
             "workspaceId": "ws_active",
             "config": {
                 "provider": "claude",
-                "cwd": "H:/GitHub Projects/paseo-rustico",
+                "cwd": cwd,
                 "title": "Policy WS",
                 "toolPolicy": {
                     "preapproved": [
@@ -378,7 +447,7 @@ async fn create_agent_request_persists_trimmed_tool_policy_and_rejects_blank_gra
             "workspaceId": "ws_active",
             "config": {
                 "provider": "claude",
-                "cwd": "H:/GitHub Projects/paseo-rustico",
+                "cwd": cwd,
                 "toolPolicy": {
                     "preapproved": [
                         { "kind": "mcp", "server": "paseo", "tool": "   " }

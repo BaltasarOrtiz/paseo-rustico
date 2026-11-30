@@ -271,11 +271,26 @@ mod tests {
         );
     }
 
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn provider_paseo_tools_policy_survives_a_save_then_load() {
-        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create scratch directory");
-        let path = dir.join("config.json");
+        let dir = ScratchDir::new();
+        let path = dir.0.join("config.json");
 
         let mut providers = std::collections::BTreeMap::new();
         providers.insert(
@@ -320,16 +335,13 @@ mod tests {
             .is_none());
 
         let loaded = DaemonConfig::load(&path).expect("load configuration");
-        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
-
         assert_eq!(loaded, config);
     }
 
     #[test]
     fn a_file_without_providers_loads_an_empty_map() {
-        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create scratch directory");
-        let path = dir.join("config.json");
+        let dir = ScratchDir::new();
+        let path = dir.0.join("config.json");
 
         std::fs::write(
             &path,
@@ -337,8 +349,6 @@ mod tests {
         )
         .expect("write configuration");
         let loaded = DaemonConfig::load(&path).expect("load configuration");
-
-        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
 
         assert!(loaded.providers.is_empty());
         assert!(loaded.mcp.enabled);

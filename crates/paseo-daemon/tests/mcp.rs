@@ -779,6 +779,44 @@ async fn an_unknown_caller_agent_is_refused() {
 }
 
 #[tokio::test]
+async fn an_unknown_caller_agent_lists_no_tools() {
+    let default_daemon = start(true).await;
+    seed(&default_daemon).await;
+    let listed = listed_tool_names(&default_daemon, "/mcp/agents?callerAgentId=not-an-agent").await;
+    assert!(
+        listed.is_empty(),
+        "unknown caller must receive empty tools/list with default config: {listed:?}"
+    );
+
+    let restricted_config = config_with_provider_policy(
+        "claude",
+        ProviderPaseoToolsPolicy {
+            enabled: Some(true),
+            disabled_tools: Some(vec!["archive_agent".to_string()]),
+        },
+    );
+    let restricted_daemon = start_configured(restricted_config, None).await;
+    seed(&restricted_daemon).await;
+    let listed_restricted =
+        listed_tool_names(&restricted_daemon, "/mcp/agents?callerAgentId=not-an-agent").await;
+    assert!(
+        listed_restricted.is_empty(),
+        "unknown caller must receive empty tools/list under provider policy: {listed_restricted:?}"
+    );
+
+    let call = rpc(
+        &restricted_daemon,
+        "/mcp/agents?callerAgentId=not-an-agent",
+        &call_frame("list_workspaces", &json!({})),
+    )
+    .await;
+    assert_eq!(call.status, 200);
+    let body = call.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert!(body.get("result").is_none());
+}
+
+#[tokio::test]
 async fn every_answer_echoes_the_id_verbatim() {
     let daemon = start(true).await;
 

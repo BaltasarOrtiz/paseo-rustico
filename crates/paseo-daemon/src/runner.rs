@@ -210,7 +210,19 @@ fn preapproved_mcp_tools(policy: Option<&ToolPolicy>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut allowed = Vec::new();
     for grant in &policy.preapproved {
-        let name = format!("mcp__{}__{}", grant.server, grant.tool);
+        let server = grant.server.trim();
+        let tool = grant.tool.trim();
+        if !crate::tools::policy::is_valid_mcp_grant_name(server)
+            || !crate::tools::policy::is_valid_mcp_grant_name(tool)
+        {
+            tracing::warn!(
+                server = %grant.server,
+                tool = %grant.tool,
+                "skipping invalid toolPolicy.preapproved grant"
+            );
+            continue;
+        }
+        let name = format!("mcp__{server}__{tool}");
         if seen.insert(name.clone()) {
             allowed.push(name);
         }
@@ -818,6 +830,46 @@ mod tests {
             !allowed_flags[0].contains('*'),
             "wildcards are forbidden: {}",
             allowed_flags[0]
+        );
+    }
+
+    #[test]
+    fn claude_args_skips_tampered_invalid_grants_in_stored_agent() {
+        let mixed = test_agent(Some(ToolPolicy {
+            preapproved: vec![
+                grant("paseo", "list_workspaces"),
+                grant("paseo", "list_workspaces,Bash"),
+                grant("paseo", "*"),
+                grant("paseo", "Bash(*)"),
+                grant("paseo", "list workspaces"),
+                grant("paseo,evil", "ping"),
+                grant(" custom ", " ping "),
+            ],
+        }));
+        let mixed_args = claude_args(&mixed, None);
+        let mixed_flags: Vec<&String> = mixed_args
+            .iter()
+            .filter(|arg| arg.starts_with("--allowedTools"))
+            .collect();
+        assert_eq!(
+            mixed_flags,
+            vec![&"--allowedTools=mcp__paseo__list_workspaces,mcp__custom__ping".to_string()],
+            "tampered grants must be skipped: {mixed_args:?}"
+        );
+
+        let all_malicious = test_agent(Some(ToolPolicy {
+            preapproved: vec![
+                grant("paseo", "list_workspaces,Bash"),
+                grant("paseo", "*"),
+                grant("paseo", "Bash(*)"),
+            ],
+        }));
+        let malicious_args = claude_args(&all_malicious, None);
+        assert!(
+            !malicious_args
+                .iter()
+                .any(|arg| arg.starts_with("--allowedTools")),
+            "when no valid grants remain, --allowedTools must be omitted: {malicious_args:?}"
         );
     }
 

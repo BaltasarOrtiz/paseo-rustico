@@ -813,3 +813,223 @@ async fn an_owned_socket_receives_terminal_attention_tagged_with_its_subscriptio
         json!(subscription_id)
     );
 }
+
+/// Registers a second workspace alongside `wks_checkout` so a sibling survives an archive.
+fn add_sibling_workspace(home: &paseo_store::PaseoHome, cwd: &std::path::Path) -> String {
+    let path = home.workspaces_path();
+    let raw = std::fs::read_to_string(&path).expect("read the workspaces registry");
+    let mut records: Value = serde_json::from_str(&raw).expect("parse the registry");
+    let sibling = "wks_sibling".to_string();
+    records.as_array_mut().expect("an array").push(json!({
+        "workspaceId": sibling,
+        "projectId": "prj_1",
+        "cwd": cwd.to_string_lossy(),
+        "kind": "local_checkout",
+        "displayName": "sibling",
+        "title": null,
+        "branch": "main",
+        "baseBranch": null,
+        "createdAt": "2026-11-28T00:00:00Z",
+        "updatedAt": "2026-11-28T00:00:00Z",
+        "archivedAt": null
+    }));
+    std::fs::write(&path, records.to_string()).expect("write the registry");
+    sibling
+}
+
+#[tokio::test]
+async fn archiving_a_workspace_answers_and_kills_its_terminals() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+
+    let archived = ask(
+        &mut ws,
+        json!({
+            "type": "archive_workspace_request",
+            "workspaceId": "wks_checkout",
+            "requestId": "a-1"
+        }),
+        "archive_workspace_response",
+    )
+    .await;
+    assert_eq!(archived["payload"]["workspaceId"], "wks_checkout");
+    assert_eq!(
+        archived["payload"]["error"],
+        Value::Null,
+        "answer = {archived}"
+    );
+    assert!(
+        archived["payload"]["archivedAt"].is_string(),
+        "answer = {archived}"
+    );
+
+    let listed = ask(
+        &mut ws,
+        json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
+        "list_terminals_response",
+    )
+    .await;
+    assert_eq!(
+        listed["payload"]["terminals"],
+        json!([]),
+        "the archived workspace's terminal is gone: {listed}"
+    );
+
+    let killed = ask(
+        &mut ws,
+        json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": id }),
+        "kill_terminal_response",
+    )
+    .await;
+    assert_eq!(
+        killed["payload"]["success"], false,
+        "the terminal was already killed"
+    );
+}
+
+#[tokio::test]
+async fn archiving_an_unknown_workspace_reports_it() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let archived = ask(
+        &mut ws,
+        json!({
+            "type": "archive_workspace_request",
+            "workspaceId": "wks_nope",
+            "requestId": "a-1"
+        }),
+        "archive_workspace_response",
+    )
+    .await;
+    assert_eq!(
+        archived["payload"]["error"], "Workspace not found: wks_nope",
+        "answer = {archived}"
+    );
+    assert_eq!(archived["payload"]["archivedAt"], Value::Null);
+}
+
+#[tokio::test]
+async fn archiving_a_workspace_leaves_a_sibling_workspace_alone() {
+    let archived_dir = workspace_dir();
+    let sibling_dir = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &archived_dir, None);
+    let sibling = add_sibling_workspace(&home, &sibling_dir);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    create(&mut ws, &forwarded(&archived_dir), json!({}), "c-1").await;
+    let sibling_payload = create(&mut ws, &forwarded(&sibling_dir), json!({}), "c-2").await;
+    let sibling_terminal = sibling_payload["terminal"]["id"]
+        .as_str()
+        .expect("sibling terminal")
+        .to_string();
+    assert_eq!(
+        sibling_payload["terminal"]["workspaceId"],
+        json!(sibling),
+        "payload = {sibling_payload}"
+    );
+
+    let archived = ask(
+        &mut ws,
+        json!({
+            "type": "archive_workspace_request",
+            "workspaceId": "wks_checkout",
+            "requestId": "a-1"
+        }),
+        "archive_workspace_response",
+    )
+    .await;
+    assert_eq!(
+        archived["payload"]["error"],
+        Value::Null,
+        "answer = {archived}"
+    );
+
+    let sibling_list = ask(
+        &mut ws,
+        json!({
+            "type": "list_terminals_request",
+            "requestId": "l-1",
+            "cwd": forwarded(&sibling_dir)
+        }),
+        "list_terminals_response",
+    )
+    .await;
+    let kept = sibling_list["payload"]["terminals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        kept.len(),
+        1,
+        "the sibling terminal survives: {sibling_list}"
+    );
+    assert_eq!(kept[0]["id"], json!(sibling_terminal));
+}
+
+#[tokio::test]
+async fn archiving_a_workspace_ends_its_terminal_stream() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+    let attached = ask(
+        &mut ws,
+        json!({ "type": "subscribe_terminal_request", "terminalId": id, "requestId": "s-1" }),
+        "subscribe_terminal_response",
+    )
+    .await;
+    assert_eq!(
+        attached["payload"]["error"],
+        Value::Null,
+        "attach = {attached}"
+    );
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "archive_workspace_request",
+            "workspaceId": "wks_checkout",
+            "requestId": "a-1"
+        }
+    }))
+    .await;
+
+    let mut answered = false;
+    let mut exited = false;
+    for _ in 0..32 {
+        let message = ws.next_raw().await;
+        let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+            continue;
+        };
+        let frame: Value = serde_json::from_str(text.as_str()).expect("a JSON frame");
+        match frame["message"]["type"].as_str().unwrap_or_default() {
+            "archive_workspace_response" => answered = true,
+            "terminal_stream_exit" if frame["message"]["payload"]["terminalId"] == json!(id) => {
+                exited = true;
+            }
+            _ => {}
+        }
+        if answered && exited {
+            break;
+        }
+    }
+    assert!(answered, "the archive is answered");
+    assert!(exited, "the attached stream learns the terminal ended");
+}

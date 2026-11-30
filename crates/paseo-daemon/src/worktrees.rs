@@ -13,7 +13,10 @@ use paseo_model::workspace::{Workspace, WorkspaceKind};
 use paseo_proto::checkout::{CheckoutError, CheckoutErrorCode};
 use paseo_proto::project::ProjectDescriptor;
 use paseo_proto::session::{KnownMessage, SessionMessage};
-use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdate, WorkspaceUpdatePayload};
+use paseo_proto::workspaces::{
+    ArchiveWorkspacePayload, ArchiveWorkspaceRequest, ArchiveWorkspaceResponse,
+    WorkspaceDescriptor, WorkspaceUpdate, WorkspaceUpdatePayload,
+};
 use paseo_proto::worktrees::{
     ArchiveScope, CreatePaseoWorktreePayload, CreatePaseoWorktreeRequest,
     CreatePaseoWorktreeResponse, PaseoWorktree, PaseoWorktreeArchivePayload,
@@ -446,6 +449,67 @@ async fn archive(state: &Arc<DaemonState>, request: &PaseoWorktreeArchiveRequest
     }
 }
 
+/// Answers one `archive_workspace_request`: the message the app sends when it archives a workspace.
+///
+/// It runs the same teardown the worktree archive runs, scoped to one workspace id, and answers with
+/// the plain-string error upstream answers (`packages/server/src/server/session.ts:8380-8471`).
+async fn archive_workspace(
+    state: &Arc<DaemonState>,
+    request: &ArchiveWorkspaceRequest,
+) -> Answered {
+    let mut notices = Vec::new();
+    let known = state
+        .workspaces
+        .read()
+        .await
+        .iter()
+        .any(|workspace| workspace.workspace_id == request.workspace_id);
+    let error = if known {
+        let derived = PaseoWorktreeArchiveRequest {
+            request_id: request.request_id.clone(),
+            worktree_path: None,
+            repo_root: None,
+            branch_name: None,
+            workspace_id: Some(request.workspace_id.clone()),
+            scope: Some(ArchiveScope::Workspace),
+            delete_worktree_from_disk: None,
+        };
+        run_archive(state, &derived, &mut notices)
+            .await
+            .err()
+            .map(|failure| failure.message)
+    } else {
+        Some(format!("Workspace not found: {}", request.workspace_id))
+    };
+    let archived_at = if error.is_none() {
+        state
+            .workspaces
+            .read()
+            .await
+            .iter()
+            .find(|workspace| workspace.workspace_id == request.workspace_id)
+            .and_then(|workspace| workspace.archived_at.clone())
+            .or_else(|| Some(crate::state::now_rfc3339()))
+    } else {
+        None
+    };
+    Answered {
+        answer: SessionMessage::Known(KnownMessage::ArchiveWorkspaceResponse(Box::new(
+            ArchiveWorkspaceResponse {
+                payload: ArchiveWorkspacePayload {
+                    request_id: request.request_id.clone(),
+                    workspace_id: request.workspace_id.clone(),
+                    archived_at,
+                    error,
+                    // This daemon has no archive undo, so nothing can cancel an archive.
+                    canceled: None,
+                },
+            },
+        ))),
+        notices,
+    }
+}
+
 /// The archive itself: resolve, archive the records, the agents, and the directory.
 async fn run_archive(
     state: &Arc<DaemonState>,
@@ -462,6 +526,11 @@ async fn run_archive(
     }
 
     let chosen = choose_records(&workspaces, &target, request, scope)?;
+    // The workspace's shells die with the workspace, before its record is archived, exactly where
+    // upstream kills them (`packages/server/src/server/workspace-archive-service.ts:774-783`).
+    for id in &chosen {
+        state.terminals.kill_for_workspace(id);
+    }
     let remove = owned
         && (scope == ArchiveScope::Worktree || !other_active(&workspaces, &chosen, &target.path));
     if !chosen.is_empty() {
@@ -741,6 +810,9 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
         }
         SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveRequest(request)) => {
             Some(archive(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::ArchiveWorkspaceRequest(request)) => {
+            Some(archive_workspace(state, request).await)
         }
         _ => None,
     }

@@ -292,6 +292,26 @@ impl TerminalManager {
         true
     }
 
+    /// Kills every terminal a workspace owns and answers their ids.
+    ///
+    /// A workspace's shells do not outlive it: upstream kills them inside the same teardown that
+    /// archives the workspace (`packages/server/src/server/workspace-archive-service.ts:830-881`).
+    pub fn kill_for_workspace(&self, workspace_id: &str) -> Vec<String> {
+        let ids: Vec<String> = self
+            .registry
+            .terminals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|terminal| terminal.workspace_id() == Some(workspace_id))
+            .map(|terminal| terminal.id().to_string())
+            .collect();
+        for id in &ids {
+            self.kill(id);
+        }
+        ids
+    }
+
     /// Announces that one terminal's directory entry changed, such as after a rename.
     pub fn announce(&self, id: &str) {
         let _ = self.registry.events.send(TerminalEvent::Changed {

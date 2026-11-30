@@ -2461,4 +2461,109 @@ upstream's `min(1)` accepts it as an unknown-id no-op. A scoped recheck answered
 for the advisory, with no new defect in the touched code, and noted one pre-existing edge outside this
 change: any future broadcast status would face the same name mismatch unless it also maps its payload name.
 
+### P4.1 - Codex as a second provider
+
+Upstream paths in this section live under `packages/server/src/server/agent/providers/`;
+`codex-app-server-agent.ts` is one directory deeper than the citations in
+`odd/tasks/provider-p41-codex.md` suggest.
+
+- **Transport.** `crates/paseo-daemon/src/codex/transport.rs` is a JSON-RPC client for `codex app-server`
+  over newline-delimited JSON, generic over `AsyncRead`/`AsyncWrite` plus a spawn helper. It mirrors
+  `app-server-transport.ts`: one object per line, LF-only split with a trailing CR stripped, a 128 MiB
+  stdout line cap, ids starting at 1 and assigned under the pending lock, a pending map with a 14-day
+  default and per-call timeouts, typed RPC errors carrying message/code/data, an 8 KiB stderr tail, and a
+  close that rejects every pending request with "Codex app-server client is closed" before closing stdin
+  and killing after a grace period. Child-initiated requests are dispatched to handlers that receive the
+  inbound numeric id; an unknown method answers `{}` and a handler failure answers
+  `{ "id": n, "error": { "message": ... } }`, exactly like upstream (`461-477`). The handshake is
+  `initialize` with clientInfo `codex_app_server_daemon` and
+  `{ experimentalApi: true, mcpServerOpenaiFormElicitation: true }`, then the `initialized` notification;
+  nothing else is sent before it.
+- **Provider registration.** The manifest is authoritative: `providers.rs` serves `auto` ("Default
+  Permissions"), `auto-review` ("Auto-review") and `full-access` ("Full Access") with
+  `defaultModeId: "auto-review"` (`provider-manifest.ts:82-106, 216-228`). Upstream's
+  `DEFAULT_CODEX_MODE_ID = "auto"` is only the disabled-auto-review fallback, and `read-only` exists only in
+  `MODE_PRESETS`, so neither is advertised. Models and thinking are dynamic: a cached, bounded probe spawns
+  a dedicated app-server, handshakes, calls `model/list` and maps `displayName`, `description`, `isDefault`,
+  `defaultReasoningEffort` and `supportedReasoningEfforts` into the existing provider model shape. The cache
+  is in-memory with a 30 minute TTL, taken from `provider-refresh-schedule.ts:5`. A failed probe keeps the
+  entry `Ready` with an empty catalog; a missing binary makes it `Unavailable`.
+- **Turn.** One long-lived app-server child per agent, kept in `DaemonState.codex_sessions`. The first prompt
+  sends `thread/start` with model, cwd and the mode preset (`auto` -> on-request/workspace-write/user,
+  `auto-review` -> on-request/workspace-write/auto_review, `full-access` -> never/danger-full-access/user),
+  persists `thread.id` as the agent's session id, and later prompts reuse it; `thread/resume` is sent only
+  when `thread/loaded/list` does not already list it. `turn/start` is an acceptance ack: the native turn id
+  arrives with `turn/started` and the settlement with `turn/completed`. Deltas, reasoning, tool items
+  (`shell`, `apply_patch`, `<server>.<tool>`, `web_search`), plan updates and token usage map onto the
+  existing timeline; `turn/diff/updated` is deliberately dropped. Cancel sends `turn/interrupt` with a 2 s
+  timeout and waits for the native id when it is not known yet. A queued `turn/completed` is consumed before
+  a child close is believed, so a turn that completes and exits is completed rather than failed. The Claude
+  one-shot path is untouched.
+- **MCP and preapproval.** Codex cannot take MCP servers on argv. The `paseo` server, with its
+  caller-scoped URL and Bearer capability token, travels in `thread/start.config.mcp_servers.paseo` with
+  `http_headers` (`codex-app-server-agent.ts:964-987, 6125-6130`), under the same gate Claude uses
+  (`mcp.enabled`, `mcp.injectIntoAgents`, provider `paseoTools` enabled). Preapproved MCP grants overwrite
+  only the servers they name with `enabled_tools`, `default_tools_approval_mode: "prompt"` and
+  `tools.<tool>.approval_mode: "approve"` (`options.ts:67-90`). The token never reaches argv, logs, state or
+  the timeline; the child argv is exactly `<binary> app-server`.
+- **Approvals and elicitations.** Five child-initiated methods are served:
+  `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/tool/requestUserInput`
+  and its legacy alias, and `mcpServer/elicitation/request`. They surface as normal
+  `agent_permission_request` events with upstream's names and kinds (`CodexBash`/tool,
+  `CodexFileChange`/tool, `request_user_input`/question, `CodexMcpElicitation`/tool) and ids
+  `permission-<approvalId|itemId>`. Decisions map literally: `{ "decision": "accept" | "cancel" |
+  "decline" }`, `{ "answers": { <id>: { "answers": [<label>] } } }`, and
+  `{ "action": ..., "content": ..., "_meta": null }`. A `url` elicitation or one with required schema
+  fields is declined without asking. Pending state is isolated per provider and keyed by
+  `(agentId, permissionId)`, so two agents with the same child item id cannot overwrite each other;
+  `serverRequest/resolved` cancels the exact request by its numeric id. Deleting an agent closes its child
+  and withdraws its pending requests.
+
+Deliberate divergences (full list in the feature document's S10):
+
+1. No Codex transcript history (`history` stays Claude-only); live rows are stream events only.
+2. No `thread/fork`, `rollback`, archive handling for the child, goals, background terminals,
+   collaboration modes, skills, `config/read` or legacy `codex/event/*` notifications.
+3. Thinking ids are not validated against the dynamic catalog; `contextWindowMaxTokens` is a fixed 400k
+   because `model/list` carries no window size; `isDefault` comes only from the payload.
+4. The daemon has no notification timeline variant, so Codex `warning` rows are dropped, and usage rides the
+   completed turn (`AgentStreamEvent::TurnCompleted.usage`, omitted when absent).
+5. With the injection gate closed nothing named `mcp_servers` is sent, even when grants exist; `config` is
+   `{}` rather than omitted when nothing is injected.
+6. Question answers fall back to the first option per unanswered question, where upstream only falls back
+   when no answer matched at all; non-pair grants are skipped with a warning instead of being written.
+7. Thread setup requests use the transport's long default timeout and cannot be interrupted mid-request;
+   `turn/started`/`turn/completed` are not filtered by `threadId` (latent while multi-agent threads are off);
+   notifications queued after a settle are consumed by the next turn.
+8. Permission timeline rows upstream emits (running/completed question cards, denied-tool rows) are not
+   produced.
+
+#### Probe evidence
+
+`parity-probe-p41-codex.mjs` with `run-p41-probe.ps1` passed 17 of 17 checks on port 6881 against the
+real daemon driving `fake-codex`: handshake; snapshot listing `claude` then `codex`; codex ready with
+`auto-review` and three modes; models from `model/list` (`gpt-5.4`, thinking `low`/`high`, default
+`high`); `create_agent` with provider codex and its three available modes; a turn that starts with
+provider codex, streams "Hello world", completes and returns the agent to idle; the persisted
+`{provider:"codex", sessionId:"thread-1"}`; a second prompt reusing the thread (1 `thread_start`, 2
+`turn_start`); the captured `thread/start` carrying the caller-scoped paseo URL, a Bearer header,
+`enabled_tools`, `default_tools_approval_mode` and `tools.<tool>.approval_mode`; argv without the token;
+`approvalPolicy: "on-request"` and `sandbox: "workspace-write"` for auto-review; a `CodexBash` permission
+round trip whose allow delivered `{"decision":"accept"}` to the child; a `!slow` cancel that delivered
+`turn/interrupt` and settled canceled; and a cleanup with no daemon and no surviving `fake-codex`.
+
+#### Review
+
+Independent read-only review over `22ecb61f1..99f7fe4` reported 2 blockers and 9 advisories. Both blockers
+were change-caused lifecycle defects in the new session layer, not protocol errors: a `biased` select polled
+the child close before the notification queue, so a `turn/completed` written just before exit was settled
+failed and the turn lost its usage; and deleting a Codex agent left its long-lived `app-server` child and
+registry entry alive. The same batch fixed three cheap advisories: pending permissions are now keyed by
+`(agentId, permissionId)` so two agents cannot overwrite each other, a late resolution keeps the codex
+provider instead of falling back to Claude, and the Claude unavailable-provider test that the provider unit
+had replaced was restored. Advisories recorded rather than fixed are the per-question answer fallback, the
+14-day setup timeout that cannot be interrupted, thread-unfiltered turn notifications, the cross-turn event
+queue, the missing permission timeline rows, and the empty-displayName/description fallbacks.
+
+
 

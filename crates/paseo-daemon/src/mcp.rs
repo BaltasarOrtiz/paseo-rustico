@@ -157,7 +157,7 @@ pub async fn serve(
             &error_frame(&Value::Null, -32000, "Method not allowed"),
         );
     }
-    let catalog = crate::tools::catalog(state, query_caller_agent_id);
+    let catalog = crate::tools::catalog(state, query_caller_agent_id).await;
     handle(state, &catalog, body).await
 }
 

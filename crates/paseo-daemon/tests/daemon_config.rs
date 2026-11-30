@@ -5,8 +5,9 @@
 
 mod common;
 
-use paseo_store::config::McpConfig;
-use paseo_store::DaemonConfig;
+use std::collections::BTreeMap;
+
+use paseo_store::{DaemonConfig, McpConfig, ProviderConfig, ProviderPaseoToolsPolicy};
 use serde_json::json;
 
 use common::{handshake, Harness};
@@ -74,4 +75,48 @@ async fn daemon_config_reports_the_configured_mcp_flags() {
     let config = &payload["config"];
     assert_eq!(config["mcp"]["enabled"], json!(true));
     assert_eq!(config["mcp"]["injectIntoAgents"], json!(true));
+}
+
+#[tokio::test]
+async fn daemon_config_reports_the_configured_provider_policies() {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "claude".to_string(),
+        ProviderConfig {
+            paseo_tools: Some(ProviderPaseoToolsPolicy {
+                enabled: Some(true),
+                disabled_tools: Some(vec![
+                    "archive_workspace".to_string(),
+                    "cancel_agent".to_string(),
+                ]),
+            }),
+        },
+    );
+    let config = DaemonConfig {
+        providers,
+        ..Default::default()
+    };
+    let harness = Harness::start_with_config(config).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": { "type": "get_daemon_config_request", "requestId": "cfg-providers" }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "get_daemon_config_response");
+    let payload = &frame["message"]["payload"];
+    assert_eq!(payload["requestId"], "cfg-providers");
+
+    let config = &payload["config"];
+    assert_eq!(
+        config["providers"]["claude"]["paseoTools"],
+        json!({
+            "enabled": true,
+            "disabledTools": ["archive_workspace", "cancel_agent"]
+        })
+    );
 }

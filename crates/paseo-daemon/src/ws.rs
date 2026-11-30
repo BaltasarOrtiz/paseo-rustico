@@ -1135,6 +1135,12 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
     let cors = (!config.cors_origins.is_empty()).then(|| CorsPayload {
         allowed_origins: config.cors_origins.clone(),
     });
+    let mut providers = serde_json::Map::new();
+    for (provider_id, provider_cfg) in &config.providers {
+        if let Ok(value) = serde_json::to_value(provider_cfg) {
+            providers.insert(provider_id.clone(), value);
+        }
+    }
     SessionMessage::Known(KnownMessage::GetDaemonConfigResponse(
         GetDaemonConfigResponse {
             payload: GetDaemonConfigPayload {
@@ -1152,7 +1158,7 @@ fn daemon_config_response(state: &DaemonState, request: &GetDaemonConfigRequest)
                         enabled: config.mcp.enabled,
                         inject_into_agents: config.mcp.inject_into_agents,
                     },
-                    providers: serde_json::Map::new(),
+                    providers,
                     browser_tools: BrowserToolsPayload { enabled: false },
                     metadata_generation: MetadataGenerationPayload {
                         providers: Vec::new(),

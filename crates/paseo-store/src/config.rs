@@ -3,6 +3,7 @@
 //! Configuration is **desired state**. It never supplies a live endpoint: the endpoint comes
 //! from the supervisor's published `paseo.pid` record, and only from there.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -70,6 +71,30 @@ pub struct McpConfig {
     pub inject_into_agents: bool,
 }
 
+/// Per-provider policy governing which Paseo MCP tools are exposed to agents of that provider.
+///
+/// Mirrors upstream `ProviderPaseoToolsPolicySchema` (`packages/protocol/src/provider-config.ts:31-34`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderPaseoToolsPolicy {
+    /// Whether Paseo MCP tools are enabled for this provider. `None` and `Some(true)` both mean
+    /// enabled; only `Some(false)` disables them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Specific tool names hidden from agents of this provider when the policy is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_tools: Option<Vec<String>>,
+}
+
+/// Per-provider daemon settings persisted under `providers.<providerId>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderConfig {
+    /// Paseo MCP tool exposure policy for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paseo_tools: Option<ProviderPaseoToolsPolicy>,
+}
+
 /// Everything the daemon reads at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -88,6 +113,9 @@ pub struct DaemonConfig {
     pub relay: RelayConfig,
     /// MCP server settings.
     pub mcp: McpConfig,
+    /// Per-provider settings keyed by exact provider id (e.g. `"claude"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderConfig>,
     /// Log level, overridden by `PASEO_LOG_LEVEL`.
     pub log_level: Option<String>,
     /// Serve the browser client from `/public` and `/`.
@@ -229,5 +257,90 @@ mod tests {
 
         assert!(!loaded.mcp.enabled);
         assert!(!loaded.mcp.inject_into_agents);
+    }
+
+    #[test]
+    fn providers_start_empty_and_are_omitted_when_serialized() {
+        let config = DaemonConfig::default();
+        assert!(config.providers.is_empty());
+
+        let value = serde_json::to_value(&config).expect("serialize default config");
+        assert!(
+            value.get("providers").is_none(),
+            "empty providers map should be omitted: {value}"
+        );
+    }
+
+    #[test]
+    fn provider_paseo_tools_policy_survives_a_save_then_load() {
+        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let path = dir.join("config.json");
+
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            "claude".to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(true),
+                    disabled_tools: Some(vec![
+                        "archive_workspace".to_string(),
+                        "cancel_agent".to_string(),
+                    ]),
+                }),
+            },
+        );
+        providers.insert(
+            "codex".to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(false),
+                    disabled_tools: None,
+                }),
+            },
+        );
+
+        let config = DaemonConfig {
+            providers,
+            ..Default::default()
+        };
+        config.save(&path).expect("save configuration");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read config json"))
+                .expect("parse config json");
+        assert_eq!(raw["providers"]["claude"]["paseoTools"]["enabled"], true);
+        assert_eq!(
+            raw["providers"]["claude"]["paseoTools"]["disabledTools"],
+            serde_json::json!(["archive_workspace", "cancel_agent"])
+        );
+        assert_eq!(raw["providers"]["codex"]["paseoTools"]["enabled"], false);
+        assert!(raw["providers"]["codex"]["paseoTools"]
+            .get("disabledTools")
+            .is_none());
+
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn a_file_without_providers_loads_an_empty_map() {
+        let dir = std::env::temp_dir().join(format!("paseo-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let path = dir.join("config.json");
+
+        std::fs::write(
+            &path,
+            r#"{"listen":"127.0.0.1:7000","mcp":{"enabled":true}}"#,
+        )
+        .expect("write configuration");
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+
+        assert!(loaded.providers.is_empty());
+        assert!(loaded.mcp.enabled);
     }
 }

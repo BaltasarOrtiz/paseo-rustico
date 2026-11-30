@@ -14,7 +14,9 @@ pub mod pid;
 
 pub use atomic::{write_file_atomic, write_json_atomic};
 pub use config::{
-    ConfigError, DaemonConfig, McpConfig, ProviderConfig, ProviderPaseoToolsPolicy, RelayConfig,
+    ConfigError, ConfigPatchError, DaemonConfig, DaemonConfigPatch, McpConfig, McpConfigPatch,
+    PatchOutcome, ProviderConfig, ProviderConfigPatch, ProviderPaseoToolsPatch,
+    ProviderPaseoToolsPolicy, RelayConfig,
 };
 pub use home::{HomeError, PaseoHome};
 pub use pid::PidRecord;

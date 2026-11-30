@@ -3,7 +3,7 @@
 //! Configuration is **desired state**. It never supplies a live endpoint: the endpoint comes
 //! from the supervisor's published `paseo.pid` record, and only from there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -173,6 +173,196 @@ impl DaemonConfig {
     }
 }
 
+/// A patch to the mutable subset of [`DaemonConfig`], as carried by
+/// `set_daemon_config_request`.
+///
+/// Unknown keys parse and are then dropped, mirroring upstream's `.partial().passthrough()`
+/// schema plus its allow-list (`pickSupportedPatchFields`). Only `mcp.injectIntoAgents`,
+/// `providers.<id>.paseoTools` and `removeProviders` are applied; everything else
+/// (`mcp.enabled`, `relay`, `browserTools`, provider `enabled`/`additionalModels`, ...) is
+/// accepted and silently ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DaemonConfigPatch {
+    /// MCP fields to change.
+    pub mcp: Option<McpConfigPatch>,
+    /// Per-provider changes, merged per id.
+    pub providers: Option<BTreeMap<String, ProviderConfigPatch>>,
+    /// Provider ids to delete after the merge.
+    pub remove_providers: Option<Vec<String>>,
+}
+
+/// The mutable subset of [`McpConfig`].
+///
+/// `mcp.enabled` is deliberately absent: it is never mutable through this RPC, and an
+/// incoming `enabled` key parses and is dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct McpConfigPatch {
+    /// New value for [`McpConfig::inject_into_agents`].
+    pub inject_into_agents: Option<bool>,
+}
+
+/// The mutable subset of [`ProviderConfig`].
+///
+/// Provider-level `enabled` and `additionalModels` are outside this daemon's model and are
+/// accepted then dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderConfigPatch {
+    /// Field-level merge over [`ProviderConfig::paseo_tools`].
+    pub paseo_tools: Option<ProviderPaseoToolsPatch>,
+}
+
+/// A shallow merge over [`ProviderPaseoToolsPolicy`].
+///
+/// Each field is a double option because the three states differ: absent means "no change",
+/// `Some(Some(value))` means "set", and `Some(None)` means the client sent an explicit `null`,
+/// which upstream Zod's `.optional()` rejects and so must this daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderPaseoToolsPatch {
+    /// New value for [`ProviderPaseoToolsPolicy::enabled`]; `Some(None)` is an explicit null.
+    // The double option distinguishes "absent, leave as is" from "explicit null, reject".
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "some_or_null")]
+    pub enabled: Option<Option<bool>>,
+    /// New whole value for [`ProviderPaseoToolsPolicy::disabled_tools`]; `Some(None)` is an
+    /// explicit null.
+    // The double option distinguishes "absent, leave as is" from "explicit null, reject".
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "some_or_null")]
+    pub disabled_tools: Option<Option<Vec<String>>>,
+}
+
+/// Deserializes a present field as `Some(value)`.
+///
+/// Plain `Option<Option<T>>` cannot tell an absent key from an explicit `null`: serde maps both
+/// to the outer `None`. This wrapper maps `null` to `Some(None)`, so the patch can reject it.
+fn some_or_null<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// A patch that cannot be applied to the current configuration.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigPatchError {
+    /// A typed field carried an explicit `null`; only omission means "no change".
+    #[error("invalid daemon config patch: {field} cannot be null")]
+    NullField {
+        /// Dotted path of the offending field.
+        field: String,
+    },
+    /// A `removeProviders` entry was empty or whitespace only.
+    #[error("invalid daemon config patch: removeProviders entry {index} must not be blank")]
+    BlankProviderId {
+        /// Zero-based position of the offending entry.
+        index: usize,
+    },
+}
+
+/// The configuration a patch produces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct PatchOutcome {
+    /// The candidate configuration: persisted and swapped in only when [`Self::changed`].
+    pub config: DaemonConfig,
+    /// Whether [`Self::config`] differs from the configuration the patch was applied to.
+    pub changed: bool,
+}
+
+impl DaemonConfigPatch {
+    /// Applies the patch to `current`, returning the candidate and whether it differs.
+    ///
+    /// The patch is never applied partially: every validation failure returns an error and the
+    /// caller keeps `current`.
+    ///
+    /// # Errors
+    /// Fails when a nested field carries an explicit `null` or a removal id is blank.
+    pub fn apply(&self, current: &DaemonConfig) -> Result<PatchOutcome, ConfigPatchError> {
+        let mut candidate = current.clone();
+
+        if let Some(inject_into_agents) = self.mcp.as_ref().and_then(|mcp| mcp.inject_into_agents) {
+            candidate.mcp.inject_into_agents = inject_into_agents;
+        }
+
+        if let Some(providers) = &self.providers {
+            for (provider_id, patch) in providers {
+                merge_provider(&mut candidate, provider_id, patch)?;
+            }
+        }
+
+        if let Some(remove) = &self.remove_providers {
+            remove_providers(&mut candidate, remove)?;
+        }
+
+        let changed = candidate != *current;
+        Ok(PatchOutcome {
+            config: candidate,
+            changed,
+        })
+    }
+}
+
+/// Merges one provider patch into `candidate`, creating the provider when it is absent.
+fn merge_provider(
+    candidate: &mut DaemonConfig,
+    provider_id: &str,
+    patch: &ProviderConfigPatch,
+) -> Result<(), ConfigPatchError> {
+    let Some(paseo_tools) = &patch.paseo_tools else {
+        return Ok(());
+    };
+
+    let policy = candidate
+        .providers
+        .entry(provider_id.to_string())
+        .or_default()
+        .paseo_tools
+        .get_or_insert_with(ProviderPaseoToolsPolicy::default);
+
+    match paseo_tools.enabled {
+        None => {}
+        Some(Some(enabled)) => policy.enabled = Some(enabled),
+        Some(None) => {
+            return Err(ConfigPatchError::NullField {
+                field: format!("providers.{provider_id}.paseoTools.enabled"),
+            });
+        }
+    }
+
+    match &paseo_tools.disabled_tools {
+        None => {}
+        Some(Some(disabled_tools)) => policy.disabled_tools = Some(disabled_tools.clone()),
+        Some(None) => {
+            return Err(ConfigPatchError::NullField {
+                field: format!("providers.{provider_id}.paseoTools.disabledTools"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Deletes the listed providers, rejecting blank ids and ignoring ids that are not present.
+fn remove_providers(candidate: &mut DaemonConfig, ids: &[String]) -> Result<(), ConfigPatchError> {
+    for (index, id) in ids.iter().enumerate() {
+        if id.trim().is_empty() {
+            return Err(ConfigPatchError::BlankProviderId { index });
+        }
+    }
+
+    let unique: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    for id in unique {
+        candidate.providers.remove(id);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +526,380 @@ mod tests {
 
         let loaded = DaemonConfig::load(&path).expect("load configuration");
         assert_eq!(loaded, config);
+    }
+
+    fn patch_from_json(raw: &str) -> DaemonConfigPatch {
+        serde_json::from_str(raw).expect("parse daemon config patch")
+    }
+
+    fn providers(ids: &[&str]) -> std::collections::BTreeMap<String, ProviderConfig> {
+        ids.iter()
+            .map(|id| ((*id).to_string(), ProviderConfig::default()))
+            .collect()
+    }
+
+    #[test]
+    fn a_patch_sets_only_the_field_it_names() {
+        let current = DaemonConfig {
+            listen: Some("127.0.0.1:7000".into()),
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: false,
+            },
+            ..Default::default()
+        };
+
+        let outcome = patch_from_json(r#"{"mcp":{"injectIntoAgents":true}}"#)
+            .apply(&current)
+            .expect("apply patch");
+
+        assert!(outcome.changed);
+        assert!(outcome.config.mcp.inject_into_agents);
+        assert!(outcome.config.mcp.enabled, "mcp.enabled must survive");
+        assert_eq!(outcome.config.listen.as_deref(), Some("127.0.0.1:7000"));
+    }
+
+    #[test]
+    fn a_provider_patch_keeps_sibling_providers() {
+        let claude = ProviderConfig {
+            paseo_tools: Some(ProviderPaseoToolsPolicy {
+                enabled: Some(false),
+                disabled_tools: None,
+            }),
+        };
+        let codex = ProviderConfig {
+            paseo_tools: Some(ProviderPaseoToolsPolicy {
+                enabled: Some(true),
+                disabled_tools: Some(vec!["cancel_agent".to_string()]),
+            }),
+        };
+        let current = DaemonConfig {
+            providers: [("claude".to_string(), claude), ("codex".to_string(), codex)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+
+        let outcome =
+            patch_from_json(r#"{"providers":{"codex":{"paseoTools":{"enabled":false}}}}"#)
+                .apply(&current)
+                .expect("apply patch");
+
+        assert!(outcome.changed);
+        let claude_policy = outcome.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(claude_policy.enabled, Some(false));
+        let codex_policy = outcome.config.providers["codex"]
+            .paseo_tools
+            .as_ref()
+            .expect("codex policy");
+        assert_eq!(codex_policy.enabled, Some(false));
+        assert_eq!(
+            codex_policy.disabled_tools.as_deref(),
+            Some(&["cancel_agent".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn a_provider_patch_creates_an_absent_provider() {
+        let outcome = patch_from_json(
+            r#"{"providers":{"claude":{"paseoTools":{"disabledTools":["archive_workspace"]}}}}"#,
+        )
+        .apply(&DaemonConfig::default())
+        .expect("apply patch");
+
+        assert!(outcome.changed);
+        let policy = outcome.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(policy.enabled, None);
+        assert_eq!(
+            policy.disabled_tools.as_deref(),
+            Some(&["archive_workspace".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn paseo_tools_merge_preserves_the_field_the_patch_omits() {
+        let mut current = DaemonConfig::default();
+        current.providers.insert(
+            "claude".to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(false),
+                    disabled_tools: Some(vec!["archive_workspace".to_string()]),
+                }),
+            },
+        );
+
+        let tools_only = patch_from_json(
+            r#"{"providers":{"claude":{"paseoTools":{"disabledTools":["cancel_agent"]}}}}"#,
+        )
+        .apply(&current)
+        .expect("apply patch");
+        let policy = tools_only.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(
+            policy.enabled,
+            Some(false),
+            "enabled survives a tools patch"
+        );
+        assert_eq!(
+            policy.disabled_tools.as_deref(),
+            Some(&["cancel_agent".to_string()][..])
+        );
+
+        let enabled_only =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"enabled":true}}}}"#)
+                .apply(&current)
+                .expect("apply patch");
+        let policy = enabled_only.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(policy.enabled, Some(true));
+        assert_eq!(
+            policy.disabled_tools.as_deref(),
+            Some(&["archive_workspace".to_string()][..]),
+            "disabledTools survive an enabled patch"
+        );
+    }
+
+    #[test]
+    fn disabled_tools_is_replaced_wholesale_never_appended() {
+        let first =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"disabledTools":["a"]}}}}"#)
+                .apply(&DaemonConfig::default())
+                .expect("apply first patch");
+        let second =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"disabledTools":["b"]}}}}"#)
+                .apply(&first.config)
+                .expect("apply second patch");
+
+        let policy = second.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(
+            policy.disabled_tools.as_deref(),
+            Some(&["b".to_string()][..]),
+            "the second patch must replace, not append"
+        );
+    }
+
+    #[test]
+    fn an_empty_disabled_tools_array_clears_the_list() {
+        let mut current = DaemonConfig::default();
+        current.providers.insert(
+            "claude".to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(true),
+                    disabled_tools: Some(vec!["a".to_string(), "b".to_string()]),
+                }),
+            },
+        );
+
+        let outcome =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"disabledTools":[]}}}}"#)
+                .apply(&current)
+                .expect("apply patch");
+
+        assert!(outcome.changed);
+        let policy = outcome.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(policy.disabled_tools, Some(Vec::new()));
+    }
+
+    #[test]
+    fn remove_providers_removes_present_ids_and_ignores_absent_ones() {
+        let current = DaemonConfig {
+            providers: providers(&["claude", "codex"]),
+            ..Default::default()
+        };
+
+        let outcome = patch_from_json(r#"{"removeProviders":["claude","gemini"]}"#)
+            .apply(&current)
+            .expect("apply patch");
+        assert!(outcome.changed);
+        assert!(!outcome.config.providers.contains_key("claude"));
+        assert!(outcome.config.providers.contains_key("codex"));
+
+        let absent_only = patch_from_json(r#"{"removeProviders":["gemini"]}"#)
+            .apply(&current)
+            .expect("apply patch");
+        assert!(!absent_only.changed, "an absent id is a silent no-op");
+        assert_eq!(absent_only.config, current);
+    }
+
+    #[test]
+    fn remove_providers_is_applied_after_the_merge() {
+        let current = DaemonConfig {
+            providers: providers(&["claude"]),
+            ..Default::default()
+        };
+
+        let outcome = patch_from_json(
+            r#"{"providers":{"claude":{"paseoTools":{"enabled":false}}},"removeProviders":["claude","claude"]}"#,
+        )
+        .apply(&current)
+        .expect("apply patch");
+
+        assert!(outcome.changed);
+        assert!(outcome.config.providers.is_empty());
+    }
+
+    #[test]
+    fn blank_remove_providers_entries_are_rejected() {
+        for raw in [
+            r#"{"removeProviders":[""]}"#,
+            r#"{"removeProviders":["claude","   "]}"#,
+            r#"{"removeProviders":["\u00a0"]}"#,
+        ] {
+            let error = patch_from_json(raw)
+                .apply(&DaemonConfig::default())
+                .expect_err("a blank removal id must be rejected");
+            assert!(
+                error.to_string().contains("removeProviders"),
+                "unexpected message: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_enabled_is_accepted_then_ignored() {
+        let current = DaemonConfig::default();
+
+        let outcome = patch_from_json(r#"{"mcp":{"enabled":true,"injectIntoAgents":true}}"#)
+            .apply(&current)
+            .expect("apply patch");
+        assert!(
+            !outcome.config.mcp.enabled,
+            "mcp.enabled is never mutable through this patch"
+        );
+        assert!(outcome.config.mcp.inject_into_agents);
+
+        let ignored_only = patch_from_json(r#"{"mcp":{"enabled":true}}"#)
+            .apply(&current)
+            .expect("apply patch");
+        assert!(!ignored_only.changed, "an ignored key is not a change");
+        assert_eq!(ignored_only.config, current);
+    }
+
+    #[test]
+    fn unknown_keys_are_accepted_then_ignored() {
+        let current = DaemonConfig::default();
+
+        let outcome = patch_from_json(
+            r#"{"relay":{"enabled":true},"browserTools":{"enabled":true},"terminalProfiles":[],"usage":{"x":1},"futureFlag":42}"#,
+        )
+        .apply(&current)
+        .expect("apply patch");
+
+        assert!(!outcome.changed);
+        assert_eq!(outcome.config, current);
+    }
+
+    #[test]
+    fn provider_keys_outside_this_daemons_model_are_dropped() {
+        let outcome = patch_from_json(
+            r#"{"providers":{"claude":{"enabled":false,"additionalModels":["claude-sonnet-5"],"paseoTools":{"disabledTools":[]}}}}"#,
+        )
+        .apply(&DaemonConfig::default())
+        .expect("apply patch");
+
+        let policy = outcome.config.providers["claude"]
+            .paseo_tools
+            .as_ref()
+            .expect("claude policy");
+        assert_eq!(policy.enabled, None, "provider-level enabled is dropped");
+        assert_eq!(policy.disabled_tools, Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_explicit_null_patch_field_is_rejected() {
+        let enabled_null =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"enabled":null}}}}"#)
+                .apply(&DaemonConfig::default())
+                .expect_err("null enabled must be rejected");
+        assert!(
+            enabled_null
+                .to_string()
+                .contains("providers.claude.paseoTools.enabled"),
+            "unexpected message: {enabled_null}"
+        );
+
+        let tools_null =
+            patch_from_json(r#"{"providers":{"claude":{"paseoTools":{"disabledTools":null}}}}"#)
+                .apply(&DaemonConfig::default())
+                .expect_err("null disabledTools must be rejected");
+        assert!(
+            tools_null
+                .to_string()
+                .contains("providers.claude.paseoTools.disabledTools"),
+            "unexpected message: {tools_null}"
+        );
+    }
+
+    #[test]
+    fn a_patch_that_changes_nothing_reports_no_change() {
+        let current = DaemonConfig {
+            mcp: McpConfig {
+                enabled: false,
+                inject_into_agents: true,
+            },
+            ..Default::default()
+        };
+
+        let same_value = patch_from_json(r#"{"mcp":{"injectIntoAgents":true}}"#)
+            .apply(&current)
+            .expect("apply patch");
+        assert!(!same_value.changed);
+        assert_eq!(same_value.config, current);
+
+        let empty = patch_from_json("{}")
+            .apply(&current)
+            .expect("apply empty patch");
+        assert!(!empty.changed);
+        assert_eq!(empty.config, current);
+    }
+
+    #[test]
+    fn a_patched_config_survives_a_save_then_load() {
+        let dir = ScratchDir::new();
+        let path = dir.0.join("config.json");
+        let current = DaemonConfig {
+            providers: providers(&["codex"]),
+            ..Default::default()
+        };
+
+        let outcome = patch_from_json(
+            r#"{"mcp":{"injectIntoAgents":true},"providers":{"claude":{"paseoTools":{"enabled":false,"disabledTools":["cancel_agent"]}}},"removeProviders":["codex"]}"#,
+        )
+        .apply(&current)
+        .expect("apply patch");
+        outcome.config.save(&path).expect("save configuration");
+
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+
+        assert_eq!(loaded, outcome.config);
+        assert!(loaded.mcp.inject_into_agents);
+        assert!(!loaded.providers.contains_key("codex"));
+        assert_eq!(
+            loaded.providers["claude"]
+                .paseo_tools
+                .as_ref()
+                .expect("claude policy")
+                .enabled,
+            Some(false)
+        );
     }
 
     #[test]

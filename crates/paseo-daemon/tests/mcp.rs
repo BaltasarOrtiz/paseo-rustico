@@ -2,18 +2,24 @@
 //!
 //! Each check drives the daemon the way an MCP client does: one HTTP/1.1 request carrying one
 //! JSON-RPC frame, answered by the real router against a real `DaemonState` seeded in memory. No
-//! provider, no claude binary, and no network beyond the loopback listener this file binds.
+//! real provider, no network beyond the loopback listener this file binds, and only `fake-claude`
+//! where a `create_agent` caller-default check spawns a turn.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use paseo_daemon::DaemonState;
-use paseo_model::agent::StoredAgent;
+use paseo_model::agent::{AgentStatus, StoredAgent};
 use paseo_model::project::Project;
 use paseo_model::workspace::Workspace;
-use paseo_store::{DaemonConfig, PaseoHome};
+use paseo_store::{DaemonConfig, PaseoHome, ProviderConfig, ProviderPaseoToolsPolicy};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Fixed timestamp for seeded records.
+const STAMP: &str = "2026-11-29T00:00:00Z";
 
 /// The project, workspace and agent every seeded test shares.
 const PROJECT_ID: &str = "prj_e2e";
@@ -102,25 +108,23 @@ impl Answer {
     }
 }
 
-/// Starts a daemon on a scratch home under the system temp directory.
-async fn start(enabled: bool) -> Daemon {
+/// Starts a daemon on a scratch home with the chosen configuration and optional Claude binary.
+async fn start_configured(config: DaemonConfig, claude_binary: Option<PathBuf>) -> Daemon {
     let root = std::env::temp_dir().join(format!("paseo-mcp-it-{}", uuid::Uuid::new_v4()));
     let home = PaseoHome::at(&root);
-    let mut config = DaemonConfig::default();
-    config.mcp.enabled = enabled;
-    let state = DaemonState::new(
-        home,
-        config,
-        "127.0.0.1:0".to_string(),
-        None,
-        Some(root.clone()),
-        None,
-    );
-    let token = state.mcp_token().to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
     let addr = listener.local_addr().expect("the bound address");
+    let state = DaemonState::new(
+        home,
+        config,
+        addr.to_string(),
+        None,
+        Some(root.clone()),
+        claude_binary,
+    );
+    let token = state.mcp_token().to_string();
     let task = tokio::spawn({
         let state = Arc::clone(&state);
         async move {
@@ -135,6 +139,175 @@ async fn start(enabled: bool) -> Daemon {
         token,
         root,
         task,
+    }
+}
+
+/// Starts a daemon on a scratch home under the system temp directory.
+async fn start(enabled: bool) -> Daemon {
+    let mut config = DaemonConfig::default();
+    config.mcp.enabled = enabled;
+    start_configured(config, None).await
+}
+
+/// A scratch directory under the system temp directory, removed when dropped.
+struct ScratchDir {
+    root: PathBuf,
+}
+
+impl ScratchDir {
+    /// Creates an empty scratch directory.
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "paseo-mcp-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("create scratch directory");
+        Self { root }
+    }
+
+    /// Creates a scratch git repository on `main` with one initial commit.
+    fn git_repo(label: &str) -> Self {
+        let dir = Self::new(label);
+        dir.git(&["init", "-q", "-b", "main"]);
+        dir.git(&["config", "user.name", "Paseo Tests"]);
+        dir.git(&["config", "user.email", "tests@example.com"]);
+        dir.git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.root.join("README.md"), "hello\n").expect("write seed file");
+        dir.git(&["add", "-A"]);
+        dir.git(&["commit", "-qm", "init"]);
+        dir
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Path formatted with forward slashes, matching how the daemon stores workspace paths.
+    fn slash(&self) -> String {
+        self.root.to_string_lossy().replace('\\', "/")
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Builds an enabled MCP config with a `paseoTools` policy for one provider.
+fn config_with_provider_policy(provider: &str, policy: ProviderPaseoToolsPolicy) -> DaemonConfig {
+    let mut config = DaemonConfig::default();
+    config.mcp.enabled = true;
+    config.providers.insert(
+        provider.to_string(),
+        ProviderConfig {
+            paseo_tools: Some(policy),
+        },
+    );
+    config
+}
+
+/// Builds a stored agent with optional `config` JSON.
+fn make_agent(
+    id: &str,
+    provider: &str,
+    cwd: &str,
+    workspace_id: Option<&str>,
+    config: Option<Value>,
+) -> StoredAgent {
+    let mut record = json!({
+        "id": id,
+        "provider": provider,
+        "cwd": cwd,
+        "workspaceId": workspace_id,
+        "createdAt": STAMP,
+        "updatedAt": STAMP,
+        "lastStatus": "idle",
+    });
+    if let Some(config) = config {
+        record["config"] = config;
+    }
+    serde_json::from_value(record).expect("an agent record")
+}
+
+/// Builds a project and local-checkout workspace pair anchored at `cwd`.
+fn make_workspace(project_id: &str, workspace_id: &str, cwd: &str) -> (Project, Workspace) {
+    let project: Project = serde_json::from_value(json!({
+        "projectId": project_id,
+        "rootPath": cwd,
+        "kind": "git",
+        "displayName": workspace_id,
+        "createdAt": STAMP,
+        "updatedAt": STAMP,
+        "archivedAt": null,
+    }))
+    .expect("a project record");
+    let workspace: Workspace = serde_json::from_value(json!({
+        "workspaceId": workspace_id,
+        "projectId": project_id,
+        "cwd": cwd,
+        "kind": "local_checkout",
+        "displayName": workspace_id,
+        "title": null,
+        "branch": "main",
+        "createdAt": STAMP,
+        "updatedAt": STAMP,
+        "archivedAt": null,
+    }))
+    .expect("a workspace record");
+    (project, workspace)
+}
+
+/// Calls `tools/list` on `path` and returns the listed tool names in order.
+async fn listed_tool_names(daemon: &Daemon, path: &str) -> Vec<String> {
+    let answer = rpc(
+        daemon,
+        path,
+        &json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    answer.json()["result"]["tools"]
+        .as_array()
+        .expect("a tool array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a tool name").to_string())
+        .collect()
+}
+
+/// Waits for a spawned agent turn to finish and be reaped so no child process outlives the test.
+async fn wait_for_turn_finish(state: &DaemonState, agent_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let active = state
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(agent_id);
+        let settled = state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .is_some_and(|agent| agent.last_status == AgentStatus::Idle);
+        if !active && settled {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent {agent_id} did not finish its turn before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -615,4 +788,369 @@ async fn every_answer_echoes_the_id_verbatim() {
         assert_eq!(answer.status, 200);
         assert_eq!(answer.json()["id"], id, "the id was not echoed verbatim");
     }
+}
+
+#[tokio::test]
+async fn provider_disabled_tools_hides_tools_per_caller_provider() {
+    let config = config_with_provider_policy(
+        "claude",
+        ProviderPaseoToolsPolicy {
+            enabled: None,
+            disabled_tools: Some(vec![
+                "archive_agent".to_string(),
+                "cancel_agent".to_string(),
+            ]),
+        },
+    );
+    let daemon = start_configured(config, None).await;
+    let dir = ScratchDir::new("disabled-tools");
+    let cwd = dir.slash();
+    let (project, workspace) = make_workspace("prj_policy", "wks_policy", &cwd);
+    daemon.state.projects.write().await.push(project);
+    daemon.state.workspaces.write().await.push(workspace);
+    daemon.state.agents.write().await.extend([
+        make_agent("agt_claude", "claude", &cwd, Some("wks_policy"), None),
+        make_agent("agt_other", "codex", &cwd, Some("wks_policy"), None),
+    ]);
+
+    let claude_tools = listed_tool_names(&daemon, "/mcp/agents?callerAgentId=agt_claude").await;
+    assert_eq!(claude_tools.len(), CATALOG.len() - 2, "{claude_tools:?}");
+    assert!(!claude_tools.iter().any(|name| name == "archive_agent"));
+    assert!(!claude_tools.iter().any(|name| name == "cancel_agent"));
+
+    let call = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_claude",
+        &call_frame("archive_agent", &json!({"agentId": "agt_claude"})),
+    )
+    .await;
+    assert_eq!(call.status, 200);
+    let body = call.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Unknown tool: archive_agent")),
+        "expected Unknown tool message: {body}"
+    );
+    assert!(
+        body.get("result").is_none(),
+        "must not return result: {body}"
+    );
+    assert!(
+        body.get("isError").is_none(),
+        "must not set isError: {body}"
+    );
+
+    let other_tools = listed_tool_names(&daemon, "/mcp/agents?callerAgentId=agt_other").await;
+    let toplevel_tools = listed_tool_names(&daemon, "/mcp/agents").await;
+    assert_eq!(other_tools.len(), CATALOG.len());
+    assert_eq!(toplevel_tools.len(), CATALOG.len());
+    assert!(other_tools.iter().any(|name| name == "archive_agent"));
+    assert!(other_tools.iter().any(|name| name == "cancel_agent"));
+    assert!(claude_tools.len() < other_tools.len());
+    assert!(claude_tools.len() < toplevel_tools.len());
+}
+
+#[tokio::test]
+async fn provider_paseo_tools_disabled_empties_catalog_for_that_provider() {
+    let config = config_with_provider_policy(
+        "claude",
+        ProviderPaseoToolsPolicy {
+            enabled: Some(false),
+            disabled_tools: None,
+        },
+    );
+    let daemon = start_configured(config, None).await;
+    let dir = ScratchDir::new("policy-off");
+    let cwd = dir.slash();
+    let (project, workspace) = make_workspace("prj_off", "wks_off", &cwd);
+    daemon.state.projects.write().await.push(project);
+    daemon.state.workspaces.write().await.push(workspace);
+    daemon.state.agents.write().await.push(make_agent(
+        "agt_claude",
+        "claude",
+        &cwd,
+        Some("wks_off"),
+        None,
+    ));
+
+    let claude_tools = listed_tool_names(&daemon, "/mcp/agents?callerAgentId=agt_claude").await;
+    assert!(
+        claude_tools.is_empty(),
+        "expected empty catalog: {claude_tools:?}"
+    );
+
+    let call = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_claude",
+        &call_frame("list_workspaces", &json!({})),
+    )
+    .await;
+    assert_eq!(call.status, 200);
+    let body = call.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Unknown tool: list_workspaces")),
+        "expected Unknown tool message: {body}"
+    );
+    assert!(
+        body.get("result").is_none(),
+        "must not return result: {body}"
+    );
+    assert!(
+        body.get("isError").is_none(),
+        "must not set isError: {body}"
+    );
+
+    let toplevel_tools = listed_tool_names(&daemon, "/mcp/agents").await;
+    assert_eq!(toplevel_tools.len(), CATALOG.len());
+}
+
+#[tokio::test]
+async fn agent_tool_policy_preapproved_does_not_filter_mcp_tools_list() {
+    let daemon = start(true).await;
+    let dir = ScratchDir::new("preapproved");
+    let cwd = dir.slash();
+    let (project, workspace) = make_workspace("prj_pre", "wks_pre", &cwd);
+    daemon.state.projects.write().await.push(project);
+    daemon.state.workspaces.write().await.push(workspace);
+    let agent = make_agent(
+        "agt_pre",
+        "claude",
+        &cwd,
+        Some("wks_pre"),
+        Some(json!({
+            "toolPolicy": {
+                "preapproved": [
+                    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                ]
+            }
+        })),
+    );
+    assert_eq!(
+        agent
+            .config
+            .tool_policy
+            .as_ref()
+            .map(|policy| policy.preapproved.len()),
+        Some(1)
+    );
+    daemon.state.agents.write().await.push(agent);
+
+    let tools = listed_tool_names(&daemon, "/mcp/agents?callerAgentId=agt_pre").await;
+    assert_eq!(tools.len(), CATALOG.len(), "{tools:?}");
+    for expected in CATALOG {
+        assert!(
+            tools.iter().any(|name| name == expected),
+            "missing {expected}"
+        );
+    }
+
+    let call = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_pre",
+        &call_frame("list_providers", &json!({})),
+    )
+    .await;
+    assert_eq!(call.status, 200);
+    let body = call.json();
+    assert!(
+        not_an_error(&body["result"]),
+        "non-preapproved tool must still work: {body}"
+    );
+}
+
+#[tokio::test]
+async fn list_agents_without_cwd_defaults_to_caller_cwd_over_http() {
+    let daemon = start(true).await;
+    let repo_a = ScratchDir::new("list-a");
+    let repo_b = ScratchDir::new("list-b");
+    let cwd_a = repo_a.slash();
+    let cwd_b = repo_b.slash();
+    let (prj_a, wks_a) = make_workspace("prj_a", "wks_a", &cwd_a);
+    let (prj_b, wks_b) = make_workspace("prj_b", "wks_b", &cwd_b);
+    daemon.state.projects.write().await.extend([prj_a, prj_b]);
+    daemon.state.workspaces.write().await.extend([wks_a, wks_b]);
+    daemon.state.agents.write().await.extend([
+        make_agent("agt_a", "claude", &cwd_a, Some("wks_a"), None),
+        make_agent("agt_b", "claude", &cwd_b, Some("wks_b"), None),
+    ]);
+
+    let scoped = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_a",
+        &call_frame("list_agents", &json!({})),
+    )
+    .await;
+    assert_eq!(scoped.status, 200);
+    let scoped_body = scoped.json();
+    assert!(not_an_error(&scoped_body["result"]), "{scoped_body}");
+    let scoped_ids: Vec<&str> = scoped_body["result"]["structuredContent"]["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("agent id"))
+        .collect();
+    assert_eq!(scoped_ids, vec!["agt_a"]);
+
+    let toplevel = rpc(
+        &daemon,
+        "/mcp/agents",
+        &call_frame("list_agents", &json!({})),
+    )
+    .await;
+    assert_eq!(toplevel.status, 200);
+    let toplevel_body = toplevel.json();
+    assert!(not_an_error(&toplevel_body["result"]), "{toplevel_body}");
+    let toplevel_ids: Vec<&str> = toplevel_body["result"]["structuredContent"]["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("agent id"))
+        .collect();
+    assert_eq!(toplevel_ids.len(), 2, "{toplevel_ids:?}");
+    assert!(toplevel_ids.contains(&"agt_a"));
+    assert!(toplevel_ids.contains(&"agt_b"));
+}
+
+#[tokio::test]
+async fn create_workspace_without_path_or_project_defaults_to_caller_cwd_over_http() {
+    let daemon = start(true).await;
+    let repo = ScratchDir::git_repo("ws-default");
+    let cwd = repo.slash();
+    let (project, workspace) = make_workspace("prj_ws", "wks_ws", &cwd);
+    daemon.state.projects.write().await.push(project);
+    daemon.state.workspaces.write().await.push(workspace);
+    daemon.state.agents.write().await.push(make_agent(
+        "agt_a",
+        "claude",
+        &cwd,
+        Some("wks_ws"),
+        None,
+    ));
+
+    let answer = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_a",
+        &call_frame("create_workspace", &json!({"isolation": "worktree"})),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let body = answer.json();
+    let result = &body["result"];
+    assert!(not_an_error(result), "create_workspace failed: {body}");
+    let content = &result["structuredContent"];
+    let created_id = content["workspaceId"].as_str().expect("workspaceId");
+    assert!(!created_id.is_empty() && created_id != "wks_ws");
+    assert_eq!(content["projectId"], "prj_ws");
+    assert_eq!(content["kind"], "worktree");
+    let created_cwd = content["cwd"].as_str().expect("worktree cwd");
+    assert!(
+        created_cwd.contains("/.worktrees/"),
+        "expected worktree path off caller repo: {created_cwd}"
+    );
+    assert!(Path::new(created_cwd).is_dir(), "worktree exists on disk");
+
+    let callerless = rpc(
+        &daemon,
+        "/mcp/agents",
+        &call_frame("create_workspace", &json!({"isolation": "worktree"})),
+    )
+    .await;
+    assert_eq!(callerless.status, 200);
+    assert_eq!(
+        callerless.json()["result"]["isError"],
+        true,
+        "caller-less create_workspace without path or projectId must refuse"
+    );
+}
+
+#[tokio::test]
+async fn create_agent_without_workspace_defaults_to_caller_workspace_over_http() {
+    let mut config = DaemonConfig::default();
+    config.mcp.enabled = true;
+    let daemon = start_configured(
+        config,
+        Some(PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))),
+    )
+    .await;
+    let dir = ScratchDir::new("agent-default");
+    let cwd = dir.slash();
+    let (project, workspace) = make_workspace("prj_parent", "wks_parent", &cwd);
+    daemon.state.projects.write().await.push(project);
+    daemon.state.workspaces.write().await.push(workspace);
+    daemon.state.agents.write().await.push(make_agent(
+        "agt_a",
+        "claude",
+        &cwd,
+        Some("wks_parent"),
+        None,
+    ));
+
+    let answer = rpc(
+        &daemon,
+        "/mcp/agents?callerAgentId=agt_a",
+        &call_frame(
+            "create_agent",
+            &json!({
+                "title": "Child over HTTP",
+                "provider": "claude/sonnet",
+                "initialPrompt": "hello",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let body = answer.json();
+    let result = &body["result"];
+    assert!(not_an_error(result), "create_agent failed: {body}");
+    let content = &result["structuredContent"];
+    let child_id = content["agentId"]
+        .as_str()
+        .expect("child agentId")
+        .to_string();
+    assert_eq!(content["workspaceId"], "wks_parent");
+
+    wait_for_turn_finish(&daemon.state, &child_id).await;
+
+    let stored = daemon
+        .state
+        .agents
+        .read()
+        .await
+        .iter()
+        .find(|agent| agent.id == child_id)
+        .cloned()
+        .expect("child agent stored");
+    assert_eq!(stored.workspace_id.as_deref(), Some("wks_parent"));
+    assert_eq!(
+        stored
+            .labels
+            .get("paseo.parent-agent-id")
+            .map(String::as_str),
+        Some("agt_a")
+    );
+
+    let callerless = rpc(
+        &daemon,
+        "/mcp/agents",
+        &call_frame(
+            "create_agent",
+            &json!({
+                "title": "Orphan over HTTP",
+                "provider": "claude/sonnet",
+                "initialPrompt": "hello",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(callerless.status, 200);
+    assert_eq!(
+        callerless.json()["result"]["isError"],
+        true,
+        "caller-less create_agent without workspaceId must refuse"
+    );
 }

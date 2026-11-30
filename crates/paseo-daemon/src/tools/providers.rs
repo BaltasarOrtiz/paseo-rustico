@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use paseo_model::agent::StoredAgent;
 use paseo_proto::providers::{ProviderEntry, ProviderMode, ProviderStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,6 +32,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 #[allow(clippy::unused_async)]
 pub(crate) async fn call(
     state: &Arc<DaemonState>,
+    _caller: Option<&StoredAgent>,
     name: &str,
     arguments: Value,
 ) -> Option<Result<ToolOutcome, CallError>> {
@@ -365,7 +367,7 @@ mod tests {
         let state = state(Some(&installed));
 
         let listed = succeeded(
-            call(&state, "list_providers", json!({}))
+            call(&state, None, "list_providers", json!({}))
                 .await
                 .expect("list_providers is a known tool"),
         );
@@ -391,7 +393,7 @@ mod tests {
         let state = state(Some(&missing));
 
         let listed = succeeded(
-            call(&state, "list_providers", json!({}))
+            call(&state, None, "list_providers", json!({}))
                 .await
                 .expect("list_providers is a known tool"),
         );
@@ -399,7 +401,7 @@ mod tests {
         let error = listed["providers"][0]["error"].as_str().expect("a reason");
         assert!(error.contains("does not exist"), "{error}");
 
-        match call(&state, "list_providers", json!([])).await {
+        match call(&state, None, "list_providers", json!([])).await {
             Some(Err(CallError::InvalidArguments(message))) => {
                 assert!(message.contains("object"), "{message}");
             }
@@ -413,7 +415,7 @@ mod tests {
         let state = state(Some(&installed));
 
         let listed = succeeded(
-            call(&state, "list_models", json!({"provider": "claude"}))
+            call(&state, None, "list_models", json!({"provider": "claude"}))
                 .await
                 .expect("list_models is a known tool"),
         );
@@ -438,7 +440,7 @@ mod tests {
         let state = state(Some(&missing));
 
         let unknown = refused(
-            call(&state, "list_models", json!({"provider": "codex"}))
+            call(&state, None, "list_models", json!({"provider": "codex"}))
                 .await
                 .expect("list_models is a known tool"),
         );
@@ -446,7 +448,7 @@ mod tests {
 
         // Claude is configured but not installed here, which upstream also refuses.
         let unready = refused(
-            call(&state, "list_models", json!({"provider": "claude"}))
+            call(&state, None, "list_models", json!({"provider": "claude"}))
                 .await
                 .expect("list_models is a known tool"),
         );
@@ -459,7 +461,7 @@ mod tests {
         let state = state(Some(&installed));
 
         for arguments in [json!({}), json!({"provider": 7}), json!({"provider": ""})] {
-            match call(&state, "list_models", arguments.clone()).await {
+            match call(&state, None, "list_models", arguments.clone()).await {
                 Some(Err(CallError::InvalidArguments(_))) => {}
                 _ => panic!("expected invalid arguments for {arguments}"),
             }
@@ -474,6 +476,7 @@ mod tests {
         let inspected = succeeded(
             call(
                 &state,
+                None,
                 "inspect_provider",
                 json!({"provider": "claude/sonnet-from-slash"}),
             )
@@ -494,6 +497,7 @@ mod tests {
         let drafted = succeeded(
             call(
                 &state,
+                None,
                 "inspect_provider",
                 json!({
                     "provider": "claude",
@@ -512,16 +516,26 @@ mod tests {
         let state = state(Some(&missing));
 
         let unknown = refused(
-            call(&state, "inspect_provider", json!({"provider": "codex"}))
-                .await
-                .expect("inspect_provider is a known tool"),
+            call(
+                &state,
+                None,
+                "inspect_provider",
+                json!({"provider": "codex"}),
+            )
+            .await
+            .expect("inspect_provider is a known tool"),
         );
         assert_eq!(unknown, "Provider codex is not configured");
 
         let unready = refused(
-            call(&state, "inspect_provider", json!({"provider": "claude"}))
-                .await
-                .expect("inspect_provider is a known tool"),
+            call(
+                &state,
+                None,
+                "inspect_provider",
+                json!({"provider": "claude"}),
+            )
+            .await
+            .expect("inspect_provider is a known tool"),
         );
         assert!(unready.contains("does not exist"), "{unready}");
 
@@ -531,7 +545,7 @@ mod tests {
             json!({"provider": "claude/"}),
             json!({"provider": 7}),
         ] {
-            match call(&state, "inspect_provider", arguments.clone()).await {
+            match call(&state, None, "inspect_provider", arguments.clone()).await {
                 Some(Err(CallError::InvalidArguments(_))) => {}
                 _ => panic!("expected invalid arguments for {arguments}"),
             }

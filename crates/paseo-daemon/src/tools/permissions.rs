@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use paseo_model::agent::StoredAgent;
 use paseo_proto::permissions::AgentPermissionResponseMessage;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -23,6 +24,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 /// Answers a call this family owns, or `None` when the name belongs to another family.
 pub(crate) async fn call(
     state: &Arc<DaemonState>,
+    _caller: Option<&StoredAgent>,
     name: &str,
     arguments: Value,
 ) -> Option<Result<ToolOutcome, CallError>> {
@@ -178,7 +180,6 @@ async fn respond(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutco
 mod tests {
     use super::*;
 
-    use paseo_model::agent::StoredAgent;
     use paseo_proto::permissions::PermissionKind;
     use paseo_store::{DaemonConfig, PaseoHome};
 
@@ -260,7 +261,7 @@ mod tests {
         let state = state();
 
         let listed = succeeded(
-            call(&state, "list_pending_permissions", json!({}))
+            call(&state, None, "list_pending_permissions", json!({}))
                 .await
                 .expect("list_pending_permissions is a known tool"),
         );
@@ -274,7 +275,7 @@ mod tests {
         let _decided = asking(&state).await;
 
         let listed = succeeded(
-            call(&state, "list_pending_permissions", json!({}))
+            call(&state, None, "list_pending_permissions", json!({}))
                 .await
                 .expect("list_pending_permissions is a known tool"),
         );
@@ -291,7 +292,7 @@ mod tests {
     async fn list_pending_permissions_rejects_arguments_that_are_not_an_object() {
         let state = state();
 
-        match call(&state, "list_pending_permissions", json!("all")).await {
+        match call(&state, None, "list_pending_permissions", json!("all")).await {
             Some(Err(CallError::InvalidArguments(message))) => {
                 assert!(message.contains("object"), "{message}");
             }
@@ -307,6 +308,7 @@ mod tests {
         let answered = succeeded(
             call(
                 &state,
+                None,
                 "respond_to_permission",
                 json!({
                     "agentId": "agt_1",
@@ -335,6 +337,7 @@ mod tests {
         let message = refused(
             call(
                 &state,
+                None,
                 "respond_to_permission",
                 json!({
                     "agentId": "agt_missing",
@@ -357,6 +360,7 @@ mod tests {
         let message = refused(
             call(
                 &state,
+                None,
                 "respond_to_permission",
                 json!({
                     "agentId": "agt_1",
@@ -384,7 +388,7 @@ mod tests {
             json!({"agentId": "agt_1", "requestId": "perm_1", "response": {"behavior": "maybe"}}),
             json!({"agentId": "agt_1", "requestId": 7, "response": {"behavior": "deny"}}),
         ] {
-            match call(&state, "respond_to_permission", arguments.clone()).await {
+            match call(&state, None, "respond_to_permission", arguments.clone()).await {
                 Some(Err(CallError::InvalidArguments(_))) => {}
                 _ => panic!("expected invalid arguments for {arguments}"),
             }

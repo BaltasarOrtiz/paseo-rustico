@@ -56,6 +56,10 @@ const LIST_MAX_LIMIT: f64 = 200.0;
 const LIST_DEFAULT_HOURS: usize = 48;
 const LIST_MAX_HOURS: f64 = 720.0;
 
+/// Label identifying the parent agent that created a subagent
+/// (`packages/protocol/src/agent-labels.ts:3`).
+const PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
+
 /// The tools this family registers, in upstream's order.
 #[must_use]
 pub(crate) fn definitions() -> Vec<ToolDef> {
@@ -114,14 +118,15 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 /// Answers a call this family owns, or `None` when the name belongs to another family.
 pub(crate) async fn call(
     state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
     name: &str,
     arguments: Value,
 ) -> Option<Result<ToolOutcome, CallError>> {
     let answer = match name {
-        "create_agent" => create_agent(state, arguments).await,
+        "create_agent" => create_agent(state, caller, arguments).await,
         "send_agent_prompt" => send_agent_prompt(state, arguments).await,
         "get_agent_status" => get_agent_status(state, arguments).await,
-        "list_agents" => list_agents(state, arguments).await,
+        "list_agents" => list_agents(state, caller, arguments).await,
         "cancel_agent" => cancel_agent(state, arguments).await,
         "archive_agent" => archive_agent(state, arguments).await,
         "get_agent_activity" => get_agent_activity(state, arguments).await,
@@ -525,8 +530,11 @@ async fn workspace_cwd(state: &DaemonState, workspace_id: &str) -> Option<String
 
 // ------------------------------------------------------------------ create_agent
 
+/// Answers `create_agent`, applying caller workspace, visibility inheritance, and parent label
+/// (`paseo-tools.ts:1865-1898`, `create-agent/intent.ts:15-88`).
 async fn create_agent(
     state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
     arguments: Value,
 ) -> Result<ToolOutcome, CallError> {
     let args: CreateAgentArgs = parse("create_agent", arguments)?;
@@ -545,14 +553,33 @@ async fn create_agent(
     if args.settings.features.is_some() {
         return refused("settings.features is not supported by this daemon");
     }
-    let Some(workspace_id) = args.workspace_id else {
-        return refused(
-            "workspaceId is required: this daemon cannot default it to the caller's workspace",
-        );
+    let workspace_id = match (args.workspace_id, caller) {
+        (Some(id), _) => id,
+        (None, Some(agent)) => match agent.workspace_id.clone() {
+            Some(id) => id,
+            None => {
+                return refused(format!(
+                    "Caller agent {} has no current workspace",
+                    agent.id
+                ));
+            }
+        },
+        (None, None) => {
+            return refused(
+                "workspaceId is required: this daemon cannot default it to the caller's workspace",
+            );
+        }
     };
     let Some(cwd) = workspace_cwd(state, &workspace_id).await else {
         return refused(format!("Workspace not found: {workspace_id}"));
     };
+    let background = args
+        .background
+        .or_else(|| caller.filter(|agent| agent.background).map(|_| true));
+    let mut labels = args.labels;
+    if let Some(agent) = caller {
+        labels.insert(PARENT_AGENT_ID_LABEL.to_string(), agent.id.clone());
+    }
 
     let request = CreateAgentRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -568,8 +595,8 @@ async fn create_agent(
         workspace_id: Some(workspace_id),
         initial_prompt: Some(prompt),
         client_message_id: None,
-        labels: args.labels,
-        background: args.background,
+        labels,
+        background,
     };
     match lifecycle::create_agent(state, &request).await {
         SessionMessage::Known(KnownMessage::Status(StatusMessage {
@@ -701,7 +728,12 @@ async fn get_agent_status(
 
 // ------------------------------------------------------------------ list_agents
 
-async fn list_agents(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
+/// Answers `list_agents`, defaulting omitted `cwd` to `caller.cwd` (`paseo-tools.ts:2233-2242`).
+async fn list_agents(
+    state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
+    arguments: Value,
+) -> Result<ToolOutcome, CallError> {
     let args: ListAgentsArgs = parse("list_agents", arguments)?;
     if let Some(answer) = refuse_remote(args.server_id.as_deref()) {
         return answer;
@@ -711,7 +743,13 @@ async fn list_agents(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolO
     let limit = bounded_integer(args.limit, "limit", LIST_MAX_LIMIT)?.unwrap_or(LIST_DEFAULT_LIMIT);
     let include_background = args.include_background.unwrap_or(false);
     let include_archived = args.include_archived.unwrap_or(false);
-    let requested_cwd = args.cwd.as_deref().map(expand_user_path);
+    let requested_cwd = args
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(expand_user_path)
+        .or_else(|| caller.map(|agent| agent.cwd.clone()));
 
     let workspaces = state.workspaces.read().await.clone();
     let agents = state.agents.read().await.clone();
@@ -1231,6 +1269,20 @@ mod tests {
         }
     }
 
+    struct TempCleanup(Vec<PathBuf>);
+
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn create_agent_creates_the_agent_and_reports_its_snapshot() {
         let state = state(Some(unrunnable_binary()));
@@ -1243,6 +1295,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "create_agent",
             json!({
                 "title": "Fix the build",
@@ -1286,6 +1339,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "create_agent",
             json!({
                 "title": "Fix",
@@ -1302,6 +1356,171 @@ mod tests {
         assert!(state.agents.read().await.is_empty());
     }
 
+    async fn spawn_from_caller(
+        state: &Arc<DaemonState>,
+        caller: &StoredAgent,
+        args: Value,
+    ) -> StoredAgent {
+        let outcome = call(state, Some(caller), "create_agent", args)
+            .await
+            .expect("registered")
+            .expect("well formed");
+        let id = content(outcome)["agentId"]
+            .as_str()
+            .expect("child id")
+            .to_string();
+        find_agent(state, &id).await.expect("child stored")
+    }
+
+    #[tokio::test]
+    async fn create_agent_with_caller_defaults_workspace_sets_parent_label_and_inherits_background()
+    {
+        let binary = unrunnable_binary();
+        let state = state(Some(binary.clone()));
+        let workspace_dir =
+            std::env::temp_dir().join(format!("paseo-agents-caller-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace_dir).expect("create temp workspace dir");
+        let _cleanup = TempCleanup(vec![
+            state.home.root().to_path_buf(),
+            workspace_dir.clone(),
+            binary,
+        ]);
+        let cwd = workspace_dir.to_string_lossy().into_owned();
+        state
+            .workspaces
+            .write()
+            .await
+            .push(workspace("wks_caller", &cwd));
+
+        let bg_caller = agent(
+            "agt_bg_parent",
+            json!({
+                "cwd": cwd,
+                "workspaceId": "wks_caller",
+                "background": true,
+            }),
+        );
+        let bg_child = spawn_from_caller(
+            &state,
+            &bg_caller,
+            json!({
+                "title": "Child from background caller",
+                "provider": "claude/claude-sonnet-5-5",
+                "initialPrompt": "Do background work",
+                "labels": {
+                    "paseo.parent-agent-id": "forged-parent",
+                    "custom": "kept"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bg_child.workspace_id.as_deref(), Some("wks_caller"));
+        assert_eq!(bg_child.cwd, cwd);
+        assert_eq!(
+            bg_child
+                .labels
+                .get("paseo.parent-agent-id")
+                .map(String::as_str),
+            Some("agt_bg_parent")
+        );
+        assert_eq!(
+            bg_child.labels.get("custom").map(String::as_str),
+            Some("kept")
+        );
+        assert!(bg_child.background);
+
+        let visible_caller = agent(
+            "agt_vis_parent",
+            json!({
+                "cwd": cwd,
+                "workspaceId": "wks_caller",
+                "background": false,
+            }),
+        );
+        let vis_child = spawn_from_caller(
+            &state,
+            &visible_caller,
+            json!({
+                "title": "Child from visible caller",
+                "provider": "claude/claude-sonnet-5-5",
+                "initialPrompt": "Do visible work"
+            }),
+        )
+        .await;
+        assert!(!vis_child.background);
+        assert_eq!(
+            vis_child
+                .labels
+                .get("paseo.parent-agent-id")
+                .map(String::as_str),
+            Some("agt_vis_parent")
+        );
+
+        let explicit_child = spawn_from_caller(
+            &state,
+            &bg_caller,
+            json!({
+                "title": "Explicit visible child",
+                "provider": "claude/claude-sonnet-5-5",
+                "initialPrompt": "Stay visible",
+                "background": false
+            }),
+        )
+        .await;
+        assert!(!explicit_child.background);
+    }
+
+    #[tokio::test]
+    async fn create_agent_with_caller_without_workspace_refuses_when_workspace_id_omitted() {
+        let state = state(None);
+        let _cleanup = TempCleanup(vec![state.home.root().to_path_buf()]);
+        let orphan_caller = agent("agt_orphan", json!({}));
+
+        let outcome = call(
+            &state,
+            Some(&orphan_caller),
+            "create_agent",
+            json!({
+                "title": "No workspace",
+                "provider": "claude/claude-sonnet-5-5",
+                "initialPrompt": "Run"
+            }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
+
+        assert_eq!(
+            failure(outcome),
+            "Caller agent agt_orphan has no current workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_agent_without_caller_and_omitted_workspace_id_still_refuses() {
+        let state = state(None);
+        let _cleanup = TempCleanup(vec![state.home.root().to_path_buf()]);
+
+        let outcome = call(
+            &state,
+            None,
+            "create_agent",
+            json!({
+                "title": "Top level without workspace",
+                "provider": "claude/claude-sonnet-5-5",
+                "initialPrompt": "Run"
+            }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
+
+        assert_eq!(
+            failure(outcome),
+            "workspaceId is required: this daemon cannot default it to the caller's workspace"
+        );
+    }
+
     #[tokio::test]
     async fn send_agent_prompt_dispatches_a_turn() {
         let state = state(Some(unrunnable_binary()));
@@ -1309,6 +1528,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "send_agent_prompt",
             json!({ "agentId": "agt_prompt", "prompt": "hello" }),
         )
@@ -1329,6 +1549,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "send_agent_prompt",
             json!({
                 "agentId": "agt_prompt",
@@ -1357,6 +1578,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "get_agent_status",
             json!({ "agentId": "agt_status" }),
         )
@@ -1374,10 +1596,15 @@ mod tests {
     async fn get_agent_status_refuses_an_unknown_agent() {
         let state = state(None);
 
-        let outcome = call(&state, "get_agent_status", json!({ "agentId": "nope" }))
-            .await
-            .expect("registered")
-            .expect("well formed");
+        let outcome = call(
+            &state,
+            None,
+            "get_agent_status",
+            json!({ "agentId": "nope" }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
 
         assert_eq!(failure(outcome), "Agent nope not found");
     }
@@ -1407,7 +1634,7 @@ mod tests {
         )
         .await;
 
-        let outcome = call(&state, "list_agents", json!({}))
+        let outcome = call(&state, None, "list_agents", json!({}))
             .await
             .expect("registered")
             .expect("well formed");
@@ -1420,10 +1647,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_agents_without_cwd_filters_by_caller_cwd_and_keeps_all_for_top_level() {
+        let state = state(None);
+        let _cleanup = TempCleanup(vec![state.home.root().to_path_buf()]);
+        let caller = agent("agt_root", json!({ "cwd": "/work/app" }));
+        insert(&state, caller.clone()).await;
+        insert(
+            &state,
+            agent("agt_nested", json!({ "cwd": "/work/app/packages/web" })),
+        )
+        .await;
+        insert(
+            &state,
+            agent("agt_sibling", json!({ "cwd": "/work/other" })),
+        )
+        .await;
+
+        let scoped = content(
+            call(&state, Some(&caller), "list_agents", json!({}))
+                .await
+                .expect("registered")
+                .expect("well formed"),
+        );
+        let scoped_ids: Vec<&str> = scoped["agents"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(scoped_ids.len(), 2);
+        assert!(scoped_ids.contains(&"agt_root"));
+        assert!(scoped_ids.contains(&"agt_nested"));
+        assert!(!scoped_ids.contains(&"agt_sibling"));
+
+        let blank_cwd = content(
+            call(&state, Some(&caller), "list_agents", json!({ "cwd": "  " }))
+                .await
+                .expect("registered")
+                .expect("well formed"),
+        );
+        assert_eq!(blank_cwd["agents"].as_array().expect("array").len(), 2);
+
+        let top_level = content(
+            call(&state, None, "list_agents", json!({}))
+                .await
+                .expect("registered")
+                .expect("well formed"),
+        );
+        assert_eq!(top_level["agents"].as_array().expect("array").len(), 3);
+    }
+
+    #[tokio::test]
     async fn list_agents_refuses_an_unknown_status() {
         let state = state(None);
 
-        let result = call(&state, "list_agents", json!({ "statuses": ["bogus"] })).await;
+        let result = call(
+            &state,
+            None,
+            "list_agents",
+            json!({ "statuses": ["bogus"] }),
+        )
+        .await;
 
         match result.expect("registered") {
             Err(CallError::InvalidArguments(message)) => {
@@ -1439,10 +1723,15 @@ mod tests {
         let state = state(None);
         insert(&state, agent("agt_cancel", json!({ "lastStatus": "idle" }))).await;
 
-        let outcome = call(&state, "cancel_agent", json!({ "agentId": "agt_cancel" }))
-            .await
-            .expect("registered")
-            .expect("well formed");
+        let outcome = call(
+            &state,
+            None,
+            "cancel_agent",
+            json!({ "agentId": "agt_cancel" }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
 
         assert_eq!(content(outcome)["success"], false);
     }
@@ -1451,7 +1740,7 @@ mod tests {
     async fn cancel_agent_refuses_an_unknown_agent() {
         let state = state(None);
 
-        let outcome = call(&state, "cancel_agent", json!({ "agentId": "nope" }))
+        let outcome = call(&state, None, "cancel_agent", json!({ "agentId": "nope" }))
             .await
             .expect("registered")
             .expect("well formed");
@@ -1468,10 +1757,15 @@ mod tests {
         )
         .await;
 
-        let outcome = call(&state, "archive_agent", json!({ "agentId": "agt_archive" }))
-            .await
-            .expect("registered")
-            .expect("well formed");
+        let outcome = call(
+            &state,
+            None,
+            "archive_agent",
+            json!({ "agentId": "agt_archive" }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
 
         assert_eq!(content(outcome)["success"], true);
         let archived = state
@@ -1489,7 +1783,7 @@ mod tests {
     async fn archive_agent_refuses_an_unknown_agent() {
         let state = state(None);
 
-        let outcome = call(&state, "archive_agent", json!({ "agentId": "nope" }))
+        let outcome = call(&state, None, "archive_agent", json!({ "agentId": "nope" }))
             .await
             .expect("registered")
             .expect("well formed");
@@ -1511,6 +1805,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "get_agent_activity",
             json!({ "agentId": "agt_activity" }),
         )
@@ -1532,10 +1827,15 @@ mod tests {
     async fn get_agent_activity_refuses_an_unknown_agent() {
         let state = state(None);
 
-        let outcome = call(&state, "get_agent_activity", json!({ "agentId": "nope" }))
-            .await
-            .expect("registered")
-            .expect("well formed");
+        let outcome = call(
+            &state,
+            None,
+            "get_agent_activity",
+            json!({ "agentId": "nope" }),
+        )
+        .await
+        .expect("registered")
+        .expect("well formed");
 
         assert_eq!(failure(outcome), "Agent not found: nope");
     }
@@ -1547,6 +1847,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "set_agent_mode",
             json!({ "agentId": "agt_mode", "modeId": "plan" }),
         )
@@ -1575,6 +1876,7 @@ mod tests {
 
         let outcome = call(
             &state,
+            None,
             "set_agent_mode",
             json!({ "agentId": "agt_mode", "modeId": "read-only" }),
         )

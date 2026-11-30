@@ -148,16 +148,24 @@ impl ToolCatalog for CoreCatalog {
             if !policy::is_paseo_tool_enabled(self.policy.as_ref(), name) {
                 return Err(CallError::UnknownTool);
             }
-            if let Some(outcome) = workspace::call(&self.state, name, arguments.clone()).await {
+            let caller = self.caller.agent();
+            if let Some(outcome) =
+                workspace::call(&self.state, caller, name, arguments.clone()).await
+            {
                 return outcome;
             }
-            if let Some(outcome) = agents::call(&self.state, name, arguments.clone()).await {
+            if let Some(outcome) = agents::call(&self.state, caller, name, arguments.clone()).await
+            {
                 return outcome;
             }
-            if let Some(outcome) = permissions::call(&self.state, name, arguments.clone()).await {
+            if let Some(outcome) =
+                permissions::call(&self.state, caller, name, arguments.clone()).await
+            {
                 return outcome;
             }
-            if let Some(outcome) = providers::call(&self.state, name, arguments.clone()).await {
+            if let Some(outcome) =
+                providers::call(&self.state, caller, name, arguments.clone()).await
+            {
                 return outcome;
             }
             Err(CallError::UnknownTool)
@@ -303,5 +311,33 @@ mod tests {
             catalog.call("list_providers", json!({})).await,
             Ok(ToolOutcome::Ok { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn catalog_threads_resolved_caller_into_family_calls() {
+        let state = state();
+        let mut alpha = stored_agent("agt-alpha", "claude");
+        alpha.cwd = "H:/work/alpha".to_string();
+        let mut beta = stored_agent("agt-beta", "claude");
+        beta.cwd = "H:/work/beta".to_string();
+        {
+            let mut agents = state.agents.write().await;
+            agents.push(alpha);
+            agents.push(beta);
+        }
+
+        let catalog = catalog(&state, Some("agt-alpha")).await;
+        let Ok(ToolOutcome::Ok { structured_content }) =
+            catalog.call("list_agents", json!({})).await
+        else {
+            panic!("expected list_agents to succeed");
+        };
+        let ids: Vec<&str> = structured_content["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["agt-alpha"]);
     }
 }

@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use paseo_model::agent::StoredAgent;
 use paseo_model::workspace::{Workspace, WorkspaceKind};
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::worktrees::{
@@ -33,11 +34,12 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 /// Answers a call this family owns, or `None` when the name belongs to another family.
 pub(crate) async fn call(
     state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
     name: &str,
     arguments: Value,
 ) -> Option<Result<ToolOutcome, CallError>> {
     match name {
-        "create_workspace" => Some(create(state, arguments).await),
+        "create_workspace" => Some(create(state, caller, arguments).await),
         "list_workspaces" => Some(list(state, arguments).await),
         "archive_workspace" => Some(archive(state, arguments).await),
         _ => None,
@@ -228,13 +230,17 @@ fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, CallError> {
 }
 
 /// Answers `create_workspace`.
-async fn create(state: &Arc<DaemonState>, arguments: Value) -> Result<ToolOutcome, CallError> {
+async fn create(
+    state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
+    arguments: Value,
+) -> Result<ToolOutcome, CallError> {
     let input: CreateWorkspace = parse(arguments)?;
     validate_create(&input)?;
     if let Some(refusal) = unsupported(&input, &state.server_id) {
         return Ok(ToolOutcome::Failed(refusal));
     }
-    let cwd = match source_cwd(state, &input).await {
+    let cwd = match source_cwd(state, caller, &input).await {
         Ok(cwd) => cwd,
         Err(refusal) => return Ok(ToolOutcome::Failed(refusal)),
     };
@@ -397,25 +403,45 @@ fn foreign_host(server_id: Option<&str>, own: &str) -> Option<String> {
     })
 }
 
-/// The directory the worktree is cut from: the request's path, else the named project's root.
+/// The directory the worktree is cut from: the request's `path` (resolved against `caller.cwd`
+/// when relative), else the named project's root, else `caller.cwd`.
 ///
-/// Upstream falls back to the caller's workspace; the catalog does not hand a family the caller
-/// id, so this daemon has no such default and says so instead of guessing.
-async fn source_cwd(state: &Arc<DaemonState>, input: &CreateWorkspace) -> Result<String, String> {
-    if let Some(path) = &input.path {
-        return Ok(path.clone());
+/// Mirrors upstream `packages/server/src/server/agent/tools/paseo-tools.ts:915-935, 1492-1576`;
+/// a caller-less request that supplies neither `path` nor `projectId` is refused instead of
+/// guessing.
+async fn source_cwd(
+    state: &Arc<DaemonState>,
+    caller: Option<&StoredAgent>,
+    input: &CreateWorkspace,
+) -> Result<String, String> {
+    if let Some(trimmed) = input
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        if Path::new(trimmed).is_relative() {
+            if let Some(agent) = caller {
+                return Ok(Path::new(&agent.cwd)
+                    .join(trimmed)
+                    .to_string_lossy()
+                    .into_owned());
+            }
+        }
+        return Ok(trimmed.to_string());
     }
-    let Some(project_id) = &input.project_id else {
-        return Err(
-            "path is required: this daemon has no caller workspace to default to".to_string(),
-        );
-    };
-    let projects = state.projects.read().await;
-    projects
-        .iter()
-        .find(|project| &project.project_id == project_id && project.archived_at.is_none())
-        .map(|project| project.root_path.clone())
-        .ok_or_else(|| format!("Project not found: {project_id}"))
+    if let Some(project_id) = &input.project_id {
+        let projects = state.projects.read().await;
+        return projects
+            .iter()
+            .find(|project| &project.project_id == project_id && project.archived_at.is_none())
+            .map(|project| project.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"));
+    }
+    if let Some(agent) = caller {
+        return Ok(agent.cwd.clone());
+    }
+    Err("path is required: this daemon has no caller workspace to default to".to_string())
 }
 
 /// Answers `list_workspaces`.
@@ -677,6 +703,28 @@ mod tests {
         }
     }
 
+    struct TempCleanup(Vec<PathBuf>);
+
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    fn caller_agent(id: &str, cwd: &str) -> StoredAgent {
+        serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "cwd": cwd,
+            "workspaceId": "wks_checkout",
+            "createdAt": "2026-11-29T00:00:00Z",
+            "updatedAt": "2026-11-29T00:00:00Z",
+        }))
+        .expect("a stored agent")
+    }
+
     #[tokio::test]
     async fn create_workspace_branch_offs_a_worktree_and_reports_the_summary() {
         let (state, project) = anchored("create").await;
@@ -685,6 +733,7 @@ mod tests {
         let summary = succeeded(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "path": root, "worktreeSlug": "tools-work"}),
             )
@@ -713,9 +762,14 @@ mod tests {
         let (state, _) = anchored("local").await;
 
         let message = refused(
-            call(&state, "create_workspace", json!({"isolation": "local"}))
-                .await
-                .expect("create_workspace is a known tool"),
+            call(
+                &state,
+                None,
+                "create_workspace",
+                json!({"isolation": "local"}),
+            )
+            .await
+            .expect("create_workspace is a known tool"),
         );
 
         assert!(message.contains("isolation 'local'"), "{message}");
@@ -729,6 +783,7 @@ mod tests {
         let checkout_pr = refused(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "mode": "checkout-pr", "prNumber": 7}),
             )
@@ -740,6 +795,7 @@ mod tests {
         let checkout_branch = refused(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "mode": "checkout-branch", "branch": "main"}),
             )
@@ -754,6 +810,7 @@ mod tests {
         let title = refused(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "path": "/tmp/x", "title": "Renamed"}),
             )
@@ -765,6 +822,7 @@ mod tests {
         let background = refused(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "path": "/tmp/x", "background": true}),
             )
@@ -785,7 +843,7 @@ mod tests {
             json!({"isolation": "worktree", "prNumber": 0}),
             json!({"isolation": 7}),
         ] {
-            match call(&state, "create_workspace", arguments.clone()).await {
+            match call(&state, None, "create_workspace", arguments.clone()).await {
                 Some(Err(CallError::InvalidArguments(_))) => {}
                 _ => panic!("expected invalid arguments for {arguments}"),
             }
@@ -797,15 +855,21 @@ mod tests {
         let state = state();
 
         let message = refused(
-            call(&state, "create_workspace", json!({"isolation": "worktree"}))
-                .await
-                .expect("create_workspace is a known tool"),
+            call(
+                &state,
+                None,
+                "create_workspace",
+                json!({"isolation": "worktree"}),
+            )
+            .await
+            .expect("create_workspace is a known tool"),
         );
         assert!(message.contains("path is required"), "{message}");
 
         let unknown = refused(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "projectId": "prj_missing"}),
             )
@@ -816,11 +880,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_workspace_with_caller_defaults_to_caller_cwd_when_path_and_project_omitted() {
+        let (state, project) = anchored("caller-default").await;
+        let _cleanup = TempCleanup(vec![
+            state.home.root().to_path_buf(),
+            PathBuf::from(&project.root_path),
+        ]);
+        let caller = caller_agent("agt_caller", &project.root_path);
+
+        let summary = succeeded(
+            call(
+                &state,
+                Some(&caller),
+                "create_workspace",
+                json!({"isolation": "worktree", "worktreeSlug": "caller-default"}),
+            )
+            .await
+            .expect("create_workspace is a known tool"),
+        );
+
+        assert_eq!(summary["projectId"], project.project_id);
+        assert_eq!(summary["kind"], "worktree");
+        let cwd = summary["cwd"].as_str().expect("a cwd");
+        assert!(cwd.contains("/.worktrees/caller-default"), "{cwd}");
+        assert!(Path::new(cwd).is_dir(), "the worktree exists on disk");
+    }
+
+    #[tokio::test]
+    async fn create_workspace_with_caller_resolves_relative_path_against_caller_cwd() {
+        let (state, project) = anchored("caller-relative").await;
+        let _cleanup = TempCleanup(vec![
+            state.home.root().to_path_buf(),
+            PathBuf::from(&project.root_path),
+        ]);
+        let caller = caller_agent("agt_caller", &project.root_path);
+
+        let summary = succeeded(
+            call(
+                &state,
+                Some(&caller),
+                "create_workspace",
+                json!({"isolation": "worktree", "path": ".", "worktreeSlug": "caller-rel"}),
+            )
+            .await
+            .expect("create_workspace is a known tool"),
+        );
+
+        assert_eq!(summary["projectId"], project.project_id);
+        let cwd = summary["cwd"].as_str().expect("a cwd");
+        assert!(cwd.contains("/.worktrees/caller-rel"), "{cwd}");
+        assert!(Path::new(cwd).is_dir(), "the worktree exists on disk");
+    }
+
+    #[tokio::test]
     async fn list_workspaces_reports_active_summaries_and_the_empty_case() {
         let empty = state();
         assert_eq!(
             succeeded(
-                call(&empty, "list_workspaces", json!({}))
+                call(&empty, None, "list_workspaces", json!({}))
                     .await
                     .expect("list_workspaces is a known tool")
             ),
@@ -838,7 +955,7 @@ mod tests {
         }
 
         let visible = succeeded(
-            call(&state, "list_workspaces", json!({}))
+            call(&state, None, "list_workspaces", json!({}))
                 .await
                 .expect("list_workspaces is a known tool"),
         );
@@ -851,6 +968,7 @@ mod tests {
         let all = succeeded(
             call(
                 &state,
+                None,
                 "list_workspaces",
                 json!({"includeBackground": true}),
             )
@@ -860,9 +978,14 @@ mod tests {
         assert_eq!(all["workspaces"].as_array().expect("a list").len(), 2);
 
         let foreign = refused(
-            call(&state, "list_workspaces", json!({"serverId": "other"}))
-                .await
-                .expect("list_workspaces is a known tool"),
+            call(
+                &state,
+                None,
+                "list_workspaces",
+                json!({"serverId": "other"}),
+            )
+            .await
+            .expect("list_workspaces is a known tool"),
         );
         assert!(foreign.contains("another host"), "{foreign}");
     }
@@ -873,6 +996,7 @@ mod tests {
         let created = succeeded(
             call(
                 &state,
+                None,
                 "create_workspace",
                 json!({"isolation": "worktree", "path": project.root_path, "worktreeSlug": "gone"}),
             )
@@ -885,6 +1009,7 @@ mod tests {
         let archived = succeeded(
             call(
                 &state,
+                None,
                 "archive_workspace",
                 json!({"workspaceId": id.clone()}),
             )
@@ -911,6 +1036,7 @@ mod tests {
         let message = refused(
             call(
                 &state,
+                None,
                 "archive_workspace",
                 json!({"workspaceId": "wks_missing"}),
             )

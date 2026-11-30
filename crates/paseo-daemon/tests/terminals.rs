@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use common::{git_repo::register_workspace, handshake, handshake_owned, Harness, Ws};
+use common::{git_repo::register_workspace, handshake, handshake_owned, hello, Harness, Ws};
 
 /// A directory registered as a workspace, so a create request can resolve it.
 fn workspace_dir() -> std::path::PathBuf {
@@ -426,4 +426,20 @@ async fn rename_sets_the_title_and_reports_the_refusals() {
         "kill_terminal_response",
     )
     .await;
+}
+
+#[tokio::test]
+async fn terminal_collection_is_claimed() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    ws.send(hello(1)).await;
+
+    let frame = ws.next_json().await;
+    let features = &frame["message"]["payload"]["features"];
+    // The flag gates observeTerminals and subscribe_terminals_request, both of which are served.
+    assert_eq!(
+        features.get("terminalCollection"),
+        Some(&json!(true)),
+        "features = {features}"
+    );
 }

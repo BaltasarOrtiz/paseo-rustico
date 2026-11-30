@@ -193,3 +193,23 @@ changes across a restart, older shells report to the old address.
 5. Replay bytes and replay metadata always describe the same cut.
 6. A resize claim is a user interaction, never a layout side effect.
 7. A copy is deleted by the daemon or the reaper, never by the worker.
+
+## 13. This daemon's implementation (P2)
+
+The sections above describe the upstream client's detached worker. This daemon implements the same
+app-facing contract with the PTY inside the daemon process, and the differences are deliberate:
+
+- **No worker process.** `portable-pty` opens a ConPTY/PTY per terminal; a reader thread feeds the
+  `vt100` screen and a waiter thread polls `Child::try_wait` every 20 ms, because ConPTY keeps the
+  output pipe open while the master lives. A daemon restart therefore closes every shell
+  (`crates/paseo-daemon/src/terminal/`).
+- **Console queries are answered.** ConPTY asks `ESC[6n` before it lets the program run, plus
+  `ESC[c`, `ESC[5n` and the OSC 10/11/12 colour queries; the daemon replies with upstream's exact
+  strings (`terminal.ts:812-851`). A silent emulator leaves every shell blocked.
+- **Replay is the visible screen.** `vt100` exposes no formatted scrollback, so `Restore` and the
+  chunked `ReplayBegin/Data/End` carry the current screen and `retainedHistoryLines: 0`. Live output
+  keeps flowing independently, and a socket that lags past the event backlog gets a fresh screen.
+- **No activity tracking.** `terminal_attention_required`, the activity buckets and the OSC 633 hook
+  are out of scope; `TerminalInfo.activity` and `isScript` are not sent.
+- **Ownership.** A resize with `claim` (or no intent) takes the viewport; `update` from another socket
+  is ignored. Passive rendering must never claim, as above.

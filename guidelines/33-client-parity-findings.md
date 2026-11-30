@@ -2701,3 +2701,38 @@ Both probes still pass against the real daemon driving `fake-codex`: `run-p42-pr
 port 6882 (unchanged from P4.2) and `run-p41-probe.ps1` **17 of 17** on port 6881. The full suite is
 **1001 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
 0 warnings.
+
+
+### P2 — Terminals
+
+**Commits** `9ecf7d08a` .. `1370a1270`, branch `rust-rewrite`, local only. Feature document:
+`odd/tasks/terminals-p2.md`.
+
+- **The wire is modelled.** `paseo-proto` carries `TerminalInfo`, the directory pair
+  (`subscribe_terminals_request`/`unsubscribe_terminals_request`/`terminals_changed`), create, attach
+  with `restore.mode` (`live`/`visible-snapshot`/`full-snapshot`), `terminal_input`, kill, capture,
+  `terminal.rename.request` and `terminal_stream_exit`, all listed in `KnownMessage::TYPES`
+  (`messages.ts:3342-3476, 7260-7409`).
+- **PTYs live in the daemon.** `portable-pty` and `vt100`; `crates/paseo-daemon/src/terminal`. ConPTY's
+  startup queries (`ESC[6n` and friends) are answered or every shell blocks; `Child::try_wait` is
+  polled because ConPTY never EOFs while the master lives.
+- **The socket never waits on a provider read.** A per-socket deferred queue carries answers computed
+  off the socket task, and the Codex history fetch and the one-second poll use it
+  (`crates/paseo-daemon/src/ws.rs`). This is P4.3 advisory #21, closed here because the terminal
+  stream needed the same primitive.
+- **Streaming.** `subscribe_terminal_request` allocates slots `0..=255`, answers
+  `{terminalId, slot, subscriptionId?, error: null}`, then queues the restore; output rides binary
+  `Output` frames; `terminal_stream_exit` ends an observation on process death; a lagged socket gets
+  a fresh directory and a fresh screen.
+- **Capture and rename.** `capture_terminal_request` resolves negative indices and clamps them the way
+  `terminal-capture.ts:15-59` does; `terminal.rename.request` keeps upstream's three refusals and the
+  OSC 0/2 title reaches `TerminalInfo.title`.
+
+Deliberate divergences, all recorded in the feature document's S14: PTYs in process (a restart closes
+shells); the `vt100` screen instead of headless xterm (replay covers the visible screen, no
+10 000-row history); no activity tracking, attention notifications, auto title from OSC 633 or
+`isScript`; the directory subscription kept per socket; the `serial2 = "=0.2.30"` resolver pin, because
+0.2.31+ needs `dlltool` which this GNU toolchain lacks; `Child::try_wait` polling for exit.
+
+Still open and recorded: `terminal_attention_required` and the activity hooks, killing a workspace's
+terminals on archive, P7 relay/hub, Claude rewind, Codex provider subagents and images, #27 and #23.

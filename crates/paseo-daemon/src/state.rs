@@ -378,6 +378,9 @@ impl DaemonState {
         features.claim("directorySync");
         // Both `project.icon.get` (with the automatic fallback) and `project.icon.set` are served.
         features.claim("projectCustomIcon");
+        // The terminal collection RPCs, the byte stream and capture are served (P2); the client gates
+        // `observeTerminals` on this flag.
+        features.claim("terminalCollection");
         features.claim_if("relayProtectedSecurity", require_protected_security);
         info.features = Some(features);
         info

@@ -175,7 +175,9 @@ fn new_record(
         config: AgentConfig {
             mode_id: Some(validated.mode),
             model: config.model.clone().filter(|model| !model.is_empty()),
-            thinking_option_id: config.thinking_option_id.clone(),
+            thinking_option_id: config.thinking_option_id.as_deref().and_then(|option| {
+                crate::agent_config::normalized_thinking(&config.provider, option)
+            }),
             tool_policy: validated.tool_policy,
         },
         launch_env: None,

@@ -663,7 +663,7 @@ fn answered_call(
         PendingKind::Question { questions } => {
             Some(question_answer_call(&entry.request, questions, response))
         }
-        PendingKind::Elicitation => None,
+        PendingKind::Elicitation => Some(denied_call(&entry.request, response)),
     }
 }
 

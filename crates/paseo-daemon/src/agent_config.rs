@@ -93,11 +93,9 @@ fn invalid_mode(provider: &str, mode_id: &str) -> Option<String> {
 /// accepted; the provider rejects an unknown one at the next turn.
 fn invalid_thinking(provider: &str, option_id: &str) -> Option<String> {
     if provider == CODEX {
-        return option_id.trim().is_empty().then(|| {
-            format!(
-                "Invalid thinking option '{option_id}' for Codex provider. Any non-empty id is accepted"
-            )
-        });
+        // The catalog is dynamic; an unknown id is rejected by the app-server at turn start, and a
+        // blank or `default` value clears the level (upstream `codex-app-server-agent.ts:424-426`).
+        return None;
     }
     let valid = providers::claude_thinking_option_ids();
     (!valid.contains(&option_id)).then(|| {
@@ -143,14 +141,14 @@ fn normalized_model(model_id: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A thinking id, trimmed; Codex's literal `default` clears the level like upstream
+/// A thinking id, trimmed; a blank one and Codex's literal `default` clear the level like upstream
 /// (`codex-app-server-agent.ts:417-428`).
-fn normalized_thinking(provider: &str, option_id: &str) -> Option<String> {
+pub(crate) fn normalized_thinking(provider: &str, option_id: &str) -> Option<String> {
     let option = option_id.trim();
-    if provider == CODEX && option.eq_ignore_ascii_case("default") {
+    if option.is_empty() || (provider == CODEX && option == "default") {
         return None;
     }
-    (!option.is_empty()).then(|| option.to_string())
+    Some(option.to_string())
 }
 
 async fn apply_model(
@@ -382,7 +380,7 @@ mod tests {
     fn codex_accepts_any_non_empty_thinking_option() {
         assert!(invalid_thinking(CODEX, "high").is_none());
         assert!(invalid_thinking(CODEX, "whatever-the-model-said").is_none());
-        assert!(invalid_thinking(CODEX, "   ").is_some());
+        assert!(invalid_thinking(CODEX, "   ").is_none());
     }
 
     #[test]
@@ -392,7 +390,11 @@ mod tests {
             Some("high".to_string())
         );
         assert_eq!(normalized_thinking(CODEX, "default"), None);
-        assert_eq!(normalized_thinking(CODEX, "DEFAULT"), None);
+        assert_eq!(normalized_thinking(CODEX, "   "), None);
+        assert_eq!(
+            normalized_thinking(CODEX, "DEFAULT"),
+            Some("DEFAULT".into())
+        );
         assert_eq!(
             normalized_thinking(CLAUDE, "default"),
             Some("default".into())

@@ -203,14 +203,14 @@ S10. Divergence closure (P4.1 follow-up). Every recorded divergence is closed. `
     | 26 | accepted | Config carries only `mcp_servers`, not upstream's provider options or custom config. |
     | 27 | accepted | Non-pair grants are skipped with a warning; order and duplicates otherwise match upstream. |
     | 28 | accepted | `thread/resume` carries no config, exactly like upstream. |
-    | 29 | fixed | Question running/completed/canceled rows and denied tool rows are emitted; upstream's `metadata` is folded into the row's detail, and a declined MCP elicitation still emits no row (`57079e3cd`). |
+    | 29 | fixed | Question running/completed/canceled rows and denied tool rows, including a declined MCP elicitation, are emitted; upstream's `metadata` is folded into the row's detail (`57079e3cd`, `bb8d3b946`). |
     | 30 | accepted | No per-item pending-detail cache; the file-change row has a fixed title and an unknown detail. |
     | 31 | accepted | Silent clear on turn end/cancel/exit matches upstream. |
     | 32 | accepted | Answers are read from `header` then the question text, a superset of upstream. |
     | 33 | accepted | True-only flags are copied and `allowOther` is not injected; Codex uses `isOther`. |
     | 34 | accepted | `approvalId` then `itemId` derivation matches upstream. |
     | 35 | accepted | Missing or non-numeric `requestId` falls back defensively; a numeric id that matches nothing cancels nothing. |
-    | 36 | fixed | An early-resolution buffer closes the registration race; it is bounded at 32 per agent and dropped on install/clear (`57079e3cd`). |
+    | 36 | fixed | An early-resolution buffer closes the registration race; it is bounded at 32 process-wide and keyed by state, agent and child request id, and dropped on install/clear (`57079e3cd`). |
     | 37 | fixed | Only matched answers are sent; every first option is the fallback only when none matched. |
     | 38 | fixed | Thread setup is bounded at 30 s (a deliberate daemon bound, upstream leaves the 14-day default) and honours the cancel by closing the child. |
     | 39 | fixed | `turn/started`/`turn/completed` are ignored when they name another thread. |
@@ -402,6 +402,22 @@ bounded/cancellable setup, archive releasing the child, output deltas, permissio
 resolution buffer, matched-only answers) and `47d7e031a` (thinking trim/default). S10 was rewritten as a
 closure table: 22 items fixed, 2 stale items removed, 6 out of scope by S7 and the rest accepted with their
 reason. The fake-codex, unit and end-to-end suites stay green (959 passed / 0 failed), clippy 0, fmt clean.
+
+L12 (closure review, 0 blockers): the independent review of `df859a66a..a12055daa` reported no blockers and 8
+advisories, and verified the two new wire variants (additive, upstream-shaped, Claude bytes unchanged), the
+setup bound and cancel path (no double settle, no leaked pending request), archive and delete, the permission
+row order and single terminal row, the matched-only answers, and the thinking normalization on the settings
+endpoints. Three advisories were fixed in the same pass: a denied MCP elicitation now emits its failed
+`CodexMcpElicitation` row like upstream, `create_agent` normalizes the Codex thinking id so the first turn
+never sends `default` or a blank effort (and a blank no longer errors, matching upstream's "unset"), and the
+S10 #36 wording now states the buffer's real process-wide bound. Advisories recorded rather than fixed: an
+archived agent whose turn outlives the 5 s cancel wait can settle `Failed` (narrow, needs the wait to
+expire); thread routing stops at `turn/started`/`turn/completed` and not every notification (latent while
+no child threads exist); the pinned `close` future can be polled after completion in a narrow pre-existing
+race; the cancel branch can still win over an already-queued completion and `turn/start` is not cancellable
+(pre-existing); and the new notification row ignores the `timeline_notifications` capability gate
+(pre-existing pattern for every gated row). Final state: `fmt` clean, `clippy --workspace` 0 warnings,
+`cargo test --workspace --no-fail-fast` **959 passed / 0 failed / 0 ignored**.
 
 Risk: item 5 (new subprocess, binary resolution on PATH, daemon-owned child lifecycle), item 2 (approval
 policy, sandbox mapping and the MCP capability token must never leak to argv, logs or state), item 3 (the

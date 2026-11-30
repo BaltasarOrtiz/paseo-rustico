@@ -1876,24 +1876,28 @@ mod tests {
             response["result"],
             json!({ "action": "cancel", "content": null, "_meta": null })
         );
-        match next_event(&mut notices).await {
-            AgentStreamEvent::PermissionResolved {
-                provider,
-                request_id,
-                resolution,
-            } => {
-                assert_eq!(provider, "codex");
-                assert_eq!(request_id, request.id);
-                assert_eq!(
+        loop {
+            match next_event(&mut notices).await {
+                AgentStreamEvent::PermissionResolved {
+                    provider,
+                    request_id,
                     resolution,
-                    PermissionResponse::Deny {
-                        selected_action_id: None,
-                        message: None,
-                        interrupt: Some(true)
-                    }
-                );
+                } => {
+                    assert_eq!(provider, "codex");
+                    assert_eq!(request_id, request.id);
+                    assert_eq!(
+                        resolution,
+                        PermissionResponse::Deny {
+                            selected_action_id: None,
+                            message: None,
+                            interrupt: Some(true)
+                        }
+                    );
+                    break;
+                }
+                AgentStreamEvent::Timeline { .. } => {}
+                other => panic!("expected a permission resolution, got {other:?}"),
             }
-            other => panic!("expected a permission resolution, got {other:?}"),
         }
         assert!(state.codex_permissions.lock().unwrap().is_empty());
         server.notify(

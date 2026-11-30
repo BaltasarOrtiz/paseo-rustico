@@ -174,7 +174,7 @@ async fn read_rows(
         .iter()
         .zip(1_u64..)
         .filter_map(|(item, seq)| {
-            let timeline = item_to_timeline(&item.item)?;
+            let timeline = history_row(item)?;
             Some(SourceRow {
                 seq,
                 timestamp: timestamp_for(&item.item, item, &timeline),
@@ -319,6 +319,15 @@ fn timestamp_for(item: &Value, history: &HistoryItem, timeline: &TimelineItem) -
     })
 }
 
+/// The row an item becomes, with the turn it belongs to when it is a compaction.
+fn history_row(item: &HistoryItem) -> Option<TimelineItem> {
+    let mut timeline = item_to_timeline(&item.item)?;
+    if let TimelineItem::Compaction { turn_id, .. } = &mut timeline {
+        turn_id.clone_from(&item.turn_id);
+    }
+    Some(timeline)
+}
+
 fn timestamp_of(item: &Value) -> Option<String> {
     ["timestamp", "createdAt", "created_at"]
         .iter()
@@ -353,11 +362,7 @@ pub fn item_to_timeline(item: &Value) -> Option<TimelineItem> {
         "agentMessage" => Some(assistant_message(&item)),
         "reasoning" => reasoning(&item),
         "plan" => plan_tool(&item),
-        "contextCompaction" => Some(TimelineItem::Compaction {
-            status: "completed".to_string(),
-            trigger: None,
-            pre_tokens: None,
-        }),
+        "contextCompaction" => Some(session::compaction_row(None)),
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => tool(&item),
         _ => None,
     }
@@ -596,6 +601,26 @@ mod tests {
                 status: "completed".to_string(),
                 trigger: None,
                 pre_tokens: None,
+                turn_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_history_compaction_row_keeps_the_turn_it_belongs_to() {
+        let item = HistoryItem {
+            item: json!({ "type": "contextCompaction", "id": "cmp-1" }),
+            turn_id: Some("turn_1".to_string()),
+            started_at: None,
+            completed_at: None,
+        };
+        assert_eq!(
+            history_row(&item),
+            Some(TimelineItem::Compaction {
+                status: "completed".to_string(),
+                trigger: None,
+                pre_tokens: None,
+                turn_id: Some("turn_1".to_string()),
             })
         );
     }

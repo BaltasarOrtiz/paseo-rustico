@@ -322,6 +322,8 @@ fn convert_system(record: &Map<String, Value>) -> Vec<TimelineItem> {
         pre_tokens: metadata
             .and_then(|meta| meta.get("preTokens"))
             .and_then(Value::as_u64),
+        // Claude's transcript does not name a turn for a compaction.
+        turn_id: None,
     }]
 }
 

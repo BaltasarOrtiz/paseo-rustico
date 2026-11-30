@@ -855,7 +855,8 @@ async fn handle_note(
         "thread/compacted" => {
             // The item completion is the other channel for this event; only one row is shown.
             if consume_compaction(buffers, CompactionChannel::Notification) {
-                emit(flow.state, flow.agent_id, compaction_row());
+                let turn_id = note.params.get("turnId").and_then(Value::as_str);
+                emit(flow.state, flow.agent_id, compaction_row(turn_id));
             }
         }
         "turn/started" => {
@@ -1072,7 +1073,8 @@ fn emit_notification(
                 });
             if compaction {
                 if consume_compaction(buffers, CompactionChannel::Item) {
-                    emit(state, agent_id, compaction_row());
+                    let turn_id = params.get("turnId").and_then(Value::as_str);
+                    emit(state, agent_id, compaction_row(turn_id));
                 }
             } else if let Some(item) = tool_item(params, false, buffers) {
                 emit(state, agent_id, item);
@@ -1137,11 +1139,13 @@ fn consume_compaction(buffers: &mut Buffers, channel: CompactionChannel) -> bool
     true
 }
 
-fn compaction_row() -> TimelineItem {
+/// The row both compaction channels produce.
+pub(super) fn compaction_row(turn_id: Option<&str>) -> TimelineItem {
     TimelineItem::Compaction {
         status: "completed".to_string(),
         trigger: None,
         pre_tokens: None,
+        turn_id: turn_id.map(str::to_string),
     }
 }
 
@@ -2971,6 +2975,39 @@ mod tests {
         assert_eq!(calls[0].detail["type"], "edit");
         assert_eq!(calls[1].detail["type"], "unknown");
         assert_eq!(calls[1].detail["output"], "Applying patch\n");
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    #[tokio::test]
+    async fn a_compaction_row_carries_the_turn_it_belongs_to() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "thread/compacted",
+            json!({ "threadId": "thr_1", "turnId": "turn_1" }),
+        );
+        match next_event(&mut notices).await {
+            AgentStreamEvent::Timeline {
+                item: TimelineItem::Compaction { turn_id, .. },
+                ..
+            } => assert_eq!(turn_id.as_deref(), Some("turn_1")),
+            other => panic!("expected a compaction row, got {other:?}"),
+        }
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
         assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
     }
 

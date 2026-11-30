@@ -223,6 +223,9 @@ pub enum TimelineItem {
         /// Tokens held before the compaction.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pre_tokens: Option<u64>,
+        /// The provider's turn the compaction happened in, when it names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
     },
 }
 
@@ -581,6 +584,34 @@ mod tests {
         assert_eq!(
             value,
             json!({ "type": "turn_completed", "provider": "claude", "turnId": "turn_1" })
+        );
+    }
+
+    #[test]
+    fn a_compaction_row_writes_its_turn_only_when_it_names_one() {
+        let item = TimelineItem::Compaction {
+            status: "completed".to_string(),
+            trigger: None,
+            pre_tokens: None,
+            turn_id: Some("turn_1".to_string()),
+        };
+        let value = serde_json::to_value(&item).expect("serialize");
+        assert_eq!(
+            value,
+            json!({ "type": "compaction", "status": "completed", "turnId": "turn_1" })
+        );
+        let back: TimelineItem = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(back, item);
+        let anonymous = TimelineItem::Compaction {
+            status: "completed".to_string(),
+            trigger: None,
+            pre_tokens: None,
+            turn_id: None,
+        };
+        let value = serde_json::to_value(&anonymous).expect("serialize");
+        assert_eq!(
+            value,
+            json!({ "type": "compaction", "status": "completed" })
         );
     }
 }

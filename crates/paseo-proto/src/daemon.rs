@@ -74,6 +74,39 @@ pub struct GetDaemonConfigPayload {
     pub config: DaemonConfigPayload,
 }
 
+/// `set_daemon_config_request`.
+///
+/// The patch stays an untyped JSON object because the crate boundary forbids depending on
+/// `paseo-store`: the daemon deserializes it into its own patch type. Unknown keys parse and are
+/// dropped by that type, exactly like upstream's non-strict envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDaemonConfigRequest {
+    /// Correlates the response.
+    pub request_id: String,
+    /// The patch to merge into the effective configuration.
+    pub config: serde_json::Value,
+}
+
+/// `set_daemon_config_response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetDaemonConfigResponse {
+    /// The response body.
+    pub payload: SetDaemonConfigPayload,
+}
+
+/// The body of a `set_daemon_config_response`.
+///
+/// It carries the complete effective configuration, never the patch that was sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDaemonConfigPayload {
+    /// Echo of the request id.
+    pub request_id: String,
+    /// The complete effective configuration after the patch.
+    pub config: DaemonConfigPayload,
+}
+
 /// The effective daemon configuration, shaped like upstream `MutableDaemonConfigSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,6 +312,65 @@ mod tests {
             value["cors"]["allowedOrigins"],
             json!(["https://paseo.local"])
         );
+    }
+
+    #[test]
+    fn set_daemon_config_request_round_trips_an_arbitrary_patch() {
+        let patch = json!({
+            "mcp": { "injectIntoAgents": true },
+            "providers": {
+                "claude": {
+                    "paseoTools": { "enabled": false, "disabledTools": ["bash"] }
+                }
+            },
+            "removeProviders": ["codex"],
+            "someFutureKey": 1
+        });
+        let request: SetDaemonConfigRequest = serde_json::from_value(json!({
+            "type": "set_daemon_config_request",
+            "requestId": "set-1",
+            "config": patch.clone()
+        }))
+        .unwrap();
+        assert_eq!(request.request_id, "set-1");
+        assert_eq!(request.config, patch);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({ "requestId": "set-1", "config": patch })
+        );
+    }
+
+    #[test]
+    fn set_daemon_config_response_carries_the_complete_effective_config() {
+        let mut config = disabled_config();
+        config.mcp.enabled = true;
+        let response = SetDaemonConfigResponse {
+            payload: SetDaemonConfigPayload {
+                request_id: "set-1".to_string(),
+                config: config.clone(),
+            },
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["payload"]["requestId"], json!("set-1"));
+        assert_eq!(
+            value["payload"]["config"],
+            serde_json::to_value(&config).unwrap()
+        );
+        for section in [
+            "relay",
+            "mcp",
+            "providers",
+            "browserTools",
+            "metadataGeneration",
+        ] {
+            assert!(
+                value["payload"]["config"].get(section).is_some(),
+                "the response must carry the whole config, {section} is missing"
+            );
+        }
+        assert!(value["payload"].get("patch").is_none());
+        let round_trip: SetDaemonConfigResponse = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, response);
     }
 
     #[test]

@@ -48,7 +48,7 @@ use crate::checkout_write::{
 use crate::close_items::{CloseItemsRequest, CloseItemsResponse};
 use crate::daemon::{
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigRequest,
-    GetDaemonConfigResponse,
+    GetDaemonConfigResponse, SetDaemonConfigRequest, SetDaemonConfigResponse,
 };
 use crate::diff::{DiffSubscribeRequest, DiffSubscribeResponse, DiffUnsubscribeRequest};
 use crate::events::{SessionEventsSetSubscriptionRequest, SessionEventsSetSubscriptionResponse};
@@ -257,6 +257,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::GetDaemonConfigRequest`].
     #[serde(rename = "get_daemon_config_response")]
     GetDaemonConfigResponse(GetDaemonConfigResponse),
+    /// Patch the daemon configuration.
+    #[serde(rename = "set_daemon_config_request")]
+    SetDaemonConfigRequest(SetDaemonConfigRequest),
+    /// The answer to [`KnownMessage::SetDaemonConfigRequest`].
+    #[serde(rename = "set_daemon_config_response")]
+    SetDaemonConfigResponse(SetDaemonConfigResponse),
     /// Describe what one workspace's checkout looks like.
     #[serde(rename = "checkout_status_request")]
     CheckoutStatusRequest(CheckoutStatusRequest),
@@ -555,6 +561,8 @@ impl KnownMessage {
         "daemon.get_status.response",
         "get_daemon_config_request",
         "get_daemon_config_response",
+        "set_daemon_config_request",
+        "set_daemon_config_response",
         "checkout_status_request",
         "checkout_status_response",
         "checkout_pr_status_request",
@@ -878,6 +886,8 @@ impl SessionMessage {
                 KnownMessage::DaemonGetStatusResponse(_) => "daemon.get_status.response",
                 KnownMessage::GetDaemonConfigRequest(_) => "get_daemon_config_request",
                 KnownMessage::GetDaemonConfigResponse(_) => "get_daemon_config_response",
+                KnownMessage::SetDaemonConfigRequest(_) => "set_daemon_config_request",
+                KnownMessage::SetDaemonConfigResponse(_) => "set_daemon_config_response",
                 KnownMessage::CheckoutStatusRequest(_) => "checkout_status_request",
                 KnownMessage::CheckoutStatusResponse(_) => "checkout_status_response",
                 KnownMessage::CheckoutDiffGetRequest(_) => "checkout.diff.get.request",
@@ -981,6 +991,9 @@ impl SessionMessage {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::GetDaemonConfigRequest(request)) => {
+                return Some(request.request_id.as_str())
+            }
+            Self::Known(KnownMessage::SetDaemonConfigRequest(request)) => {
                 return Some(request.request_id.as_str())
             }
             Self::Known(KnownMessage::CheckoutStatusRequest(request)) => {
@@ -1196,6 +1209,64 @@ mod tests {
             SessionMessage::Known(KnownMessage::GetDaemonConfigRequest(_))
         ));
         assert_eq!(message.request_id(), Some("cfg-1"));
+    }
+
+    #[test]
+    fn set_daemon_config_request_round_trips_and_is_answered() {
+        let request = serde_json::json!({
+            "type": "set_daemon_config_request",
+            "requestId": "set-1",
+            "config": {
+                "mcp": { "injectIntoAgents": true },
+                "providers": { "claude": { "paseoTools": { "enabled": false } } },
+                "removeProviders": ["codex"]
+            }
+        });
+        let message = known(&request);
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::SetDaemonConfigRequest(_))
+        ));
+        assert_eq!(message.message_type(), "set_daemon_config_request");
+        assert!(message.is_request());
+        assert_eq!(message.request_id(), Some("set-1"));
+        assert_eq!(serde_json::to_value(&message).unwrap(), request);
+        assert!(KnownMessage::TYPES.contains(&"set_daemon_config_request"));
+    }
+
+    #[test]
+    fn set_daemon_config_response_is_modelled_and_carries_the_full_config() {
+        let config = serde_json::json!({
+            "relay": {
+                "enabled": false,
+                "requireProtectedSecurity": false,
+                "endpoint": null,
+                "publicEndpoint": null,
+                "useTls": false,
+                "publicUseTls": false
+            },
+            "mcp": { "enabled": true, "injectIntoAgents": true },
+            "providers": {},
+            "browserTools": { "enabled": false },
+            "metadataGeneration": { "providers": [] },
+            "autoArchiveAfterMerge": false,
+            "enableTerminalAgentHooks": false,
+            "appendSystemPrompt": ""
+        });
+        let response = serde_json::json!({
+            "type": "set_daemon_config_response",
+            "payload": { "requestId": "set-1", "config": config }
+        });
+        let message = known(&response);
+        assert!(matches!(
+            message,
+            SessionMessage::Known(KnownMessage::SetDaemonConfigResponse(_))
+        ));
+        assert_eq!(message.message_type(), "set_daemon_config_response");
+        assert!(!message.is_request());
+        assert_eq!(message.request_id(), None);
+        assert_eq!(serde_json::to_value(&message).unwrap(), response);
+        assert!(KnownMessage::TYPES.contains(&"set_daemon_config_response"));
     }
 
     /// Parses `input`, asserting it is modelled rather than passed through untouched.

@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::DaemonConfigPayload;
+
 /// Wrapper so a status payload can sit inside a `type: "status"` session message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusMessage {
@@ -48,13 +50,15 @@ pub enum StatusPayload {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmptyPayload {}
 
-/// Emitted when a reloadable config value changed.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Emitted when the daemon configuration changed.
+///
+/// It carries the complete effective configuration, not a change summary, so a client can adopt
+/// it without a follow-up read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonConfigChanged {
-    /// The sections that changed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sections: Vec<String>,
+    /// The complete effective configuration.
+    pub config: DaemonConfigPayload,
 }
 
 /// Emitted when one plugin's settings changed.
@@ -180,5 +184,42 @@ impl ServerInfo {
             capabilities: None,
             features: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{KnownMessage, SessionMessage};
+    use serde_json::json;
+
+    #[test]
+    fn daemon_config_changed_carries_the_full_effective_config() {
+        let config_json = json!({
+            "relay": {
+                "enabled": false,
+                "requireProtectedSecurity": false,
+                "endpoint": null,
+                "publicEndpoint": null,
+                "useTls": false,
+                "publicUseTls": false
+            },
+            "mcp": { "enabled": true, "injectIntoAgents": false },
+            "providers": { "claude": { "paseoTools": { "enabled": false } } },
+            "browserTools": { "enabled": false },
+            "metadataGeneration": { "providers": [] },
+            "autoArchiveAfterMerge": false,
+            "enableTerminalAgentHooks": false,
+            "appendSystemPrompt": ""
+        });
+        let config: DaemonConfigPayload = serde_json::from_value(config_json.clone()).unwrap();
+        let message = SessionMessage::Known(KnownMessage::Status(StatusMessage {
+            payload: StatusPayload::DaemonConfigChanged(DaemonConfigChanged { config }),
+        }));
+        let value = serde_json::to_value(&message).unwrap();
+        assert_eq!(value["type"], json!("status"));
+        assert_eq!(value["payload"]["status"], json!("daemon_config_changed"));
+        assert_eq!(value["payload"]["config"], config_json);
+        assert!(value["payload"].get("sections").is_none());
     }
 }

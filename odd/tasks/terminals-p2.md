@@ -154,6 +154,13 @@ S14. Deliberate divergences, filled with evidence as each unit lands (never sile
      4. The directory subscription is stored per socket instead of in the upstream owned-subscription
         registry, because this daemon keys event subscriptions by host id and has no
         `owned-subscriptions` module.
+     5. `serial2` is pinned to `0.2.30` as a resolver constraint. `portable-pty` pulls it only for serial
+        ports, which this daemon never opens; 0.2.31+ uses `windows-sys 0.61` raw-dylib bindings that need
+        `dlltool`, which the GNU toolchain here does not ship (the build failed with
+        "error calling dlltool 'dlltool.exe': program not found"). 0.2.30 uses `winapi 0.3`.
+     6. Every PTY's initial ConPTY `ESC[6n` (and `ESC[c`, `ESC[5n`, OSC 10/11/12) is answered by the daemon
+        as a terminal would, with upstream's exact replies (`terminal.ts:812-851`). Without it every shell
+        blocks on startup; observed as an empty screen and a live child.
 
 S15. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), a new terminal probe against the real
@@ -178,7 +185,7 @@ T2. A per-socket outbound queue, and the Codex history fetch off the socket loop
     `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T3. Terminal manager and the collection RPCs: create, list, close, kill, directory subscription. S5, S6,
-    S7, S12, S13, S14. Route: inline. Status: pending.
+    S7, S12, S13, S14. Route: inline. Status: done (`47a4ffb64`).
     Files: `crates/paseo-daemon/Cargo.toml`, `crates/paseo-daemon/src/terminal/mod.rs`,
     `crates/paseo-daemon/src/terminal/manager.rs`, `crates/paseo-daemon/src/terminal/session.rs`,
     `crates/paseo-daemon/src/lib.rs`, `crates/paseo-daemon/src/state.rs`, `crates/paseo-daemon/src/ws.rs`,
@@ -457,3 +464,19 @@ observed by mutation: with the arm awaiting inline the new test timed out at `co
 `codex_runner` 15 passed (6 consecutive runs), lib 367, clippy 0, fmt clean. `agent.timeline.set_subscription`
 still awaits its cold read once: it populates socket state, so moving it needs a socket-state redesign; it is
 recorded here rather than silently dropped.
+
+L7 (T3 delivered, commit `47a4ffb64`): the daemon owns PTYs. `crates/paseo-daemon/src/terminal` adds
+`TerminalManager` (a registry behind `Mutex<HashMap>` plus a `broadcast` of `TerminalEvent`),
+`Terminal` (writer, master, `vt100` screen, child), `default_shell`, and the `.cmd`/`.bat` `cmd.exe /d /s
+/c` wrap. `ws.rs` answers `list_terminals_request` from the registry, `create_terminal_request` with
+upstream's refusal order and strings, `kill_terminal_request`, and `subscribe_terminals_request` /
+`unsubscribe_terminals_request` as a per-socket directory keyed like upstream
+(`terminal-directory:<workspaceId>::<cwd>`, `terminal-host` when unscoped); a `TerminalEvent::Changed`
+re-emits the whole directory, never one push per output chunk. `close_items` kills for real, and
+`server::run` shuts the PTYs down on stop. Dependencies: `portable-pty 0.9`, `vt100 0.18`, and the
+`serial2 = "=0.2.30"` resolver pin recorded in S14 #5.
+RED observed twice: (a) the first PTY test failed with "no output reached the screen" and a live child,
+which exposed ConPTY's unanswered `ESC[6n`; the emulator now answers the console queries and the same test
+passes; (b) mutation, replacing the list arm with an empty list failed
+`a_created_terminal_is_listed_and_close_items_kills_it` with `left: 0, right: 1`. GREEN: lib 373
+(was 367), `terminals` 8 (was 3), workspace 1027 passed / 0 failed, clippy --workspace 0, fmt clean.

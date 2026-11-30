@@ -299,6 +299,8 @@ async fn serve_messages(
         notices: state.agent_events.subscribe(),
         pushes: state.push_events.subscribe(),
     };
+    // Answers computed off this task come back here, so a slow provider read never stops the loop.
+    let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel::<SessionMessage>();
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut diff_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
@@ -326,6 +328,11 @@ async fn serve_messages(
                 // Claude Code appends to the transcript from outside this daemon.
                 let updates = timeline_updates(&state, &mut subscriptions).await;
                 if !send_all(socket, updates).await {
+                    break;
+                }
+            }
+            Some(reply) = deferred_rx.recv() => {
+                if !send(socket, &reply.into()).await {
                     break;
                 }
             }
@@ -364,27 +371,17 @@ async fn serve_messages(
                 awaiting_pong = false;
                 misses = 0;
 
-                match message {
-                    Message::Text(text) => {
-                        if !handle_text(
-                            socket,
-                            &state,
-                            &subscription_id,
-                            &mut subscriptions,
-                            text.as_str(),
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
-                    Message::Binary(bytes) => {
-                        if !handle_binary(socket, &mut subscriptions, &bytes).await {
-                            break;
-                        }
-                    }
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    Message::Close(_) => break,
+                if !handle_incoming(
+                    socket,
+                    &state,
+                    &subscription_id,
+                    &mut subscriptions,
+                    &deferred_tx,
+                    message,
+                )
+                .await
+                {
+                    break;
                 }
             }
         }
@@ -711,7 +708,16 @@ async fn stream_updates(
             .find(|agent| &agent.id == id)
             .cloned();
         let Some(agent) = agent else { continue };
-        let snapshot = read_snapshot(state, &agent).await;
+        let snapshot = if agent.provider == crate::providers::CODEX {
+            // The poll must not wait for the app-server: a cold cache skips this tick, and the
+            // client's own fetch populates it.
+            let Some(snapshot) = crate::codex::history::cached_snapshot(state, id) else {
+                continue;
+            };
+            snapshot
+        } else {
+            read_snapshot(state, &agent).await
+        };
 
         if snapshot.epoch != position.epoch {
             messages.push(SessionMessage::Known(KnownMessage::TimelineReplacement(
@@ -754,12 +760,69 @@ async fn stream_updates(
     messages
 }
 
+/// Answers a timeline fetch, or hands it to a task when the provider read can be slow.
+///
+/// A Codex read may wait for the app-server, so it runs off the socket's task and answers through
+/// the deferred queue; any other provider reads on the socket task, as it always did.
+async fn fetch_timeline(
+    state: &Arc<DaemonState>,
+    request: &FetchAgentTimelineRequest,
+    notifications: bool,
+    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+) -> Option<SessionMessage> {
+    let is_codex = {
+        let agents = state.agents.read().await;
+        agents
+            .iter()
+            .any(|agent| agent.id == request.agent_id && agent.provider == crate::providers::CODEX)
+    };
+    if !is_codex {
+        return Some(timeline_response(state, request, notifications).await);
+    }
+    let state = Arc::clone(state);
+    let request = request.clone();
+    let deferred = deferred.clone();
+    tokio::spawn(async move {
+        let answer = timeline_response(&state, &request, notifications).await;
+        let _ = deferred.send(answer);
+    });
+    None
+}
+
+/// Applies one inbound frame of an accepted socket. `false` when the socket can no longer be written.
+async fn handle_incoming(
+    socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
+    subscription_id: &str,
+    subscriptions: &mut SocketState,
+    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+    message: Message,
+) -> bool {
+    match message {
+        Message::Text(text) => {
+            handle_text(
+                socket,
+                state,
+                subscription_id,
+                subscriptions,
+                deferred,
+                text.as_str(),
+            )
+            .await
+        }
+        Message::Binary(bytes) => handle_binary(socket, subscriptions, &bytes).await,
+        Message::Ping(_) | Message::Pong(_) => true,
+        Message::Close(_) => false,
+    }
+}
+
 /// Handles one text frame. Returns `false` when the socket can no longer be written.
 async fn handle_text(
     socket: &mut WebSocket,
     state: &Arc<DaemonState>,
     subscription_id: &str,
     subscriptions: &mut SocketState,
+    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
     text: &str,
 ) -> bool {
     let frame = match InboundFrame::from_json(text) {
@@ -816,11 +879,18 @@ async fn handle_text(
                 }
                 _ => {}
             }
-            let answered =
-                match dispatch(state, &frame.message, &request_subscription, subscriptions).await {
-                    Some(response) => send(socket, &response.into()).await,
-                    None => true,
-                };
+            let answered = match dispatch(
+                state,
+                &frame.message,
+                &request_subscription,
+                subscriptions,
+                deferred,
+            )
+            .await
+            {
+                Some(response) => send(socket, &response.into()).await,
+                None => true,
+            };
             answered
                 && send_all(socket, std::mem::take(&mut subscriptions.notices)).await
                 && send_binary_all(socket, std::mem::take(&mut subscriptions.outbox)).await
@@ -878,6 +948,7 @@ async fn dispatch(
     message: &SessionMessage,
     subscription_id: &str,
     subscriptions: &mut SocketState,
+    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
@@ -948,7 +1019,7 @@ async fn dispatch(
             ))
         }
         SessionMessage::Known(KnownMessage::FetchAgentTimelineRequest(request)) => {
-            Some(timeline_response(state, request, subscriptions.notifications).await)
+            fetch_timeline(state, request, subscriptions.notifications, deferred).await
         }
         SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
             Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
@@ -2345,7 +2416,8 @@ mod tests {
     /// Answers one request the way a socket's dispatch does.
     async fn answer(state: &Arc<DaemonState>, message: SessionMessage) -> Value {
         let mut subscriptions = SocketState::default();
-        let answer = dispatch(state, &message, "sub-test", &mut subscriptions)
+        let (deferred, _deferred_rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = dispatch(state, &message, "sub-test", &mut subscriptions, &deferred)
             .await
             .expect("every request in these tests is answered");
         serde_json::to_value(&answer).expect("a serializable answer")

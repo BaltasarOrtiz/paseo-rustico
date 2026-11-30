@@ -147,6 +147,27 @@ fn history_items(thread_id: &str) -> Vec<Value> {
     all[..2].to_vec()
 }
 
+/// Blocks the read until a test releases it, so a slow provider read is observable.
+///
+/// `FAKE_CODEX_HOLD_HISTORY` names a directory. The fake holds the read only once the test writes
+/// `arm` there, then writes `started` and waits for `release`. The variable is read when the process
+/// starts, so a test sets it before the child is launched and arms it later.
+fn hold_if_asked() {
+    let Ok(dir) = std::env::var("FAKE_CODEX_HOLD_HISTORY") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if !dir.join("arm").exists() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("started"), b"1");
+    let release = dir.join("release");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !release.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Serves a legacy thread whole, or only its mode, the way the app-server does.
 fn handle_thread_read(request: &Value) {
     let params = params_of(request);
@@ -156,6 +177,7 @@ fn handle_thread_read(request: &Value) {
         .and_then(Value::as_str)
         .unwrap_or(THREAD_ID);
     if params.get("includeTurns").and_then(Value::as_bool) == Some(true) {
+        hold_if_asked();
         respond(
             request,
             &json!({ "thread": { "turns": [{

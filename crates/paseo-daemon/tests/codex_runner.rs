@@ -73,6 +73,7 @@ async fn start_with_history(config: DaemonConfig, history: Option<&str>) -> Fixt
         None => std::env::remove_var("FAKE_CODEX_HISTORY_MODE"),
     }
     std::env::remove_var("FAKE_CODEX_EMPTY_FORK");
+    std::env::remove_var("FAKE_CODEX_HOLD_HISTORY");
     let capture = std::env::temp_dir().join(format!(
         "paseo-codex-capture-{}.jsonl",
         uuid::Uuid::new_v4()
@@ -830,4 +831,103 @@ async fn rewinding_to_the_first_message_replaces_the_timeline_with_an_empty_one(
     // The empty reading is cached: a second fetch must not mint another epoch.
     let again = fetch_timeline(&mut ws, &agent_id).await;
     assert_eq!(again["epoch"], after["epoch"]);
+}
+
+/// The socket must keep answering while a provider history read is in flight.
+///
+/// The fake holds the legacy thread body until the test writes `release`, so the only way the status
+/// request is answered first is that the read runs off the socket's own task.
+#[tokio::test]
+async fn a_slow_history_read_does_not_hold_the_socket() {
+    let fixture = start(DaemonConfig::default()).await;
+    let gate = std::env::temp_dir().join(format!("paseo-hold-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&gate).expect("create the hold directory");
+    // The fake reads this when it starts, so it must be set before the child is launched.
+    std::env::set_var("FAKE_CODEX_HOLD_HISTORY", &gate);
+
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    // Arm the hold only now, so the subscription's own read went through untouched.
+    fs::write(gate.join("arm"), b"1").expect("arm the hold");
+
+    ws.send(json!({ "type": "session", "message": {
+        "type": "fetch_agent_timeline_request",
+        "requestId": "timeline-slow",
+        "agentId": agent_id,
+    }}))
+    .await;
+    // Polling the socket flushes the frame. Other pushes may arrive; the fetch must not.
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while let Some(frame) = ws.try_next_json(Duration::from_millis(50)).await {
+        assert_ne!(
+            frame["message"]["type"].as_str(),
+            Some("fetch_agent_timeline_response"),
+            "the held fetch answered anyway: {frame}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "still receiving frames after the flush"
+        );
+    }
+    wait_for_hold(&gate);
+
+    ws.send(json!({ "type": "session", "message": {
+        "type": "daemon.get_status.request",
+        "requestId": "status-during-fetch"
+    }}))
+    .await;
+
+    let mut answered = false;
+    for _ in 0..30 {
+        let frame = ws.next_json().await;
+        match frame["message"]["type"].as_str() {
+            Some("daemon.get_status.response") => {
+                assert_eq!(
+                    frame["message"]["payload"]["requestId"],
+                    "status-during-fetch"
+                );
+                answered = true;
+                break;
+            }
+            Some("fetch_agent_timeline_response") => {
+                panic!("the socket answered the held fetch first: {frame}")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        answered,
+        "the socket never answered while the provider read was held"
+    );
+
+    fs::write(gate.join("release"), b"1").expect("release the read");
+    let mut timeline = None;
+    for _ in 0..30 {
+        let frame = ws.next_json().await;
+        if frame["message"]["type"] == "fetch_agent_timeline_response" {
+            timeline = Some(frame);
+            break;
+        }
+    }
+    let timeline = timeline.expect("the held fetch answers after the release");
+    assert_eq!(timeline["message"]["payload"]["requestId"], "timeline-slow");
+    std::env::remove_var("FAKE_CODEX_HOLD_HISTORY");
+    let _ = fs::remove_dir_all(&gate);
+}
+
+/// Waits until the fake says it entered the held read.
+fn wait_for_hold(gate: &std::path::Path) {
+    let started = gate.join("started");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the fake never started the held read"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

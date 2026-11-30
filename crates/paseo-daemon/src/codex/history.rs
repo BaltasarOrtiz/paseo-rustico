@@ -46,6 +46,20 @@ pub(crate) struct HistoryItem {
 /// A cached reading is served until the agent runs another turn or rewinds. Agents with no
 /// thread, a missing binary or a failed read get an empty timeline (or the last reading they had),
 /// never an error: the agent still opens.
+/// The reading this daemon already holds for one agent, without touching the child.
+///
+/// A socket's poll must never wait for a provider read: a cold cache answers `None` and the caller
+/// skips that tick, while the next `fetch_agent_timeline_request` populates the cache.
+#[must_use]
+pub fn cached_snapshot(state: &DaemonState, agent_id: &str) -> Option<Arc<TimelineSnapshot>> {
+    state
+        .codex_timelines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(agent_id)
+        .map(|cached| Arc::clone(&cached.snapshot))
+}
+
 pub async fn snapshot_for(state: &Arc<DaemonState>, agent: &StoredAgent) -> Arc<TimelineSnapshot> {
     let previous = state
         .codex_timelines

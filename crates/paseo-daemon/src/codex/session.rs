@@ -795,8 +795,6 @@ async fn event_loop(
         usage: None,
     };
     let mut pending: VecDeque<CodexNotification> = VecDeque::new();
-    let close = transport.closed();
-    tokio::pin!(close);
     loop {
         // A cancel the child answered as already idle is believed only once nothing it wrote is
         // still waiting.
@@ -816,7 +814,10 @@ async fn event_loop(
                     None
                 }
                 note = events.recv() => note,
-                reason = &mut close => match events.try_recv() {
+                // A fresh future every step: once the client is closed it answers immediately, so
+                // a spent close is never polled twice, and what the child already wrote is read
+                // first.
+                reason = transport.closed() => match events.try_recv() {
                     // Everything the child wrote before it went away still belongs to this turn.
                     Ok(note) => Some(note),
                     Err(_) => return TurnResult::Failed(exit_message(&reason)),
@@ -2640,6 +2641,43 @@ mod tests {
                 .is_none(),
             "the closed session must not stay registered"
         );
+    }
+
+    #[tokio::test]
+    async fn a_notification_queued_when_the_child_exits_still_reaches_the_turn() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage": {
+                    "last": { "inputTokens": 10, "outputTokens": 5, "total_tokens": 15 },
+                }
+            }),
+        );
+        // The child goes away with that notification already written to its stdout.
+        server.close_stdout().await;
+        match next_event(&mut notices).await {
+            AgentStreamEvent::UsageUpdated { usage, .. } => {
+                assert_eq!(usage.input_tokens, Some(10));
+            }
+            other => panic!("expected the queued usage, got {other:?}"),
+        }
+        match handle.await.unwrap() {
+            TurnResult::Failed(message) => assert!(message.contains("exited"), "{message}"),
+            other => panic!("expected the exit failure, got {other:?}"),
+        }
     }
 
     #[tokio::test]

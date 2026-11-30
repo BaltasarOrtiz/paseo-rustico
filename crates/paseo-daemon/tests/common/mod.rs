@@ -20,7 +20,9 @@ pub struct Harness {
     pub addr: String,
     pub home: PaseoHome,
     pub server_id: String,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// Whether stopping this harness also deletes the home it ran on.
+    remove_home_on_drop: bool,
 }
 
 impl Harness {
@@ -115,11 +117,30 @@ impl Harness {
                     addr: record.listen,
                     home,
                     server_id: record.server_id,
-                    task,
+                    task: Some(task),
+                    remove_home_on_drop: true,
                 };
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    /// Stops this daemon and starts a fresh process on the same home.
+    ///
+    /// The new process reads `config.json` off disk the way the CLI does, so a test can prove what
+    /// a real restart sees instead of reading the memory the stopped process left behind.
+    pub async fn restart(mut self) -> Self {
+        let task = self
+            .task
+            .take()
+            .expect("a harness holds its task until it restarts");
+        task.abort();
+        // Waiting for the aborted task is what frees the listener and settles the pid record.
+        let _ = task.await;
+        let _ = PidRecord::remove(&self.home.pid_path());
+        let config = DaemonConfig::load(&self.home.config_path()).unwrap_or_default();
+        self.remove_home_on_drop = false;
+        Self::start_configured(self.home.clone(), None, None, None, config).await
     }
 
     pub async fn connect(&self) -> Ws {
@@ -133,8 +154,12 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        self.task.abort();
-        let _ = std::fs::remove_dir_all(self.home.root());
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if self.remove_home_on_drop {
+            let _ = std::fs::remove_dir_all(self.home.root());
+        }
     }
 }
 
@@ -163,6 +188,29 @@ impl Ws {
                 Message::Text(text) => return serde_json::from_str(&text).expect("json frame"),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    /// The next JSON frame if one arrives within `wait`, or `None` when the socket stays quiet.
+    ///
+    /// This is how a test proves a push did *not* happen: a closed socket still fails loudly.
+    pub async fn try_next_json(&mut self, wait: Duration) -> Option<Value> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(left, self.socket.next()).await {
+                Err(_elapsed) => return None,
+                Ok(None) => panic!("the socket closed while waiting for a frame"),
+                Ok(Some(Err(error))) => panic!("frame error: {error}"),
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    return Some(serde_json::from_str(&text).expect("json frame"));
+                }
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                Ok(Some(Ok(other))) => panic!("unexpected frame: {other:?}"),
             }
         }
     }

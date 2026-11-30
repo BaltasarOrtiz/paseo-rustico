@@ -5,6 +5,8 @@
 //! real provider, no network beyond the loopback listener this file binds, and only `fake-claude`
 //! where a `create_agent` caller-default check spawns a turn.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1191,4 +1193,82 @@ async fn create_agent_without_workspace_defaults_to_caller_workspace_over_http()
         true,
         "caller-less create_agent without workspaceId must refuse"
     );
+}
+
+/// Opens a protocol socket on the same listener the MCP route answers on.
+async fn connect_ws(daemon: &Daemon) -> common::Ws {
+    let addr = daemon.base.trim_start_matches("http://");
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("ws connect");
+    let mut ws = common::Ws { socket };
+    common::handshake(&mut ws).await;
+    ws
+}
+
+/// Sends one live `set_daemon_config_request` and returns its answer.
+///
+/// The socket is also pushed the change announcement, which is not an answer to anything.
+async fn patch_config(ws: &mut common::Ws, config: Value) -> Value {
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "set_daemon_config_request",
+            "requestId": "cfg-live",
+            "config": config
+        }
+    }))
+    .await;
+    loop {
+        let message = ws.next_json().await["message"].clone();
+        let kind = message["type"].as_str().unwrap_or_default().to_string();
+        if kind.ends_with("_response") || kind == "rpc_error" {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_patch_refilters_the_agent_catalog_without_a_restart() {
+    let daemon = start(true).await;
+    seed(&daemon).await;
+    let path = format!("/mcp/agents?callerAgentId={AGENT_ID}");
+
+    let before = listed_tool_names(&daemon, &path).await;
+    assert_eq!(before.len(), CATALOG.len(), "{before:?}");
+    assert!(before.iter().any(|name| name == "list_workspaces"));
+
+    let mut ws = connect_ws(&daemon).await;
+    let answer = patch_config(
+        &mut ws,
+        json!({"providers": {"claude": {"paseoTools": {"disabledTools": ["list_workspaces"]}}}}),
+    )
+    .await;
+    assert_eq!(answer["type"], "set_daemon_config_response", "{answer}");
+    assert_eq!(
+        answer["payload"]["config"]["providers"]["claude"]["paseoTools"]["disabledTools"],
+        json!(["list_workspaces"])
+    );
+
+    // The very next request sees the new policy: no restart, no reconnect, no cache.
+    let after = listed_tool_names(&daemon, &path).await;
+    assert_eq!(after.len(), CATALOG.len() - 1, "{after:?}");
+    assert!(
+        !after.iter().any(|name| name == "list_workspaces"),
+        "{after:?}"
+    );
+
+    let call = rpc(&daemon, &path, &call_frame("list_workspaces", &json!({}))).await;
+    assert_eq!(call.status, 200);
+    let body = call.json();
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert!(body.get("result").is_none(), "{body}");
+    assert!(
+        body.get("isError").is_none(),
+        "a hidden tool is invalid params, never an isError result: {body}"
+    );
+
+    let toplevel = listed_tool_names(&daemon, "/mcp/agents").await;
+    assert_eq!(toplevel.len(), CATALOG.len(), "{toplevel:?}");
+    assert!(toplevel.iter().any(|name| name == "list_workspaces"));
 }

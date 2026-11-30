@@ -213,16 +213,21 @@ async fn wait_for_injected_file(claude: &Path, agent_id: &str) -> PathBuf {
 
 /// Sends `message` and returns the next answer.
 ///
-/// The attention announcements the daemon pushes to every socket while a turn runs are skipped: an
-/// event is not an answer to anything.
+/// The announcements the daemon pushes to every socket are skipped: an event is not an answer to
+/// anything. Those are the attention announcements a turn raises and the daemon-config change a
+/// live patch announces.
 async fn ask(ws: &mut Ws, message: Value) -> Value {
     ws.send(json!({ "type": "session", "message": message }))
         .await;
     loop {
         let answer = ws.next_json().await["message"].clone();
-        if answer["type"] != "agent_attention_required" {
-            return answer;
+        if answer["type"] == "agent_attention_required" {
+            continue;
         }
+        if answer["type"] == "status" && answer["payload"]["status"] == "daemon_config_changed" {
+            continue;
+        }
+        return answer;
     }
 }
 
@@ -986,5 +991,68 @@ async fn disabled_provider_paseo_tools_skips_mcp_injection() {
     assert!(
         !fixture.claude.join("paseo").exists(),
         "no per-turn MCP directory may be created when provider paseoTools.enabled is false"
+    );
+}
+
+/// Sends one live `set_daemon_config_request` and returns its answer.
+///
+/// The socket is also pushed the change announcement, which is not an answer to anything.
+async fn patch_config(ws: &mut Ws, config: Value) -> Value {
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "set_daemon_config_request",
+            "requestId": "cfg-live",
+            "config": config
+        }
+    }))
+    .await;
+    loop {
+        let message = ws.next_json().await["message"].clone();
+        let kind = message["type"].as_str().unwrap_or_default().to_string();
+        if kind.ends_with("_response") || kind == "rpc_error" {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_patch_stops_mcp_injection_on_the_next_turn() {
+    let fixture = start_configured(mcp_config(true, true)).await;
+    let mut ws = connect(&fixture).await;
+
+    let agent =
+        created_agent(&create(&mut ws, &fixture, &json!({ "initialPrompt": "!args" })).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+    wait_for_status(&mut ws, &id, "idle").await;
+
+    let first = assistant_texts(&mut ws, &id).await;
+    let first_args = first.first().expect("the fake echoes its arguments");
+    assert!(
+        first_args.contains("--mcp-config"),
+        "the first turn was handed the server: {first_args}"
+    );
+
+    let reply = patch_config(
+        &mut ws,
+        json!({ "providers": { "claude": { "paseoTools": { "enabled": false } } } }),
+    )
+    .await;
+    assert_eq!(reply["type"], "set_daemon_config_response", "{reply}");
+    assert_eq!(
+        reply["payload"]["config"]["providers"]["claude"]["paseoTools"]["enabled"],
+        json!(false)
+    );
+
+    let accepted = send(&mut ws, &id, "!args", &json!({})).await;
+    assert_eq!(accepted["accepted"], true, "payload = {accepted}");
+    wait_for_status(&mut ws, &id, "idle").await;
+
+    let texts = assistant_texts(&mut ws, &id).await;
+    assert_eq!(texts.len(), 2, "one exchange per turn: {texts:?}");
+    let second_args = &texts[1];
+    assert!(
+        !second_args.contains("--mcp-config"),
+        "the turn after the patch must not be handed the server: {second_args}"
     );
 }

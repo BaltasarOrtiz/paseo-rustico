@@ -1033,3 +1033,64 @@ async fn archiving_a_workspace_ends_its_terminal_stream() {
     assert!(answered, "the archive is answered");
     assert!(exited, "the attached stream learns the terminal ended");
 }
+
+#[tokio::test]
+async fn a_terminal_in_a_subdirectory_belongs_to_the_workspace_that_contains_it() {
+    let cwd = workspace_dir();
+    let nested = cwd.join("nested").join("deeper");
+    std::fs::create_dir_all(&nested).expect("create the nested directory");
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&nested), json!({}), "c-1").await;
+    assert_eq!(payload["error"], Value::Null, "payload = {payload}");
+    assert_eq!(payload["terminal"]["workspaceId"], "wks_checkout");
+    assert_eq!(payload["terminal"]["cwd"], forwarded(&nested));
+}
+
+#[tokio::test]
+async fn capture_answers_the_same_plain_lines_for_both_strip_ansi_values() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+    let terminal_id = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await["terminal"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    type_into(&mut ws, &terminal_id, "echo strip-marker\r").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = capture(&mut ws, &terminal_id, json!({})).await;
+    while !ready["lines"].as_array().is_some_and(|lines| {
+        lines.iter().any(|line| {
+            line.as_str()
+                .is_some_and(|text| text.contains("strip-marker"))
+        })
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "capture never saw the output: {ready}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        ready = capture(&mut ws, &terminal_id, json!({})).await;
+    }
+
+    let plain = capture(&mut ws, &terminal_id, json!({ "stripAnsi": true })).await;
+    let raw = capture(&mut ws, &terminal_id, json!({ "stripAnsi": false })).await;
+    assert_eq!(
+        plain["lines"], raw["lines"],
+        "the flag has no effect on a plain screen"
+    );
+    assert!(plain["lines"].as_array().is_some_and(|lines| {
+        lines.iter().any(|line| {
+            line.as_str()
+                .is_some_and(|text| text.contains("strip-marker"))
+        })
+    }));
+}

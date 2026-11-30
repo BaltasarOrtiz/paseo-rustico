@@ -335,6 +335,10 @@ impl Terminal {
 
     /// Lines of the screen, resolved the way upstream resolves them
     /// (`terminal-capture.ts:15-59`).
+    ///
+    /// `stripAnsi` has no effect here on purpose: the screen's text is already plain, exactly like
+    /// upstream's buffer, which reads the plain cells and only then applies the flag
+    /// (`terminal-capture.ts:56-57`).
     #[must_use]
     pub fn capture_lines(&self, start: Option<i64>, end: Option<i64>) -> (Vec<String>, u64) {
         let screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);

@@ -357,10 +357,37 @@ fn remove_script(script: Option<&Path>) {
     }
 }
 
-/// Whether the candidate path is the root or lives under it, by path components.
+/// Whether the candidate path is the root or lives under it, component by component.
+///
+/// Windows paths are not case-sensitive, so their components are compared without case. This is a
+/// deliberate divergence from upstream, which compares resolved strings as they are
+/// (`packages/server/src/server/resolve-workspace-id-for-path.ts:22-45`).
 #[must_use]
 pub fn is_within(root: &str, candidate: &str) -> bool {
-    Path::new(candidate).starts_with(Path::new(root))
+    let root = components(root);
+    let candidate = components(candidate);
+    root.len() <= candidate.len()
+        && root
+            .iter()
+            .zip(&candidate)
+            .all(|(left, right)| same_component(left, right))
+}
+
+/// The components of a path, as text.
+fn components(path: &str) -> Vec<String> {
+    Path::new(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Whether two path components name the same thing.
+fn same_component(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +413,20 @@ mod tests {
                 "/bin/sh".to_string(),
                 vec!["-c".to_string(), format!("echo {text}")],
             )
+        }
+    }
+
+    #[test]
+    fn containment_compares_components_and_folds_case_on_windows() {
+        assert!(is_within("H:/Work", "H:/Work"));
+        assert!(is_within("H:/Work", "H:/Work/sub/dir"));
+        assert!(!is_within("H:/Work", "H:/Workshop"));
+        assert!(!is_within("H:/Work/sub", "H:/Work"));
+        if cfg!(windows) {
+            assert!(
+                is_within("H:/Work", "h:/work/sub"),
+                "Windows paths compare without case"
+            );
         }
     }
 

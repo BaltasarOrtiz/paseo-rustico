@@ -108,9 +108,7 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
     if let Some(thread_id) = thread_id {
         // Best effort: a failed native archive must not fail the archive the caller asked for
         // (`agent-manager.ts:6815-6837`).
-        if let Err(error) =
-            crate::codex::session::update_thread_archive(state, &thread_id, true).await
-        {
+        if let Err(error) = crate::codex::session::archive_thread(state, &thread_id).await {
             tracing::warn!(%error, %agent_id, "codex thread archive failed");
         }
     }

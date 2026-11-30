@@ -1,8 +1,7 @@
 //! `close_items_request`: archive agents and close terminals in one call.
 //!
 //! Every entry answers on its own: an unknown agent is left out of the payload instead of failing
-//! the whole request, and a terminal always reports `success: false` because this daemon owns no
-//! PTY.
+//! the whole request, and a terminal reports whether the PTY it names was tracked and killed.
 
 mod common;
 
@@ -121,7 +120,7 @@ fn assert_attention_cleared(record: &Value) {
 }
 
 #[tokio::test]
-async fn one_live_agent_and_one_terminal_are_closed() {
+async fn a_live_agent_is_closed_and_an_untracked_terminal_reports_false() {
     let agent = stored("agt_live", true, None);
     let state = state_with(std::slice::from_ref(&agent)).await;
     let request = close_request(&["agt_live"], &["term_1"], "close-1");

@@ -372,14 +372,39 @@ async fn resolve_terminal_workspace(
             .map(|workspace| workspace.workspace_id.clone())
             .ok_or_else(|| format!("Workspace {id} is not active or does not exist"));
     }
-    workspaces
+    // An exact match wins; otherwise the longest active workspace whose directory contains the
+    // requested one, skipping the user's home, as upstream resolves a path
+    // (`packages/server/src/server/resolve-workspace-id-for-path.ts:17-60`).
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+    for workspace in workspaces
         .iter()
-        .find(|workspace| {
-            workspace.archived_at.is_none()
-                && crate::terminal::is_within(&workspace.cwd, cwd)
-                && crate::terminal::is_within(cwd, &workspace.cwd)
-        })
-        .map(|workspace| workspace.workspace_id.clone())
+        .filter(|workspace| workspace.archived_at.is_none())
+    {
+        if crate::terminal::is_within(&workspace.cwd, cwd)
+            && crate::terminal::is_within(cwd, &workspace.cwd)
+        {
+            return Ok(workspace.workspace_id.clone());
+        }
+    }
+    let mut best: Option<&paseo_model::workspace::Workspace> = None;
+    for workspace in workspaces
+        .iter()
+        .filter(|workspace| workspace.archived_at.is_none())
+    {
+        let is_home = home.as_deref().is_some_and(|home| {
+            crate::terminal::is_within(home, &workspace.cwd)
+                && crate::terminal::is_within(&workspace.cwd, home)
+        });
+        if is_home || !crate::terminal::is_within(&workspace.cwd, cwd) {
+            continue;
+        }
+        if best.is_none_or(|best| workspace.cwd.len() > best.cwd.len()) {
+            best = Some(workspace);
+        }
+    }
+    best.map(|workspace| workspace.workspace_id.clone())
         .ok_or_else(|| "workspaceId is required".to_string())
 }
 
@@ -2232,27 +2257,30 @@ async fn timeline_response(
                     .is_some_and(|cursor| cursor.seq + 1 < projection.min_seq);
             let reset = stale_cursor || gap;
 
-            let mut page = projection.page(&PageRequest {
-                // A reset serves the newest page, whatever was asked for.
-                direction: if reset {
-                    TimelineDirection::Tail
-                } else {
-                    direction
+            let mut page = visible_page(
+                projection,
+                &PageRequest {
+                    // A reset serves the newest page, whatever was asked for.
+                    direction: if reset {
+                        TimelineDirection::Tail
+                    } else {
+                        direction
+                    },
+                    cursor_seq: request
+                        .cursor
+                        .as_ref()
+                        .filter(|_| !reset)
+                        .map(|cursor| cursor.seq),
+                    limit: request.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT),
+                    whole_turns: request.whole_turns == Some(true),
                 },
-                cursor_seq: request
-                    .cursor
-                    .as_ref()
-                    .filter(|_| !reset)
-                    .map(|cursor| cursor.seq),
-                limit: request.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT),
-                whole_turns: request.whole_turns == Some(true),
-            });
+                notifications,
+            );
             crate::history::projection::with_client_message_ids(
                 projection,
                 &mut page,
                 &sent_messages(state, &agent.id),
             );
-            retain_visible(&mut page.entries, notifications);
             let cursor_at = |seq: Option<u64>| {
                 seq.map(|seq| TimelineCursor {
                     epoch: epoch.clone(),
@@ -2289,6 +2317,20 @@ async fn timeline_response(
     SessionMessage::Known(KnownMessage::FetchAgentTimelineResponse(Box::new(
         FetchAgentTimelineResponse { payload },
     )))
+}
+
+/// The page a socket receives, with the rows it cannot show dropped before paging.
+///
+/// Filtering after the page is built leaves a page of only hidden rows empty while its cursors point
+/// past the rows the client should have seen (P4.3 advisory #27).
+fn visible_page(
+    projection: &crate::history::projection::Projection,
+    request: &PageRequest,
+    notifications: bool,
+) -> crate::history::projection::Page {
+    let mut visible = projection.clone();
+    retain_visible(&mut visible.entries, notifications);
+    visible.page(request)
 }
 
 /// Drops the rows a socket did not say it understands.
@@ -2948,10 +2990,12 @@ async fn diff_updates(
 mod tests {
     use super::{
         config_payload, constant_time_eq, derive_workspace_status, dispatch, pushed_to,
-        retain_visible, SocketState,
+        retain_visible, visible_page, SocketState,
     };
 
-    use paseo_proto::timeline::{TimelineEntry, TimelineItem};
+    use paseo_proto::timeline::{TimelineDirection, TimelineEntry, TimelineItem};
+
+    use crate::history::projection::{PageRequest, Projection};
 
     use std::sync::Arc;
 
@@ -3302,6 +3346,57 @@ mod tests {
             1,
             "a legacy socket hears everything"
         );
+    }
+
+    fn timeline_entry(item: TimelineItem) -> TimelineEntry {
+        TimelineEntry {
+            provider: "codex".to_string(),
+            item,
+            timestamp: "2026-01-02T03:04:05Z".to_string(),
+            seq_start: 1,
+            seq_end: 1,
+            source_seq_ranges: Vec::new(),
+            collapsed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_hidden_row_is_dropped_before_paging_so_the_page_stays_full() {
+        let visible = timeline_entry(TimelineItem::AssistantMessage {
+            text: "one".to_string(),
+            message_id: None,
+        });
+        let mut hidden = timeline_entry(TimelineItem::Notification {
+            level: "warning".to_string(),
+            message: "careful".to_string(),
+        });
+        hidden.seq_start = 2;
+        hidden.seq_end = 2;
+        let projection = Projection {
+            entries: vec![visible, hidden],
+            min_seq: 1,
+            max_seq: 2,
+            next_seq: 3,
+        };
+        let request = PageRequest {
+            direction: TimelineDirection::Tail,
+            cursor_seq: None,
+            limit: 1,
+            whole_turns: false,
+        };
+
+        let page = visible_page(&projection, &request, false);
+        assert_eq!(page.entries.len(), 1, "the page is not left empty");
+        assert!(matches!(
+            page.entries[0].item,
+            TimelineItem::AssistantMessage { .. }
+        ));
+
+        let capable = visible_page(&projection, &request, true);
+        assert!(matches!(
+            capable.entries[0].item,
+            TimelineItem::Notification { .. }
+        ));
     }
 
     #[test]

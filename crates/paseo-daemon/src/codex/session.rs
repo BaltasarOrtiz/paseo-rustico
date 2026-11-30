@@ -328,17 +328,15 @@ pub fn disconnect(state: &DaemonState, agent_id: &str) {
     }
 }
 
-/// Archives or restores a thread on a throwaway app-server, the way upstream does
+/// Archives a thread on a throwaway app-server, the way upstream does
 /// (`codex-app-server-agent.ts:8552-8587`).
 ///
+/// There is no restore branch: this daemon has no archive undo, and an unexercised one would only
+/// be dead code (P4.3 advisory #23).
+///
 /// # Errors
-/// Fails when the executable is missing or the child refuses the call. Restoring a thread with no
-/// archived rollout is not an error: it is already where the caller wants it.
-pub async fn update_thread_archive(
-    state: &Arc<DaemonState>,
-    thread_id: &str,
-    archived: bool,
-) -> Result<(), SessionError> {
+/// Fails when the executable is missing or the child refuses the call.
+pub async fn archive_thread(state: &Arc<DaemonState>, thread_id: &str) -> Result<(), SessionError> {
     let binary = crate::providers::find_codex(state.codex_binary.as_deref())
         .ok_or(SessionError::MissingBinary)?;
     let (connection, _events) = spawn_app_server(
@@ -354,27 +352,19 @@ pub async fn update_thread_archive(
             .handshake()
             .await
             .map_err(|error| SessionError::Handshake(error.to_string()))?;
-        let method = if archived {
-            "thread/archive"
-        } else {
-            "thread/unarchive"
-        };
         transport
-            .request_with_timeout(method, json!({ "threadId": thread_id }), ARCHIVE_TIMEOUT)
+            .request_with_timeout(
+                "thread/archive",
+                json!({ "threadId": thread_id }),
+                ARCHIVE_TIMEOUT,
+            )
             .await
             .map(|_| ())
             .map_err(|error| SessionError::Request(error.to_string()))
     }
     .await;
     connection.close().await;
-    match call {
-        Err(SessionError::Request(message))
-            if !archived && message.contains("no archived rollout found") =>
-        {
-            Ok(())
-        }
-        other => other,
-    }
+    call
 }
 
 /// Returns the agent's live child, starting one when there is none.

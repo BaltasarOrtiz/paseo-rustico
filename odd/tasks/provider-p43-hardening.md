@@ -106,6 +106,11 @@ S11. Tests, RED-first: each race gets a deterministic unit test that pins the in
     `agent.rewind.response` round trip plus the proto catalog). Every test asserts the observable effects
     (emitted messages, persisted record, returned value), not just a branch. Both probes
     (`parity-probe-p42-parity.mjs` 14/14 and `parity-probe-p41-codex.mjs` 17/17) still pass.
+    Exception, observed: race 9d has no reproducible interleaving. The events channel is fed only by the
+    transport read loop, which pushes every notification before it terminates the transport, so at the
+    select the queued note always wins over the close. The pre-fix shape was probed with
+    `a_notification_queued_when_the_child_exits_still_reaches_the_turn` and passed, so no RED exists; the
+    guard removes the impossible re-poll by construction and the test pins the drain contract.
 
 S12. Deliberate divergences, filled with evidence as each unit lands (never silently):
      1. <none yet>
@@ -120,14 +125,14 @@ S14. Delivery: the parent owns git; one conventional commit per unit with explic
 
 ## Tasks
 
-T1. Race 9b: a queued completion survives a cancel. S1, S2, S10, S11. Route: inline. Status: pending.
+T1. Race 9b: a queued completion survives a cancel. S1, S2, S10, S11. Route: inline. Status: done (`fada0b71e`).
     Files: `crates/paseo-daemon/src/codex/session.rs`.
 
 T2. Race 9c: a cancel during `turn/start` settles canceled with no orphan turn. S1, S3, S10, S11. Route: inline.
-    Status: pending. Files: `crates/paseo-daemon/src/codex/session.rs`.
+    Status: done (`d93e69854`). Files: `crates/paseo-daemon/src/codex/session.rs`.
 
 T3. Race 9d: the pinned close future is not polled after completion. S1, S4, S10, S11. Route: inline.
-    Status: pending. Files: `crates/paseo-daemon/src/codex/session.rs`.
+    Status: done (`43f267a25`). Files: `crates/paseo-daemon/src/codex/session.rs`.
 
 T4. Race 9e: an archived turn settles canceled. S1, S5, S10, S11. Route: inline. Status: pending.
     Files: `crates/paseo-daemon/src/runner.rs`, `crates/paseo-daemon/src/removal.rs`,
@@ -350,3 +355,26 @@ retry-after field on `CachedCodexHistory` (`state.rs:35-40`); #24 is an additive
 sent-message correlation; #26's fixture serves only four item kinds over two hard-coded pages, so the new modes
 must be set and reset inside `start_with_history` (`tests/codex_runner.rs:36, :70-80`, `static CAPTURE`).
 Claude rewind is SDK-only upstream (`rewind.ts:123-140`, `agent.ts:621`) and is out by S9 #4.
+
+
+L4 (T1 delivered, commit `fada0b71e`): the cancel path no longer answers `Canceled` on
+`Interrupt::AlreadyIdle` while the child's own completion is queued. `event_loop` now drains every
+notification already waiting for this thread into a pending queue and processes them in order before the
+cancel is believed; the per-note dispatch moved into `handle_note`, and the cancel booleans became the
+`CancelPhase` enum, so no function passes 100 lines. RED: the new test answered `left: Canceled, right:
+Completed(None)`; GREEN: lib 354, `codex_runner` 14, clippy 0, fmt clean.
+
+L5 (T2 delivered, commit `d93e69854`): `turn/start` is now `start_native_turn`: a cancel that races the
+acknowledgement gets `INTERRUPT_TIMEOUT` for the ack to land and, when it does, the loop starts in
+`CancelPhase::Pending` so the turn is interrupted on `turn/started` instead of killing the child; when the
+ack never lands the child is closed and the turn settles `Canceled`, as a cancelled setup call does. A
+first cut that closed the child on any cancel-at-ack broke four existing interrupt tests; the grace period
+is the result of that observation. RED: `a_cancel_while_turn_start_never_answers_closes_the_child` timed
+out (Elapsed); GREEN: lib 355, `codex_runner` 14, `removal` 12, clippy 0, fmt clean.
+
+L6 (T3 delivered, commit `43f267a25`): the loop no longer pins `transport.closed()`; it builds the future
+inside the select, so once the client is closed the future answers immediately, the queued notifications
+are read first and a spent close is never polled again. No RED exists: the transport read loop pushes every
+notification before it terminates the transport, so the pre-fix shape passed the new
+`a_notification_queued_when_the_child_exits_still_reaches_the_turn` test when probed (recorded in S11).
+GREEN: lib 356, `codex_runner` 14, clippy 0, fmt clean.

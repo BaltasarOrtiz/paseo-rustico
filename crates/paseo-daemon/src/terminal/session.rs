@@ -1,0 +1,411 @@
+//! One PTY-backed terminal: its process, its writer and the screen it feeds.
+
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use paseo_proto::terminal::{TerminalInfo, TerminalSize};
+use portable_pty::{Child, MasterPty, PtySize};
+
+/// How many history rows the screen keeps for a replay.
+pub const SCROLLBACK_ROWS: usize = 10_000;
+
+/// The viewport a terminal starts with when the request names none.
+pub const DEFAULT_ROWS: u16 = 24;
+/// The columns a terminal starts with when the request names none.
+pub const DEFAULT_COLS: u16 = 80;
+
+/// What a terminal refused.
+#[derive(Debug, thiserror::Error)]
+pub enum TerminalError {
+    /// The directory the request named is not absolute.
+    #[error("cwd must be absolute path")]
+    RelativeCwd,
+    /// The PTY could not be created or the program could not be started.
+    #[error("{0}")]
+    Spawn(String),
+}
+
+/// One running terminal.
+pub struct Terminal {
+    id: String,
+    name: Mutex<String>,
+    title: Mutex<Option<String>>,
+    cwd: String,
+    workspace_id: Option<String>,
+    created_at: String,
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    screen: Mutex<vt100::Parser>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    /// The tail of the previous chunk, kept only while it could be an unfinished query.
+    pending: Mutex<Vec<u8>>,
+    exited: AtomicBool,
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Terminal")
+            .field("id", &self.id)
+            .field("cwd", &self.cwd)
+            .field("exited", &self.is_exited())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Terminal {
+    /// Wires one spawned process to its reader, writer and screen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        id: String,
+        name: String,
+        cwd: String,
+        workspace_id: Option<String>,
+        created_at: String,
+        size: TerminalSize,
+        writer: Box<dyn Write + Send>,
+        master: Box<dyn MasterPty + Send>,
+        child: Box<dyn Child + Send + Sync>,
+    ) -> Self {
+        let (rows, cols) = non_zero(size);
+        let mut parser = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
+        parser.screen_mut().set_scrollback(SCROLLBACK_ROWS);
+        Self {
+            id,
+            name: Mutex::new(name),
+            title: Mutex::new(None),
+            cwd,
+            workspace_id,
+            created_at,
+            writer: Mutex::new(writer),
+            master: Mutex::new(master),
+            screen: Mutex::new(parser),
+            child: Mutex::new(child),
+            pending: Mutex::new(Vec::new()),
+            exited: AtomicBool::new(false),
+        }
+    }
+
+    /// The terminal id every later request uses.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The directory the shell runs in.
+    #[must_use]
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// The workspace that owns it, when one does.
+    #[must_use]
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.workspace_id.as_deref()
+    }
+
+    /// Whether the process is gone.
+    #[must_use]
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    /// The directory entry for this terminal.
+    #[must_use]
+    pub fn info(&self) -> TerminalInfo {
+        TerminalInfo {
+            id: self.id.clone(),
+            name: self
+                .name
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            cwd: self.cwd.clone(),
+            workspace_id: self.workspace_id.clone(),
+            title: self
+                .title
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            created_at: Some(self.created_at.clone()),
+        }
+    }
+
+    /// Writes keystrokes to the PTY. A write to a dead terminal is dropped.
+    pub fn write(&self, data: &[u8]) {
+        if self.is_exited() {
+            return;
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writer.write_all(data);
+        let _ = writer.flush();
+    }
+
+    /// Resizes the PTY and the screen together.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let _ = self
+            .master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resize(size);
+        let (rows, cols) = non_zero(TerminalSize { rows, cols });
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_size(rows, cols);
+    }
+
+    /// The viewport the PTY currently has.
+    #[must_use]
+    pub fn size(&self) -> TerminalSize {
+        let (rows, cols) = self
+            .screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
+            .size();
+        TerminalSize {
+            rows: rows.get(),
+            cols: cols.get(),
+        }
+    }
+
+    /// Feeds provider bytes into the screen and answers the queries a console asks.
+    ///
+    /// `ConPTY` asks for the cursor position before it lets the program run
+    /// (`terminal.ts:820-834`), so an emulator that stays silent leaves every shell blocked.
+    pub fn feed(&self, bytes: &[u8]) {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .process(bytes);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut combined = std::mem::take(&mut *pending);
+        combined.extend_from_slice(bytes);
+        let cursor = self
+            .screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
+            .cursor_position();
+        let answers = query_answers(&combined, cursor);
+        *pending = pending_tail(&combined);
+        drop(pending);
+        if !answers.is_empty() {
+            self.write(&answers);
+        }
+    }
+
+    /// The visible screen as plain text, one line per row without trailing blanks.
+    #[must_use]
+    pub fn screen_text(&self) -> String {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
+            .contents()
+    }
+
+    /// The screen and its history as ANSI, ready to be replayed into another terminal.
+    #[must_use]
+    pub fn screen_ansi(&self) -> String {
+        self.screen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
+            .contents_formatted()
+    }
+
+    /// Marks the process as gone.
+    pub(crate) fn mark_exited(&self) {
+        self.exited.store(true, Ordering::Release);
+    }
+
+    /// Kills the process. Killing an already dead terminal is a no-op.
+    pub fn kill(&self) {
+        self.mark_exited();
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = child.kill();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.mark_exited();
+        self.child
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kill()
+            .ok();
+    }
+}
+
+/// The viewport as the screen type wants it, never zero.
+fn non_zero(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
+    let rows = NonZeroU16::new(size.rows).unwrap_or(NonZeroU16::MIN);
+    let cols = NonZeroU16::new(size.cols).unwrap_or(NonZeroU16::MIN);
+    (rows, cols)
+}
+
+/// The queries a console sends and the answers it expects (`terminal.ts:812-851`).
+const QUERIES: &[&[u8]] = &[
+    b"\x1b[c",
+    b"\x1b[0c",
+    b"\x1b[5n",
+    b"\x1b[6n",
+    b"\x1b[?6n",
+    b"\x1b]10;?",
+    b"\x1b]11;?",
+    b"\x1b]12;?",
+];
+
+/// The replies to every complete query in a chunk, in order.
+fn query_answers(bytes: &[u8], cursor: (u16, u16)) -> Vec<u8> {
+    let mut answers = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        if rest.starts_with(b"\x1b[") {
+            if let Some((params, final_byte, consumed)) = csi(rest) {
+                answer_csi(params, final_byte, cursor, &mut answers);
+                index += consumed;
+                continue;
+            }
+        } else if rest.starts_with(b"\x1b]") {
+            if let Some((code, consumed)) = osc_query(rest) {
+                match code {
+                    10 | 12 => answers.extend_from_slice(b"\x1b]10;rgb:e6e6/e6e6/e6e6\x1b\\"),
+                    11 => answers.extend_from_slice(b"\x1b]11;rgb:0b0b/0b0b/0b0b\x1b\\"),
+                    _ => {}
+                }
+                index += consumed;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    answers
+}
+
+/// Splits one CSI sequence into its parameters, its final byte and how much it used.
+fn csi(bytes: &[u8]) -> Option<(&[u8], u8, usize)> {
+    let mut index = 2;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if (0x40..=0x7e).contains(&byte) {
+            return Some((&bytes[2..index], byte, index + 1));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn answer_csi(params: &[u8], final_byte: u8, cursor: (u16, u16), answers: &mut Vec<u8>) {
+    let (row, col) = (cursor.0.saturating_add(1), cursor.1.saturating_add(1));
+    match (params, final_byte) {
+        (params, b'c') if params.is_empty() || params == b"0" => {
+            answers.extend_from_slice(b"\x1b[?62;4;22c");
+        }
+        (b"5", b'n') => answers.extend_from_slice(b"\x1b[0n"),
+        (b"6", b'n') => answers.extend_from_slice(format!("\x1b[{row};{col}R").as_bytes()),
+        (b"?6", b'n') => answers.extend_from_slice(format!("\x1b[?{row};{col}R").as_bytes()),
+        _ => {}
+    }
+}
+
+/// Recognizes an OSC color query and how much of the chunk it used.
+fn osc_query(bytes: &[u8]) -> Option<(u8, usize)> {
+    let body = bytes.get(2..)?;
+    let code: u8 = match body {
+        [b'1', digit, b';', b'?', ..] if digit.is_ascii_digit() => digit.saturating_sub(b'0') + 10,
+        _ => return None,
+    };
+    let end = body
+        .iter()
+        .position(|byte| *byte == 0x07 || *byte == 0x1b)?;
+    Some((code, 2 + end + 1))
+}
+
+/// The trailing bytes of a chunk that may start a query the next chunk completes.
+fn pending_tail(bytes: &[u8]) -> Vec<u8> {
+    let longest = 8.min(bytes.len());
+    for length in (1..=longest).rev() {
+        let candidate = &bytes[bytes.len() - length..];
+        if QUERIES
+            .iter()
+            .any(|query| query.len() > length && query.starts_with(candidate))
+        {
+            return candidate.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// Reads the PTY until the process closes it.
+pub(crate) fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    terminal: Arc<Terminal>,
+    on_output: impl Fn(&[u8]) + Send + 'static,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    terminal.feed(&buffer[..read]);
+                    on_output(&buffer[..read]);
+                }
+            }
+        }
+        terminal.mark_exited();
+        on_exit();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_query_is_answered_one_based() {
+        assert_eq!(query_answers(b"\x1b[6n", (0, 0)), b"\x1b[1;1R".to_vec());
+        assert_eq!(
+            query_answers(b"\x1b[?6n", (11, 79)),
+            b"\x1b[?12;80R".to_vec()
+        );
+    }
+
+    #[test]
+    fn the_other_queries_get_upstreams_answers() {
+        assert_eq!(query_answers(b"\x1b[c", (0, 0)), b"\x1b[?62;4;22c".to_vec());
+        assert_eq!(
+            query_answers(b"\x1b[0c", (0, 0)),
+            b"\x1b[?62;4;22c".to_vec()
+        );
+        assert_eq!(query_answers(b"\x1b[5n", (0, 0)), b"\x1b[0n".to_vec());
+        assert_eq!(
+            query_answers(b"\x1b]11;?\x07", (0, 0)),
+            b"\x1b]11;rgb:0b0b/0b0b/0b0b\x1b\\".to_vec()
+        );
+    }
+
+    #[test]
+    fn ordinary_output_is_not_answered_and_a_split_query_is_held() {
+        assert_eq!(query_answers(b"plain text\r\n", (0, 0)), Vec::<u8>::new());
+        assert_eq!(pending_tail(b"plain text\x1b[6"), b"\x1b[6".to_vec());
+        assert_eq!(pending_tail(b"plain text\x1b[6n"), Vec::<u8>::new());
+    }
+}

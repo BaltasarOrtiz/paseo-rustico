@@ -39,7 +39,11 @@ use paseo_proto::project::{ProjectDescriptor, ProjectListRequest, ProjectListRes
 use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
-use paseo_proto::terminal::ListTerminalsResponse;
+use paseo_proto::terminal::{
+    CreateTerminalPayload, CreateTerminalRequest, CreateTerminalResponse, KillTerminalPayload,
+    KillTerminalRequest, KillTerminalResponse, ListTerminalsResponse, SubscribeTerminalsRequest,
+    TerminalSize, TerminalsChanged, TerminalsChangedPayload,
+};
 use paseo_proto::timeline::{
     AgentStreamEvent, AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
     FetchAgentTimelineResponse, SetTimelineSubscriptionResponse, TimelineCursor, TimelineDirection,
@@ -228,6 +232,8 @@ struct Feeds {
     notices: broadcast::Receiver<AgentNotice>,
     /// Messages every socket receives.
     pushes: broadcast::Receiver<SessionMessage>,
+    /// What the terminal registry does.
+    terminals: broadcast::Receiver<crate::terminal::TerminalEvent>,
 }
 
 /// One thing a feed delivered.
@@ -235,6 +241,7 @@ enum Feed {
     Change(Result<AgentChanged, RecvError>),
     Notice(Result<AgentNotice, RecvError>),
     Push(Result<SessionMessage, RecvError>),
+    Terminal(Result<crate::terminal::TerminalEvent, RecvError>),
 }
 
 impl Feeds {
@@ -243,6 +250,7 @@ impl Feeds {
             change = self.changes.recv() => Feed::Change(change),
             notice = self.notices.recv() => Feed::Notice(notice),
             pushed = self.pushes.recv() => Feed::Push(pushed),
+            terminal = self.terminals.recv() => Feed::Terminal(terminal),
         }
     }
 }
@@ -267,6 +275,12 @@ async fn forward_feed(
             }
             updates
         }
+        Feed::Terminal(Ok(event)) => terminal_event_messages(state, subscriptions, &event),
+        // A lagged socket may have missed a creation or a death: refresh every directory it holds.
+        Feed::Terminal(Err(RecvError::Lagged(skipped))) => {
+            let _ = skipped;
+            terminal_directory_updates(state, subscriptions)
+        }
         Feed::Push(Err(RecvError::Lagged(skipped)))
         | Feed::Notice(Err(RecvError::Lagged(skipped)))
         | Feed::Change(Err(RecvError::Lagged(skipped))) => {
@@ -276,9 +290,174 @@ async fn forward_feed(
         }
         Feed::Push(Err(RecvError::Closed))
         | Feed::Notice(Err(RecvError::Closed))
-        | Feed::Change(Err(RecvError::Closed)) => return false,
+        | Feed::Change(Err(RecvError::Closed))
+        | Feed::Terminal(Err(RecvError::Closed)) => return false,
     };
     send_all(socket, message).await
+}
+
+/// The pushes one terminal event earns: a directory refresh, never one per output chunk.
+fn terminal_event_messages(
+    state: &Arc<DaemonState>,
+    subscriptions: &SocketState,
+    event: &crate::terminal::TerminalEvent,
+) -> Vec<SessionMessage> {
+    match event {
+        crate::terminal::TerminalEvent::Changed { .. }
+        | crate::terminal::TerminalEvent::Exited { .. } => {
+            terminal_directory_updates(state, subscriptions)
+        }
+        crate::terminal::TerminalEvent::Output { .. } => Vec::new(),
+    }
+}
+
+/// The current directory for every subscription this socket holds.
+fn terminal_directory_updates(
+    state: &Arc<DaemonState>,
+    subscriptions: &SocketState,
+) -> Vec<SessionMessage> {
+    let mut keys: Vec<&String> = subscriptions.terminal_directories.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .filter_map(|key| subscriptions.terminal_directories.get(key))
+        .map(|directory| {
+            SessionMessage::Known(KnownMessage::TerminalsChanged(terminals_changed(
+                state, directory, None,
+            )))
+        })
+        .collect()
+}
+
+/// The whole directory for one subscription, with the request id on the first answer.
+fn terminals_changed(
+    state: &Arc<DaemonState>,
+    directory: &TerminalDirectory,
+    request_id: Option<String>,
+) -> TerminalsChanged {
+    TerminalsChanged {
+        payload: TerminalsChangedPayload {
+            subscription_id: directory.id.clone(),
+            request_id,
+            workspace_id: directory.workspace_id.clone(),
+            cwd: directory.cwd.clone(),
+            terminals: state
+                .terminals
+                .list(directory.cwd.as_deref(), directory.workspace_id.as_deref()),
+        },
+    }
+}
+
+/// Records one directory subscription and answers its first snapshot.
+fn subscribe_terminals(
+    state: &Arc<DaemonState>,
+    request: &SubscribeTerminalsRequest,
+    subscription_id: &str,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let key = terminal_subscription_key(request.cwd.as_deref(), request.workspace_id.as_deref());
+    let directory = TerminalDirectory {
+        id: subscriptions.owned.then(|| subscription_id.to_string()),
+        cwd: request.cwd.clone(),
+        workspace_id: request.workspace_id.clone(),
+    };
+    let answer = terminals_changed(state, &directory, request.request_id.clone());
+    subscriptions.terminal_directories.insert(key, directory);
+    SessionMessage::Known(KnownMessage::TerminalsChanged(answer))
+}
+
+/// The workspace a create request belongs to, resolved the way upstream resolves it.
+async fn resolve_terminal_workspace(
+    state: &Arc<DaemonState>,
+    cwd: &str,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let workspaces = state.workspaces.read().await;
+    if let Some(id) = requested {
+        return workspaces
+            .iter()
+            .find(|workspace| workspace.workspace_id == id && workspace.archived_at.is_none())
+            .map(|workspace| workspace.workspace_id.clone())
+            .ok_or_else(|| format!("Workspace {id} is not active or does not exist"));
+    }
+    workspaces
+        .iter()
+        .find(|workspace| {
+            workspace.archived_at.is_none()
+                && crate::terminal::is_within(&workspace.cwd, cwd)
+                && crate::terminal::is_within(cwd, &workspace.cwd)
+        })
+        .map(|workspace| workspace.workspace_id.clone())
+        .ok_or_else(|| "workspaceId is required".to_string())
+}
+
+/// Answers one create request: the terminal, or the reason it was refused.
+async fn create_terminal(
+    state: &Arc<DaemonState>,
+    request: &CreateTerminalRequest,
+) -> SessionMessage {
+    let refused = |error: String| {
+        SessionMessage::Known(KnownMessage::CreateTerminalResponse(
+            CreateTerminalResponse {
+                payload: CreateTerminalPayload {
+                    terminal: None,
+                    error: Some(error),
+                    request_id: request.request_id.clone(),
+                },
+            },
+        ))
+    };
+    if let Some(agent_id) = &request.agent_id {
+        return refused(format!(
+            "Agent-backed terminals are no longer supported for agent {agent_id}"
+        ));
+    }
+    let workspace_id = match resolve_terminal_workspace(
+        state,
+        &request.cwd,
+        request.workspace_id.as_deref(),
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(error) => return refused(error),
+    };
+    if !std::path::Path::new(&request.cwd).is_absolute() {
+        return refused("cwd must be absolute path".to_string());
+    }
+    let spec = crate::terminal::CreateSpec {
+        cwd: request.cwd.clone(),
+        workspace_id: Some(workspace_id),
+        name: request.name.clone(),
+        command: request.command.clone(),
+        args: request.args.clone().unwrap_or_default(),
+        size: request.size.unwrap_or(TerminalSize {
+            rows: crate::terminal::DEFAULT_ROWS,
+            cols: crate::terminal::DEFAULT_COLS,
+        }),
+    };
+    match state.terminals.create(&spec) {
+        Ok(terminal) => SessionMessage::Known(KnownMessage::CreateTerminalResponse(
+            CreateTerminalResponse {
+                payload: CreateTerminalPayload {
+                    terminal: Some(terminal.info()),
+                    error: None,
+                    request_id: request.request_id.clone(),
+                },
+            },
+        )),
+        Err(error) => refused(error.to_string()),
+    }
+}
+
+/// Answers one kill request.
+fn kill_terminal(state: &Arc<DaemonState>, request: &KillTerminalRequest) -> SessionMessage {
+    SessionMessage::Known(KnownMessage::KillTerminalResponse(KillTerminalResponse {
+        payload: KillTerminalPayload {
+            terminal_id: request.terminal_id.clone(),
+            success: state.terminals.kill(&request.terminal_id),
+            request_id: request.request_id.clone(),
+        },
+    }))
 }
 
 async fn serve_messages(
@@ -298,6 +477,7 @@ async fn serve_messages(
         changes: state.agent_changes.subscribe(),
         notices: state.agent_events.subscribe(),
         pushes: state.push_events.subscribe(),
+        terminals: state.terminals.subscribe(),
     };
     // Answers computed off this task come back here, so a slow provider read never stops the loop.
     let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel::<SessionMessage>();
@@ -468,6 +648,28 @@ async fn timeline_updates(
     updates
 }
 
+/// One terminal directory a socket watches.
+struct TerminalDirectory {
+    /// The owned subscription id, when the socket is owned.
+    id: Option<String>,
+    /// The root it watches, or none for the whole host.
+    cwd: Option<String>,
+    /// The workspace it watches, when it named one.
+    workspace_id: Option<String>,
+}
+
+/// The name upstream gives one directory subscription (`terminal-subscription-key.ts:6-13`).
+fn terminal_subscription_key(cwd: Option<&str>, workspace_id: Option<&str>) -> String {
+    if cwd.is_none() && workspace_id.is_none() {
+        return "terminal-host".to_string();
+    }
+    format!(
+        "{}::{}",
+        workspace_id.unwrap_or_default(),
+        cwd.unwrap_or_default()
+    )
+}
+
 /// What one socket asked to be pushed.
 #[derive(Default)]
 struct SocketState {
@@ -486,6 +688,8 @@ struct SocketState {
     /// Set by `session.events.set_subscription.request` on an owned socket: the broadcast events each
     /// subscription wants, keyed by its id.
     event_subscriptions: HashMap<String, HashSet<String>>,
+    /// Set by `subscribe_terminals_request`, keyed by the scope's subscription key.
+    terminal_directories: HashMap<String, TerminalDirectory>,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
     checkout_diffs: HashMap<String, WatchedDiff>,
     /// Set by `fs.file.subscribe.request`, keyed by subscription id.
@@ -943,6 +1147,51 @@ fn sync_metadata(
     })
 }
 
+/// Answers a terminal message, or says it is not one.
+///
+/// Split out of `dispatch` so the whole terminal surface stays in one place and the dispatch
+/// match stays readable.
+async fn terminal_reply(
+    state: &Arc<DaemonState>,
+    message: &SessionMessage,
+    subscription_id: &str,
+    subscriptions: &mut SocketState,
+) -> Option<Option<SessionMessage>> {
+    let reply = match message {
+        SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
+            Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
+                ListTerminalsResponse::new(
+                    request.request_id.clone(),
+                    request.cwd.clone(),
+                    state
+                        .terminals
+                        .list(request.cwd.as_deref(), request.workspace_id.as_deref()),
+                ),
+            )))
+        }
+        SessionMessage::Known(KnownMessage::SubscribeTerminalsRequest(request)) => Some(
+            subscribe_terminals(state, request, subscription_id, subscriptions),
+        ),
+        SessionMessage::Known(KnownMessage::UnsubscribeTerminalsRequest(request)) => {
+            subscriptions
+                .terminal_directories
+                .remove(&terminal_subscription_key(
+                    request.cwd.as_deref(),
+                    request.workspace_id.as_deref(),
+                ));
+            None
+        }
+        SessionMessage::Known(KnownMessage::CreateTerminalRequest(request)) => {
+            Some(create_terminal(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::KillTerminalRequest(request)) => {
+            Some(kill_terminal(state, request))
+        }
+        _ => return None,
+    };
+    Some(reply)
+}
+
 async fn dispatch(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
@@ -950,6 +1199,9 @@ async fn dispatch(
     subscriptions: &mut SocketState,
     deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
 ) -> Option<SessionMessage> {
+    if let Some(reply) = terminal_reply(state, message, subscription_id, subscriptions).await {
+        return reply;
+    }
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
             Some(project_list_response(state, request).await)
@@ -1020,11 +1272,6 @@ async fn dispatch(
         }
         SessionMessage::Known(KnownMessage::FetchAgentTimelineRequest(request)) => {
             fetch_timeline(state, request, subscriptions.notifications, deferred).await
-        }
-        SessionMessage::Known(KnownMessage::ListTerminalsRequest(request)) => {
-            Some(SessionMessage::Known(KnownMessage::ListTerminalsResponse(
-                ListTerminalsResponse::empty(request.request_id.clone(), request.cwd.clone()),
-            )))
         }
         SessionMessage::Known(KnownMessage::DaemonGetStatusRequest(request)) => {
             Some(daemon_status_response(state, request))

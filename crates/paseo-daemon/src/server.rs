@@ -113,6 +113,9 @@ pub async fn run_with_codex(
 
     let result = serve(listener, state.clone()).await;
 
+    // The PTYs are this process's children: they do not outlive it.
+    state.terminals.shutdown();
+
     // Report the serve failure first; a pid cleanup failure must not hide it.
     let cleanup = PidRecord::remove(&state.home.pid_path());
     tracing::info!("daemon stopped");

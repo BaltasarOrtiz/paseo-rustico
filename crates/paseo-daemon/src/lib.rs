@@ -36,6 +36,7 @@ pub mod removal;
 pub mod runner;
 pub mod server;
 pub mod state;
+pub mod terminal;
 pub mod tools;
 pub mod transfer;
 pub mod worktrees;

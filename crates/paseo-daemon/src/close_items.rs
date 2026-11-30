@@ -2,8 +2,8 @@
 //!
 //! The app closes several sidebar entries at once. Each item answers on its own: an agent is
 //! archived through the same path `archive_agent_request` uses, and a failure or an unknown id is
-//! left out of the payload instead of failing the whole request. This daemon owns no PTY, so every
-//! requested terminal reports `success: false` and the app keeps whatever it showed.
+//! left out of the payload instead of failing the whole request. A terminal reports whether its
+//! PTY was tracked and killed.
 
 use std::sync::Arc;
 
@@ -37,8 +37,7 @@ pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option
         .iter()
         .map(|terminal_id| ClosedTerminal {
             terminal_id: terminal_id.clone(),
-            // There is no terminal worker: the honest answer is that it did not close.
-            success: false,
+            success: state.terminals.kill(terminal_id),
         })
         .collect();
     Some(SessionMessage::Known(KnownMessage::CloseItemsResponse(

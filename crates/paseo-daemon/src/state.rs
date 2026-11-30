@@ -224,6 +224,8 @@ pub struct DaemonState {
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// Codex thread readings, by agent id. A reading is served until the agent's thread changes.
     pub codex_timelines: Mutex<HashMap<String, CachedCodexHistory>>,
+    /// The PTYs this daemon owns, and the events their changes produce.
+    pub terminals: crate::terminal::TerminalManager,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -324,6 +326,7 @@ impl DaemonState {
             codex_permissions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
             codex_timelines: Mutex::new(HashMap::new()),
+            terminals: crate::terminal::TerminalManager::new(),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
             mcp_token: uuid::Uuid::new_v4().to_string(),

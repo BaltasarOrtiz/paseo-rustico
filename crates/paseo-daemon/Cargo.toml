@@ -12,6 +12,13 @@ authors.workspace = true
 paseo-model.workspace = true
 paseo-proto.workspace = true
 paseo-store.workspace = true
+# A PTY per terminal, and the screen that replays it. Both MIT; see odd/tasks/terminals-p2.md S1.
+portable-pty = "0.9"
+vt100 = "0.18"
+# portable-pty pulls serial2 only to expose serial ports, which this daemon never opens. serial2
+# 0.2.31+ moved to windows-sys 0.61, and its raw-dylib bindings need dlltool, which this GNU
+# toolchain does not ship; 0.2.30 uses winapi 0.3 and builds. A resolver pin, not a dependency.
+serial2 = "=0.2.30"
 
 anyhow.workspace = true
 base64 = "0.22"

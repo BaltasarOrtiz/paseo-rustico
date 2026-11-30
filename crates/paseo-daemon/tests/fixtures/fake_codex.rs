@@ -50,6 +50,8 @@ fn serve(lines: &mut impl Iterator<Item = String>) {
                 thread = Some(THREAD_ID.to_string());
                 respond(&message, &json!({ "thread": { "id": THREAD_ID } }));
             }
+            "thread/read" => handle_thread_read(&message),
+            "thread/items/list" => handle_items_list(&message),
             "thread/loaded/list" => {
                 let data: Vec<Value> = thread.iter().map(|id| json!(id)).collect();
                 respond(&message, &json!({ "data": data }));
@@ -71,6 +73,76 @@ fn serve(lines: &mut impl Iterator<Item = String>) {
 
 fn params_of(message: &Value) -> Value {
     message.get("params").cloned().unwrap_or(Value::Null)
+}
+
+/// The items of the thread this fake reports, in order.
+fn history_items() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "userMessage",
+            "id": "user-h1",
+            "content": [{ "type": "text", "text": "first prompt" }]
+        }),
+        json!({ "type": "reasoning", "id": "reason-h1", "summary": ["thinking"] }),
+        json!({
+            "type": "commandExecution",
+            "id": "call-h1",
+            "command": "ls",
+            "status": "completed",
+            "aggregatedOutput": "file"
+        }),
+        json!({ "type": "agentMessage", "id": "msg-h1", "text": "first answer" }),
+    ]
+}
+
+/// Serves a legacy thread whole, or only its mode, the way the app-server does.
+fn handle_thread_read(request: &Value) {
+    let params = params_of(request);
+    capture("thread_read", json!({ "params": params.clone() }));
+    if params.get("includeTurns").and_then(Value::as_bool) == Some(true) {
+        respond(
+            request,
+            &json!({ "thread": { "turns": [{
+                "id": "turn-h1",
+                "startedAt": "2026-01-02T03:04:05Z",
+                "completedAt": "2026-01-02T03:04:06Z",
+                "items": history_items()
+            }] } }),
+        );
+        return;
+    }
+    let paginated = std::env::var("FAKE_CODEX_HISTORY_MODE").as_deref() == Ok("paginated");
+    let thread = if paginated {
+        json!({ "historyMode": "paginated" })
+    } else {
+        json!({})
+    };
+    respond(request, &json!({ "thread": thread }));
+}
+
+/// Serves the paginated thread in two pages, so the daemon has to follow the cursor.
+fn handle_items_list(request: &Value) {
+    let params = params_of(request);
+    capture("thread_items_list", json!({ "params": params.clone() }));
+    let items = history_items();
+    let second = params.get("cursor").and_then(Value::as_str) == Some("page-2");
+    let (rows, next) = if second {
+        (items[2..].to_vec(), Value::Null)
+    } else {
+        (items[..2].to_vec(), json!("page-2"))
+    };
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|item| {
+            json!({
+                "turnId": "turn-h1",
+                "item": item,
+                "startedAtMs": 1000,
+                "completedAtMs": 2000
+            })
+        })
+        .collect();
+    respond(request, &json!({ "data": data, "nextCursor": next }));
 }
 
 fn model_list() -> Value {

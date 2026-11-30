@@ -62,7 +62,16 @@ impl Fixture {
 }
 
 async fn start(config: DaemonConfig) -> Fixture {
+    start_with_history(config, None).await
+}
+
+/// Starts the fixture with the fake's thread history served in one of the two shapes.
+async fn start_with_history(config: DaemonConfig, history: Option<&str>) -> Fixture {
     let serialized = CAPTURE.lock().await;
+    match history {
+        Some(mode) => std::env::set_var("FAKE_CODEX_HISTORY_MODE", mode),
+        None => std::env::remove_var("FAKE_CODEX_HISTORY_MODE"),
+    }
     let capture = std::env::temp_dir().join(format!(
         "paseo-codex-capture-{}.jsonl",
         uuid::Uuid::new_v4()
@@ -213,6 +222,33 @@ async fn fetch_agent(ws: &mut Ws, agent_id: &str) -> Value {
     )
     .await["payload"]["agent"]
         .clone()
+}
+
+async fn fetch_timeline(ws: &mut Ws, agent_id: &str) -> Value {
+    request(
+        ws,
+        json!({
+            "type": "fetch_agent_timeline_request",
+            "requestId": "ft",
+            "agentId": agent_id
+        }),
+        "fetch_agent_timeline_response",
+    )
+    .await["payload"]
+        .clone()
+}
+
+/// The named row types of a timeline page, in order.
+fn row_types(payload: &Value) -> Vec<String> {
+    payload["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["item"]["type"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn wait_for_status(ws: &mut Ws, agent_id: &str, status: &str) -> Value {
@@ -492,4 +528,81 @@ async fn cancel_interrupts_the_turn_and_settles_it_canceled() {
     let interrupt = fixture.first("interrupt");
     assert_eq!(interrupt["params"]["threadId"], "thread-1");
     assert_eq!(interrupt["params"]["turnId"], "turn-1");
+}
+
+#[tokio::test]
+async fn a_codex_thread_serves_its_history_rows() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let payload = fetch_timeline(&mut ws, &agent_id).await;
+    assert_eq!(payload["agentId"], json!(agent_id));
+    assert_eq!(
+        row_types(&payload),
+        vec![
+            "user_message",
+            "reasoning",
+            "tool_call",
+            "assistant_message"
+        ],
+        "payload = {payload}"
+    );
+    let entries = payload["entries"].as_array().expect("entries");
+    assert_eq!(entries[0]["item"]["text"], "first prompt");
+    assert_eq!(entries[0]["provider"], "codex");
+    assert_eq!(entries[1]["item"]["text"], "thinking");
+    assert_eq!(entries[2]["item"]["name"], "shell");
+    assert_eq!(entries[2]["item"]["callId"], "call-h1");
+    assert_eq!(entries[3]["item"]["text"], "first answer");
+    assert_eq!(entries[3]["item"]["messageId"], "msg-h1");
+    let seqs: Vec<u64> = entries
+        .iter()
+        .filter_map(|entry| entry["seqStart"].as_u64())
+        .collect();
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+    let probes = fixture.events("thread_read");
+    assert_eq!(
+        probes[0]["params"]["includeTurns"], false,
+        "probes = {probes:?}"
+    );
+    assert!(
+        probes
+            .iter()
+            .any(|row| row["params"]["includeTurns"] == true),
+        "probes = {probes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_paginated_codex_thread_is_read_page_by_page() {
+    let fixture = start_with_history(DaemonConfig::default(), Some("paginated")).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let payload = fetch_timeline(&mut ws, &agent_id).await;
+    assert_eq!(
+        row_types(&payload),
+        vec![
+            "user_message",
+            "reasoning",
+            "tool_call",
+            "assistant_message"
+        ],
+        "payload = {payload}"
+    );
+    let pages = fixture.events("thread_items_list");
+    assert_eq!(pages.len(), 2, "pages = {pages:?}");
+    assert_eq!(pages[0]["params"]["sortDirection"], "asc");
+    assert_eq!(pages[0]["params"]["limit"], 100);
+    assert!(pages[0]["params"].get("cursor").is_none());
+    assert_eq!(pages[1]["params"]["cursor"], "page-2");
+    let probe = fixture.first("thread_read");
+    assert_eq!(probe["params"]["includeTurns"], false);
 }

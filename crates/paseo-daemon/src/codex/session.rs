@@ -307,6 +307,7 @@ pub fn forget(state: &DaemonState, agent_id: &str) {
     if let Some(session) = session {
         session.transport.close();
     }
+    super::history::forget(state, agent_id);
 }
 
 /// Returns the agent's live child, starting one when there is none.
@@ -910,7 +911,7 @@ fn tool_item(params: &Value, running: bool, buffers: &mut Buffers) -> Option<Tim
     }))
 }
 
-fn tool_parts(item: &Value, streamed: Option<&str>) -> Option<(String, Value)> {
+pub(super) fn tool_parts(item: &Value, streamed: Option<&str>) -> Option<(String, Value)> {
     match item.get("type").and_then(Value::as_str)? {
         "commandExecution" => Some(("shell".to_string(), command_detail(item, streamed))),
         "fileChange" => Some((
@@ -923,7 +924,7 @@ fn tool_parts(item: &Value, streamed: Option<&str>) -> Option<(String, Value)> {
     }
 }
 
-fn completed_status(status: Option<&Value>) -> ToolCallStatus {
+pub(super) fn completed_status(status: Option<&Value>) -> ToolCallStatus {
     match status.and_then(Value::as_str) {
         Some("failed") => ToolCallStatus::Failed,
         Some("canceled") => ToolCallStatus::Canceled,

@@ -130,7 +130,7 @@ pub fn snapshot_for(state: &DaemonState, agent: &StoredAgent) -> Arc<TimelineSna
 
 /// Whether `new` only adds rows to `old`. Comparing the last old row is enough to notice a
 /// rewrite: Claude Code appends, so a changed or missing row means the file was replaced.
-fn extends(old: &[SourceRow], new: &[SourceRow]) -> bool {
+pub(crate) fn extends(old: &[SourceRow], new: &[SourceRow]) -> bool {
     match old.last() {
         None => true,
         Some(last) => new.get(old.len() - 1) == Some(last),

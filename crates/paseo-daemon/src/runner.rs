@@ -742,6 +742,11 @@ async fn finish_turn(
     provider: &str,
     outcome: Outcome,
 ) {
+    // The thread now holds this turn, so the next history read must not serve the reading from
+    // before it.
+    if provider == crate::providers::CODEX {
+        crate::codex::history::invalidate(state, agent_id);
+    }
     // A question still waiting has no turn left to answer it.
     permissions::cancel_all(state, agent_id).await;
     let now = crate::state::now_rfc3339();

@@ -31,6 +31,14 @@ pub struct CachedTimeline {
     pub snapshot: Arc<crate::history::TimelineSnapshot>,
 }
 
+/// A Codex thread's reading, kept until the agent runs another turn or rewinds.
+pub struct CachedCodexHistory {
+    /// What was built from the last read.
+    pub snapshot: Arc<crate::history::TimelineSnapshot>,
+    /// Whether the thread may have changed since that read.
+    pub stale: bool,
+}
+
 /// A live event of an agent that is not a transcript row, such as the start of a turn.
 #[derive(Debug, Clone)]
 pub struct AgentNotice {
@@ -201,6 +209,8 @@ pub struct DaemonState {
         Mutex<HashMap<(String, String), crate::codex::permissions::PendingCodexPermission>>,
     /// Projections already built from a transcript, so paging one does not re-read the file.
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
+    /// Codex thread readings, by agent id. A reading is served until the agent's thread changes.
+    pub codex_timelines: Mutex<HashMap<String, CachedCodexHistory>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
     /// acceptable on loopback.
     pub password: Option<String>,
@@ -300,6 +310,7 @@ impl DaemonState {
             codex_sessions: Mutex::new(HashMap::new()),
             codex_permissions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
+            codex_timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
             mcp_token: uuid::Uuid::new_v4().to_string(),

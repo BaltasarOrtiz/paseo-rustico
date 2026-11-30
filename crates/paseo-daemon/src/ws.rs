@@ -607,6 +607,10 @@ async fn read_snapshot(
     state: &Arc<DaemonState>,
     agent: &StoredAgent,
 ) -> Arc<history::TimelineSnapshot> {
+    // Codex history lives behind its app-server child, so it is read on the async side.
+    if agent.provider == crate::providers::CODEX {
+        return crate::codex::history::snapshot_for(state, agent).await;
+    }
     tokio::task::spawn_blocking({
         let state = Arc::clone(state);
         let agent = agent.clone();
@@ -687,6 +691,12 @@ async fn stream_updates(
                 },
             )));
             position.epoch.clone_from(&snapshot.epoch);
+            position.sent_rows = snapshot.rows.len();
+            continue;
+        }
+        // A Codex row reaches a watching socket as a live event when it happens; this tick only
+        // reports a new reading, which is what tells a rewound client to fetch again.
+        if agent.provider == crate::providers::CODEX {
             position.sent_rows = snapshot.rows.len();
             continue;
         }

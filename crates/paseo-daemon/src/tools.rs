@@ -34,11 +34,35 @@ enum CallerState {
     Unknown(String),
 }
 
+/// The schema scope one request is served, resolved once from its caller.
+///
+/// Upstream resolves it with `options.callerAgentId ? "agent" : "top-level"`
+/// (`paseo-tools.ts:629`): two tools carry a schema variant per scope, every other tool is
+/// scope-independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolScope {
+    /// The request named a stored agent: agent-scoped schemas.
+    Agent,
+    /// The request carried no caller id: top-level schemas.
+    TopLevel,
+}
+
 impl CallerState {
     fn agent(&self) -> Option<&StoredAgent> {
         match self {
             Self::Known(agent) => Some(agent),
             Self::TopLevel | Self::Unknown(_) => None,
+        }
+    }
+
+    /// The scope this caller is served.
+    ///
+    /// An unknown caller is refused before any schema reaches a client, so its scope is never
+    /// observed; it takes the top-level value rather than inventing a third variant.
+    fn scope(&self) -> ToolScope {
+        match self {
+            Self::Known(_) => ToolScope::Agent,
+            Self::TopLevel | Self::Unknown(_) => ToolScope::TopLevel,
         }
     }
 }
@@ -110,10 +134,10 @@ const REGISTRATION_ORDER: &[&str] = &[
 
 /// Every tool this daemon registers, in upstream's registration order.
 #[must_use]
-fn definitions() -> Vec<ToolDef> {
+fn definitions(scope: ToolScope) -> Vec<ToolDef> {
     let mut all = Vec::new();
     all.extend(workspace::definitions());
-    all.extend(agents::definitions());
+    all.extend(agents::definitions(scope));
     all.extend(permissions::definitions());
     all.extend(providers::definitions());
     // A name outside the list keeps its family order at the end instead of being dropped.
@@ -131,7 +155,8 @@ impl ToolCatalog for CoreCatalog {
         if matches!(self.caller, CallerState::Unknown(_)) {
             return Vec::new();
         }
-        definitions()
+        let scope = self.caller.scope();
+        definitions(scope)
             .into_iter()
             .filter(|tool| policy::is_paseo_tool_enabled(self.policy.as_ref(), &tool.name))
             .collect()
@@ -365,5 +390,162 @@ mod tests {
             .filter_map(|item| item["id"].as_str())
             .collect();
         assert_eq!(ids, vec!["agt-alpha"]);
+    }
+
+    /// The two `send_agent_prompt` tool descriptions upstream serves per scope
+    /// (paseo-tools.ts:2016-2017), transcribed literally.
+    const AGENT_SEND_PROMPT_DESCRIPTION: &str = "Send a message to another agent. The response returns at once. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it, and how to deliver a waiting message now. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the messages it carried. Completion reports include the target’s last response by default. Paseo supplies caller identity.";
+    const TOP_LEVEL_SEND_PROMPT_DESCRIPTION: &str =
+        "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.";
+
+    /// The activeTurnBehavior description of the agent-scoped variant (paseo-tools.ts:1327-1329).
+    const AGENT_ACTIVE_TURN_DESCRIPTION: &str = "Leave this out unless the message cannot wait. Default \"queue\": the message waits until the agent's running turn ends. \"steer\": the message joins the running turn; a provider that cannot steer interrupts the turn instead. \"interrupt\": the running turn stops and a new turn starts with the message. A steer or interrupt carries the messages you queued before it, in order.";
+
+    /// The activeTurnBehavior description of the top-level variant (paseo-tools.ts:1340-1342).
+    const TOP_LEVEL_ACTIVE_TURN_DESCRIPTION: &str = "Default \"interrupt\": the running turn stops and a new turn starts with the prompt. \"steer\": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.";
+
+    /// The `workspaceId` description both `create_agent` variants share (paseo-tools.ts:1266-1271).
+    const WORKSPACE_ID_DESCRIPTION: &str = "Existing workspace id. Agent-scoped calls default to the caller workspace; top-level calls create a new local workspace when omitted.";
+
+    /// The tools/list entries one /mcp/agents request is answered with, as a client parses them.
+    async fn served_tools(state: &Arc<DaemonState>, caller: Option<&str>) -> Vec<Value> {
+        let catalog = catalog(state, caller).await;
+        let frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "list",
+            "method": "tools/list"
+        }))
+        .expect("a JSON frame");
+        let reply = crate::mcp::handle(state, &catalog, &frame).await;
+        let value: Value = serde_json::from_slice(&reply.body).expect("a JSON reply");
+        value["result"]["tools"]
+            .as_array()
+            .expect("a tool array")
+            .clone()
+    }
+
+    /// One listed tool by name.
+    fn listed<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+    }
+
+    #[tokio::test]
+    async fn a_top_level_caller_is_served_the_top_level_agent_schemas() {
+        let state = state();
+        let tools = served_tools(&state, None).await;
+
+        let create = listed(&tools, "create_agent");
+        let notify = &create["inputSchema"]["properties"]["notifyOnFinish"];
+        assert_eq!(notify["default"], json!(false));
+        assert_eq!(
+            notify["description"],
+            "Agent-scoped only: get notified when the created agent finishes, errors, or needs permission."
+        );
+        assert_eq!(
+            create["inputSchema"]["properties"]["workspaceId"]["description"],
+            WORKSPACE_ID_DESCRIPTION
+        );
+
+        let send = listed(&tools, "send_agent_prompt");
+        assert_eq!(send["description"], TOP_LEVEL_SEND_PROMPT_DESCRIPTION);
+        let behavior = &send["inputSchema"]["properties"]["activeTurnBehavior"];
+        assert_eq!(behavior["enum"], json!(["interrupt", "steer"]));
+        assert_eq!(behavior["description"], TOP_LEVEL_ACTIVE_TURN_DESCRIPTION);
+        let notify = &send["inputSchema"]["properties"]["notifyOnFinish"];
+        assert_eq!(notify["default"], json!(false));
+        assert_eq!(
+            notify["description"],
+            "Agent-scoped only: get notified when the prompted agent finishes, errors, or needs permission."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_caller_is_served_the_agent_scoped_agent_schemas() {
+        let state = state();
+        state
+            .agents
+            .write()
+            .await
+            .push(stored_agent("agt-claude", "claude"));
+        let tools = served_tools(&state, Some("agt-claude")).await;
+
+        let create = listed(&tools, "create_agent");
+        let notify = &create["inputSchema"]["properties"]["notifyOnFinish"];
+        assert_eq!(notify["default"], json!(true));
+        assert_eq!(
+            notify["description"],
+            "Get notified when the created agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback."
+        );
+        assert_eq!(
+            create["inputSchema"]["properties"]["workspaceId"]["description"],
+            WORKSPACE_ID_DESCRIPTION
+        );
+
+        let send = listed(&tools, "send_agent_prompt");
+        assert_eq!(send["description"], AGENT_SEND_PROMPT_DESCRIPTION);
+        let behavior = &send["inputSchema"]["properties"]["activeTurnBehavior"];
+        assert_eq!(behavior["enum"], json!(["interrupt", "steer", "queue"]));
+        assert_eq!(behavior["description"], AGENT_ACTIVE_TURN_DESCRIPTION);
+        let notify = &send["inputSchema"]["properties"]["notifyOnFinish"];
+        assert_eq!(notify["default"], json!(true));
+        assert_eq!(
+            notify["description"],
+            "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback."
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_two_caller_scoped_tools_differ_between_the_scopes() {
+        let state = state();
+        state
+            .agents
+            .write()
+            .await
+            .push(stored_agent("agt-claude", "claude"));
+        let top_level = served_tools(&state, None).await;
+        let agent = served_tools(&state, Some("agt-claude")).await;
+
+        assert_eq!(top_level.len(), 16);
+        assert_eq!(agent.len(), 16);
+        for (top, scoped) in top_level.iter().zip(agent.iter()) {
+            assert_eq!(top["name"], scoped["name"]);
+            let name = top["name"].as_str().unwrap_or_default();
+            if matches!(name, "create_agent" | "send_agent_prompt") {
+                assert_ne!(top, scoped, "{name} must be served per scope");
+                continue;
+            }
+            assert_eq!(top, scoped, "{name} changed with the caller scope");
+        }
+
+        // The two create_agent variants differ only in notifyOnFinish.
+        let mut top_properties =
+            listed(&top_level, "create_agent")["inputSchema"]["properties"].clone();
+        let mut agent_properties =
+            listed(&agent, "create_agent")["inputSchema"]["properties"].clone();
+        top_properties
+            .as_object_mut()
+            .expect("properties object")
+            .remove("notifyOnFinish");
+        agent_properties
+            .as_object_mut()
+            .expect("properties object")
+            .remove("notifyOnFinish");
+        assert_eq!(
+            top_properties, agent_properties,
+            "create_agent must differ only in notifyOnFinish"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_caller_is_served_no_tools_through_the_transport() {
+        let state = state();
+        let tools = served_tools(&state, Some("not-an-agent")).await;
+        assert!(
+            tools.is_empty(),
+            "an unknown caller must fail closed: {tools:?}"
+        );
     }
 }

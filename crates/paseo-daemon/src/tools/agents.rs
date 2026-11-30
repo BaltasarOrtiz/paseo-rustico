@@ -31,6 +31,7 @@ use time::OffsetDateTime;
 
 use crate::mcp::{CallError, ToolDef, ToolOutcome};
 use crate::state::DaemonState;
+use crate::tools::ToolScope;
 use crate::ws::agent_snapshot;
 use crate::{agent_config, history, lifecycle, removal};
 
@@ -43,6 +44,38 @@ const DISPATCH_GUIDANCE: &str = "Dispatch acknowledged. Observe completion using
 
 /// The name upstream gives the optional destination selector on a host-routed tool.
 const SERVER_ID_DESCRIPTION: &str = "Destination server ID from list_hosts; omit for this host.";
+
+// ------------------------------------------------------------------ caller scope wording
+//
+// `paseo-tools.ts` serves two variants of `create_agent` and `send_agent_prompt`, chosen once per
+// request by `scope = callerAgentId ? "agent" : "top-level"` (`:629`). Every string below is
+// upstream's, transcribed literally from `:1260-1345` and `:2016-2017`.
+
+/// `create_agent`'s `notifyOnFinish` description for an agent-scoped caller (`:1263-1270`).
+const AGENT_CREATE_NOTIFY_DESCRIPTION: &str = "Get notified when the created agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.";
+
+/// The same field for a top-level caller, which has no completion subscription to register.
+const TOP_LEVEL_CREATE_NOTIFY_DESCRIPTION: &str =
+    "Agent-scoped only: get notified when the created agent finishes, errors, or needs permission.";
+
+/// `send_agent_prompt`'s `activeTurnBehavior` description for an agent-scoped caller (`:1327-1329`).
+const AGENT_ACTIVE_TURN_DESCRIPTION: &str = "Leave this out unless the message cannot wait. Default \"queue\": the message waits until the agent's running turn ends. \"steer\": the message joins the running turn; a provider that cannot steer interrupts the turn instead. \"interrupt\": the running turn stops and a new turn starts with the message. A steer or interrupt carries the messages you queued before it, in order.";
+
+/// The same field for a top-level caller, which never queues (`:1340-1342`).
+const TOP_LEVEL_ACTIVE_TURN_DESCRIPTION: &str = "Default \"interrupt\": the running turn stops and a new turn starts with the prompt. \"steer\": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.";
+
+/// `send_agent_prompt`'s `notifyOnFinish` description for an agent-scoped caller.
+const AGENT_PROMPT_NOTIFY_DESCRIPTION: &str = "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.";
+
+/// The same field for a top-level caller.
+const TOP_LEVEL_PROMPT_NOTIFY_DESCRIPTION: &str = "Agent-scoped only: get notified when the prompted agent finishes, errors, or needs permission.";
+
+/// The `send_agent_prompt` tool description for an agent-scoped caller (`:2016`).
+const AGENT_SEND_PROMPT_DESCRIPTION: &str = "Send a message to another agent. The response returns at once. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it, and how to deliver a waiting message now. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the messages it carried. Completion reports include the target’s last response by default. Paseo supplies caller identity.";
+
+/// The same tool description for a top-level caller (`:2017`).
+const TOP_LEVEL_SEND_PROMPT_DESCRIPTION: &str =
+    "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.";
 
 /// The label the curator gives a compaction row.
 const COMPACTED: &str = "[Compacted]";
@@ -60,21 +93,22 @@ const LIST_MAX_HOURS: f64 = 720.0;
 /// (`packages/protocol/src/agent-labels.ts:3`).
 const PARENT_AGENT_ID_LABEL: &str = "paseo.parent-agent-id";
 
-/// The tools this family registers, in upstream's order.
+/// The tools this family registers, in upstream's order, with the schemas this caller scope is
+/// served (`paseo-tools.ts:629`).
 #[must_use]
-pub(crate) fn definitions() -> Vec<ToolDef> {
+pub(crate) fn definitions(scope: ToolScope) -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "create_agent".to_string(),
             title: "Create agent".to_string(),
             description: "Create an agent. Agent-scoped creation defaults to your workspace and creates your subagent. Top-level creation without workspaceId creates a new local workspace. Requires provider/model (for example codex/gpt-5.4) and an initial prompt. For a different provider, set settings.modeId from inspect_provider; omission is accepted for targets with no modes and for unattended execution supported by the target. Do not guess; call list_providers and list_models first if uncertain.".to_string(),
-            input_schema: create_agent_schema(),
+            input_schema: create_agent_schema(scope),
         },
         ToolDef {
             name: "send_agent_prompt".to_string(),
             title: "Send agent prompt".to_string(),
-            description: "Send a message to another agent. The response returns at once. Its guidance says whether the message waits for the running turn to end, joins it, or interrupts it, and how to deliver a waiting message now. Leave activeTurnBehavior out unless the message cannot wait. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the messages it carried. Completion reports include the target’s last response by default. Paseo supplies caller identity.".to_string(),
-            input_schema: send_agent_prompt_schema(),
+            description: send_agent_prompt_description(scope).to_string(),
+            input_schema: send_agent_prompt_schema(scope),
         },
         ToolDef {
             name: "get_agent_status".to_string(),
@@ -151,7 +185,11 @@ fn schema_root(properties: &Value, required: &[&str]) -> Value {
     root
 }
 
-fn create_agent_schema() -> Value {
+fn create_agent_schema(scope: ToolScope) -> Value {
+    let notify_property = match scope {
+        ToolScope::Agent => notify_on_finish(true, AGENT_CREATE_NOTIFY_DESCRIPTION),
+        ToolScope::TopLevel => notify_on_finish(false, TOP_LEVEL_CREATE_NOTIFY_DESCRIPTION),
+    };
     let settings = json!({
         "description": "Initial runtime settings for the new agent.",
         "type": "object",
@@ -209,11 +247,7 @@ fn create_agent_schema() -> Value {
             "type": "string",
             "minLength": 1
         },
-        "notifyOnFinish": {
-            "default": true,
-            "description": "Get notified when the created agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.",
-            "type": "boolean"
-        },
+        "notifyOnFinish": notify_property,
         "serverId": {
             "description": SERVER_ID_DESCRIPTION,
             "type": "string",
@@ -225,7 +259,19 @@ fn create_agent_schema() -> Value {
     root
 }
 
-fn send_agent_prompt_schema() -> Value {
+fn send_agent_prompt_schema(scope: ToolScope) -> Value {
+    let (active_turn_enum, active_turn_description, notify_property) = match scope {
+        ToolScope::Agent => (
+            json!(["interrupt", "steer", "queue"]),
+            AGENT_ACTIVE_TURN_DESCRIPTION,
+            notify_on_finish(true, AGENT_PROMPT_NOTIFY_DESCRIPTION),
+        ),
+        ToolScope::TopLevel => (
+            json!(["interrupt", "steer"]),
+            TOP_LEVEL_ACTIVE_TURN_DESCRIPTION,
+            notify_on_finish(false, TOP_LEVEL_PROMPT_NOTIFY_DESCRIPTION),
+        ),
+    };
     let properties = json!({
         "agentId": { "type": "string" },
         "prompt": { "type": "string" },
@@ -234,15 +280,11 @@ fn send_agent_prompt_schema() -> Value {
             "type": "string"
         },
         "activeTurnBehavior": {
-            "description": "Leave this out unless the message cannot wait. Default \"queue\": the message waits until the agent's running turn ends. \"steer\": the message joins the running turn; a provider that cannot steer interrupts the turn instead. \"interrupt\": the running turn stops and a new turn starts with the message. A steer or interrupt carries the messages you queued before it, in order.",
+            "description": active_turn_description,
             "type": "string",
-            "enum": ["interrupt", "steer", "queue"]
+            "enum": active_turn_enum
         },
-        "notifyOnFinish": {
-            "default": true,
-            "description": "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback.",
-            "type": "boolean"
-        },
+        "notifyOnFinish": notify_property,
         "serverId": {
             "description": SERVER_ID_DESCRIPTION,
             "type": "string",
@@ -250,6 +292,23 @@ fn send_agent_prompt_schema() -> Value {
         }
     });
     schema_root(&properties, &["agentId", "prompt"])
+}
+
+/// The `notifyOnFinish` property one scope is served: upstream's default and exact description.
+fn notify_on_finish(default: bool, description: &str) -> Value {
+    json!({
+        "default": default,
+        "description": description,
+        "type": "boolean"
+    })
+}
+
+/// The `send_agent_prompt` tool description upstream serves per scope (`:2016-2017`).
+fn send_agent_prompt_description(scope: ToolScope) -> &'static str {
+    match scope {
+        ToolScope::Agent => AGENT_SEND_PROMPT_DESCRIPTION,
+        ToolScope::TopLevel => TOP_LEVEL_SEND_PROMPT_DESCRIPTION,
+    }
 }
 
 fn get_agent_status_schema() -> Value {
@@ -1252,7 +1311,7 @@ mod tests {
 
     #[test]
     fn every_registered_tool_declares_its_identity() {
-        let tools = definitions();
+        let tools = definitions(ToolScope::Agent);
         assert_eq!(tools.len(), 8);
         for tool in &tools {
             assert!(!tool.title.is_empty(), "{} has no title", tool.name);
@@ -1562,6 +1621,36 @@ mod tests {
         .expect("well formed");
 
         assert!(failure(outcome).contains("Agent steering is not supported"));
+    }
+
+    /// S12 item 7: the agent-scoped schema admits `queue`, yet the call still refuses it from
+    /// either scope. Serving the schema is not a promise the runtime keeps.
+    #[tokio::test]
+    async fn send_agent_prompt_refuses_queue_from_both_scopes() {
+        let state = state(Some(unrunnable_binary()));
+        insert(&state, agent("agt_prompt", json!({}))).await;
+        let caller = find_agent(&state, "agt_prompt").await.expect("the caller");
+
+        for caller in [None, Some(&caller)] {
+            let outcome = call(
+                &state,
+                caller,
+                "send_agent_prompt",
+                json!({
+                    "agentId": "agt_prompt",
+                    "prompt": "hello",
+                    "activeTurnBehavior": "queue"
+                }),
+            )
+            .await
+            .expect("registered")
+            .expect("well formed");
+
+            assert!(
+                failure(outcome).contains("Queueing a message on a running agent is not supported"),
+                "queue must stay refused at call time"
+            );
+        }
     }
 
     #[tokio::test]

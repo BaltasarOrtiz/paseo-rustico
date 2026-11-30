@@ -58,6 +58,43 @@ pub enum AttentionReason {
 /// A provider identifier, e.g. `claude`, `codex`, `opencode`.
 pub type ProviderId = String;
 
+/// The kind of a preapproved tool reference.
+///
+/// Mirrors upstream `packages/protocol/src/agent-types.ts:548-552`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpToolKind {
+    /// An MCP tool exposed by a server.
+    Mcp,
+}
+
+/// Reference to a single MCP tool on a specific server.
+///
+/// Mirrors upstream `packages/protocol/src/agent-types.ts:548-552` and
+/// `packages/protocol/src/messages.ts:546-552`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpToolRef {
+    /// Always `"mcp"`.
+    pub kind: McpToolKind,
+    /// MCP server name (e.g. `"paseo"`).
+    pub server: String,
+    /// Tool name exposed by that server.
+    pub tool: String,
+}
+
+/// Per-agent tool policy persisted with the agent configuration.
+///
+/// Mirrors upstream `packages/protocol/src/agent-types.ts:554-556`,
+/// `packages/protocol/src/messages.ts:554-558`, and
+/// `packages/server/src/server/agent/agent-storage.ts:29-37`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolPolicy {
+    /// MCP tools preapproved for this agent.
+    pub preapproved: Vec<McpToolRef>,
+}
+
 /// The serializable subset of an agent's session configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +108,9 @@ pub struct AgentConfig {
     /// Selected thinking option, when one is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_option_id: Option<String>,
+    /// Per-agent tool policy, when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<ToolPolicy>,
 }
 
 /// The provider session a stored agent resumes from.
@@ -348,5 +388,92 @@ mod stored_tests {
         assert!(!agent.background);
         assert_eq!(agent.archived_at, None);
         assert!(agent.workspace_id.is_none());
+    }
+
+    #[test]
+    fn round_trips_stored_agent_with_tool_policy() {
+        let raw = r#"{
+  "id": "agt_policy",
+  "provider": "claude",
+  "cwd": "/tmp/project",
+  "createdAt": "2026-11-28T00:00:00Z",
+  "updatedAt": "2026-11-28T00:00:00Z",
+  "config": {
+    "toolPolicy": {
+      "preapproved": [
+        { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+      ]
+    }
+  }
+}"#;
+        let agent: StoredAgent = serde_json::from_str(raw).unwrap();
+        let expected = ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "paseo".to_string(),
+                tool: "list_workspaces".to_string(),
+            }],
+        };
+        assert_eq!(agent.config.tool_policy, Some(expected.clone()));
+
+        let serialized = serde_json::to_value(&agent).unwrap();
+        assert_eq!(
+            serialized["config"]["toolPolicy"],
+            serde_json::json!({
+                "preapproved": [
+                    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                ]
+            })
+        );
+
+        let reparsed: StoredAgent = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed.config.tool_policy, Some(expected));
+    }
+
+    #[test]
+    fn stored_agent_without_tool_policy_defaults_to_none_and_omits_on_serialize() {
+        let agent: StoredAgent = serde_json::from_str(STORED_RECORD).unwrap();
+        assert_eq!(agent.config.tool_policy, None);
+
+        let serialized = serde_json::to_value(&agent).unwrap();
+        assert!(
+            serialized["config"].get("toolPolicy").is_none(),
+            "config = {}",
+            serialized["config"]
+        );
+
+        let raw_null = r#"{
+  "id": "agt_null_policy",
+  "provider": "claude",
+  "cwd": "/tmp/project",
+  "createdAt": "2026-11-28T00:00:00Z",
+  "updatedAt": "2026-11-28T00:00:00Z",
+  "config": { "toolPolicy": null }
+}"#;
+        let null_agent: StoredAgent = serde_json::from_str(raw_null).unwrap();
+        assert_eq!(null_agent.config.tool_policy, None);
+    }
+
+    #[test]
+    fn tool_policy_rejects_wrong_kind_and_unknown_fields() {
+        let wrong_kind = r#"{
+  "preapproved": [
+    { "kind": "http", "server": "paseo", "tool": "list_workspaces" }
+  ]
+}"#;
+        assert!(serde_json::from_str::<ToolPolicy>(wrong_kind).is_err());
+
+        let unknown_on_policy = r#"{
+  "preapproved": [],
+  "extra": true
+}"#;
+        assert!(serde_json::from_str::<ToolPolicy>(unknown_on_policy).is_err());
+
+        let unknown_on_ref = r#"{
+  "preapproved": [
+    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces", "extra": 1 }
+  ]
+}"#;
+        assert!(serde_json::from_str::<ToolPolicy>(unknown_on_ref).is_err());
     }
 }

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+pub use paseo_model::agent::{McpToolKind, McpToolRef, ToolPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentSnapshot;
@@ -28,6 +29,9 @@ pub struct CreateAgentConfig {
     /// A title, or one made from the first prompt when absent.
     #[serde(default)]
     pub title: Option<String>,
+    /// Per-agent tool policy, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<ToolPolicy>,
 }
 
 /// `create_agent_request`, the legacy creation path.
@@ -186,4 +190,112 @@ pub struct AgentDeletedPayload {
     pub agent_id: String,
     /// Echo of the request id.
     pub request_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_agent_request_round_trips_tool_policy() {
+        let raw = json!({
+            "requestId": "req-1",
+            "config": {
+                "provider": "claude",
+                "cwd": "/tmp/project",
+                "toolPolicy": {
+                    "preapproved": [
+                        { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                    ]
+                }
+            }
+        });
+        let request: CreateAgentRequest = serde_json::from_value(raw).unwrap();
+        let expected = ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "paseo".to_string(),
+                tool: "list_workspaces".to_string(),
+            }],
+        };
+        assert_eq!(request.config.tool_policy, Some(expected.clone()));
+
+        let serialized = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serialized["config"]["toolPolicy"],
+            json!({
+                "preapproved": [
+                    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                ]
+            })
+        );
+
+        let reparsed: CreateAgentRequest = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed.config.tool_policy, Some(expected));
+    }
+
+    #[test]
+    fn create_agent_request_without_tool_policy_defaults_to_none_and_omits_key() {
+        let raw = json!({
+            "requestId": "req-2",
+            "config": {
+                "provider": "claude",
+                "cwd": "/tmp/project"
+            }
+        });
+        let request: CreateAgentRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(request.config.tool_policy, None);
+
+        let serialized = serde_json::to_value(&request).unwrap();
+        assert!(
+            serialized["config"].get("toolPolicy").is_none(),
+            "config = {}",
+            serialized["config"]
+        );
+    }
+
+    #[test]
+    fn create_agent_request_rejects_invalid_kind_or_unknown_field_in_tool_policy() {
+        let wrong_kind = json!({
+            "requestId": "req-3",
+            "config": {
+                "provider": "claude",
+                "cwd": "/tmp/project",
+                "toolPolicy": {
+                    "preapproved": [
+                        { "kind": "http", "server": "paseo", "tool": "list_workspaces" }
+                    ]
+                }
+            }
+        });
+        assert!(serde_json::from_value::<CreateAgentRequest>(wrong_kind).is_err());
+
+        let unknown_on_policy = json!({
+            "requestId": "req-4",
+            "config": {
+                "provider": "claude",
+                "cwd": "/tmp/project",
+                "toolPolicy": {
+                    "preapproved": [],
+                    "denied": []
+                }
+            }
+        });
+        assert!(serde_json::from_value::<CreateAgentRequest>(unknown_on_policy).is_err());
+
+        let unknown_on_ref = json!({
+            "requestId": "req-5",
+            "config": {
+                "provider": "claude",
+                "cwd": "/tmp/project",
+                "toolPolicy": {
+                    "preapproved": [
+                        { "kind": "mcp", "server": "paseo", "tool": "list_workspaces", "extra": true }
+                    ]
+                }
+            }
+        });
+        assert!(serde_json::from_value::<CreateAgentRequest>(unknown_on_ref).is_err());
+    }
 }

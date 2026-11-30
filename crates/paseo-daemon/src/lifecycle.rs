@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use paseo_model::agent::{AgentConfig, AgentStatus, StoredAgent};
+use paseo_model::agent::{AgentConfig, AgentStatus, McpToolRef, StoredAgent, ToolPolicy};
 use paseo_proto::lifecycle::{
     CancelAgentPayload, CancelAgentRequest, CancelAgentResponse, CreateAgentRequest,
     SendAgentMessagePayload, SendAgentMessageRequest, SendAgentMessageResponse,
@@ -37,12 +37,44 @@ fn provisional_title(prompt: &str) -> Option<String> {
     Some(collapsed.chars().take(TITLE_LIMIT).collect())
 }
 
-/// What a create request must satisfy before anything is written: the workspace it belongs to
-/// and the permission mode it starts in.
+/// The validated fields needed to construct a new [`StoredAgent`].
+struct ValidatedCreate {
+    workspace_id: String,
+    mode: String,
+    tool_policy: Option<ToolPolicy>,
+}
+
+/// Validates and trims `toolPolicy.preapproved` entries, mirroring upstream
+/// `packages/protocol/src/messages.ts:546-558` (`.trim().min(1)` on `server` and `tool`).
+fn normalize_tool_policy(policy: Option<&ToolPolicy>) -> Result<Option<ToolPolicy>, String> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    let mut preapproved = Vec::with_capacity(policy.preapproved.len());
+    for grant in &policy.preapproved {
+        let server = grant.server.trim();
+        if server.is_empty() {
+            return Err("Invalid toolPolicy: grant server must not be empty".to_string());
+        }
+        let tool = grant.tool.trim();
+        if tool.is_empty() {
+            return Err("Invalid toolPolicy: grant tool must not be empty".to_string());
+        }
+        preapproved.push(McpToolRef {
+            kind: grant.kind,
+            server: server.to_string(),
+            tool: tool.to_string(),
+        });
+    }
+    Ok(Some(ToolPolicy { preapproved }))
+}
+
+/// What a create request must satisfy before anything is written: the workspace it belongs to,
+/// the permission mode it starts in, and its normalized tool policy.
 async fn validate(
     state: &Arc<DaemonState>,
     request: &CreateAgentRequest,
-) -> Result<(String, String), String> {
+) -> Result<ValidatedCreate, String> {
     let config = &request.config;
     if config.provider != CLAUDE {
         return Err(format!("Unsupported provider: {}", config.provider));
@@ -71,17 +103,21 @@ async fn validate(
     if !CLAUDE_MODES.contains(&mode.as_str()) {
         return Err(format!("Unknown mode: {mode}"));
     }
+    let tool_policy = normalize_tool_policy(config.tool_policy.as_ref())?;
     if providers::find_claude(state.claude_binary.as_deref()).is_none() {
         return Err(StartError::MissingBinary.to_string());
     }
-    Ok((workspace_id, mode))
+    Ok(ValidatedCreate {
+        workspace_id,
+        mode,
+        tool_policy,
+    })
 }
 
 /// The record of a new agent: idle, with no session until Claude Code reports one.
 fn new_record(
     request: &CreateAgentRequest,
-    workspace_id: String,
-    mode: String,
+    validated: ValidatedCreate,
     prompt: Option<&str>,
 ) -> StoredAgent {
     let config = &request.config;
@@ -90,7 +126,7 @@ fn new_record(
         id: uuid::Uuid::new_v4().to_string(),
         provider: CLAUDE.to_string(),
         cwd: config.cwd.clone(),
-        workspace_id: Some(workspace_id),
+        workspace_id: Some(validated.workspace_id),
         created_at: now.clone(),
         updated_at: now.clone(),
         last_activity_at: Some(now),
@@ -104,11 +140,12 @@ fn new_record(
         metadata: serde_json::Map::new(),
         last_status: AgentStatus::Idle,
         resume_on_startup: None,
-        last_mode_id: Some(mode.clone()),
+        last_mode_id: Some(validated.mode.clone()),
         config: AgentConfig {
-            mode_id: Some(mode),
+            mode_id: Some(validated.mode),
             model: config.model.clone().filter(|model| !model.is_empty()),
             thinking_option_id: config.thinking_option_id.clone(),
+            tool_policy: validated.tool_policy,
         },
         launch_env: None,
         runtime_info: None,
@@ -136,7 +173,7 @@ pub async fn create_agent(
     request: &CreateAgentRequest,
 ) -> SessionMessage {
     let request_id = request.request_id.as_str();
-    let (workspace_id, mode) = match validate(state, request).await {
+    let validated = match validate(state, request).await {
         Ok(checked) => checked,
         Err(error) => return failed(request_id, error),
     };
@@ -146,7 +183,7 @@ pub async fn create_agent(
         .as_deref()
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty());
-    let agent = new_record(request, workspace_id, mode, prompt);
+    let agent = new_record(request, validated, prompt);
     let agent_id = agent.id.clone();
     if let Err(error) = insert_agent(state, agent).await {
         return failed(request_id, format!("Could not store the agent: {error}"));
@@ -278,4 +315,227 @@ pub async fn cancel_agent(
             },
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use paseo_model::agent::{McpToolKind, McpToolRef, ToolPolicy};
+    use paseo_model::workspace::Workspace;
+    use paseo_proto::lifecycle::CreateAgentConfig;
+    use paseo_store::{DaemonConfig, PaseoHome};
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::records::record_path;
+
+    struct Scratch {
+        root: PathBuf,
+        state: Arc<DaemonState>,
+        cwd: String,
+    }
+
+    impl Scratch {
+        async fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("paseo-lifecycle-{}", uuid::Uuid::new_v4()));
+            let home_root = root.join("home");
+            let work_dir = root.join("work");
+            let claude_bin = root.join("fake-claude");
+            std::fs::create_dir_all(&work_dir).expect("create scratch work dir");
+            std::fs::write(&claude_bin, b"stub").expect("create stub binary");
+
+            let cwd = work_dir.to_string_lossy().into_owned();
+            let state = DaemonState::new(
+                PaseoHome::at(home_root),
+                DaemonConfig::default(),
+                "127.0.0.1:0".to_string(),
+                None,
+                Some(root.join("claude-config")),
+                Some(claude_bin),
+            );
+            let workspace: Workspace = serde_json::from_value(json!({
+                "workspaceId": "wks_1",
+                "projectId": "prj_1",
+                "cwd": cwd,
+                "kind": "directory",
+                "displayName": "work",
+                "createdAt": "2026-11-28T00:00:00Z",
+                "updatedAt": "2026-11-28T00:00:00Z",
+                "archivedAt": null,
+            }))
+            .expect("workspace");
+            state.workspaces.write().await.push(workspace);
+            Self { root, state, cwd }
+        }
+
+        fn request(&self, tool_policy: Option<ToolPolicy>) -> CreateAgentRequest {
+            CreateAgentRequest {
+                request_id: "req-1".to_string(),
+                config: CreateAgentConfig {
+                    provider: CLAUDE.to_string(),
+                    cwd: self.cwd.clone(),
+                    mode_id: None,
+                    model: None,
+                    thinking_option_id: None,
+                    title: Some("Policy agent".to_string()),
+                    tool_policy,
+                },
+                workspace_id: Some("wks_1".to_string()),
+                initial_prompt: None,
+                client_message_id: None,
+                labels: BTreeMap::new(),
+                background: None,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_agent_trims_and_persists_tool_policy_and_omits_it_from_snapshot() {
+        let scratch = Scratch::new().await;
+        let request = scratch.request(Some(ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "  paseo  ".to_string(),
+                tool: "\tlist_workspaces\n".to_string(),
+            }],
+        }));
+
+        let answer = create_agent(&scratch.state, &request).await;
+        let (agent_id, snapshot) = match answer {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload:
+                    StatusPayload::AgentCreated {
+                        agent_id, agent, ..
+                    },
+            })) => (agent_id, agent),
+            other => panic!("expected AgentCreated, got {other:?}"),
+        };
+
+        // Upstream AgentSnapshotPayloadSchema does not expose toolPolicy.
+        let snapshot_json = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert!(
+            snapshot_json.get("toolPolicy").is_none(),
+            "snapshot must not contain toolPolicy: {snapshot_json}"
+        );
+
+        let expected = ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "paseo".to_string(),
+                tool: "list_workspaces".to_string(),
+            }],
+        };
+
+        let in_memory = scratch
+            .state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .cloned()
+            .expect("agent in memory");
+        assert_eq!(in_memory.config.tool_policy, Some(expected.clone()));
+
+        let path = record_path(&scratch.state.home, &in_memory);
+        let raw = std::fs::read_to_string(&path).expect("read record");
+        let on_disk_json: Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(
+            on_disk_json["config"]["toolPolicy"],
+            json!({
+                "preapproved": [
+                    { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                ]
+            })
+        );
+
+        let reloaded: StoredAgent = serde_json::from_str(&raw).expect("reload stored agent");
+        assert_eq!(reloaded.config.tool_policy, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn create_agent_rejects_blank_server_or_tool_in_tool_policy() {
+        let scratch = Scratch::new().await;
+
+        let blank_server = scratch.request(Some(ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "   ".to_string(),
+                tool: "list_workspaces".to_string(),
+            }],
+        }));
+        match create_agent(&scratch.state, &blank_server).await {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreateFailed { error, .. },
+            })) => assert!(
+                error.to_lowercase().contains("server"),
+                "error should name server: {error}"
+            ),
+            other => panic!("expected AgentCreateFailed for blank server, got {other:?}"),
+        }
+
+        let blank_tool = scratch.request(Some(ToolPolicy {
+            preapproved: vec![McpToolRef {
+                kind: McpToolKind::Mcp,
+                server: "paseo".to_string(),
+                tool: " \t ".to_string(),
+            }],
+        }));
+        match create_agent(&scratch.state, &blank_tool).await {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreateFailed { error, .. },
+            })) => assert!(
+                error.to_lowercase().contains("tool"),
+                "error should name tool: {error}"
+            ),
+            other => panic!("expected AgentCreateFailed for blank tool, got {other:?}"),
+        }
+
+        assert!(scratch.state.agents.read().await.is_empty());
+        assert!(
+            !scratch.state.home.agents_path().exists(),
+            "failed creates must not write any agent record on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_agent_without_tool_policy_omits_key_on_disk() {
+        let scratch = Scratch::new().await;
+        let request = scratch.request(None);
+
+        let answer = create_agent(&scratch.state, &request).await;
+        let agent_id = match answer {
+            SessionMessage::Known(KnownMessage::Status(StatusMessage {
+                payload: StatusPayload::AgentCreated { agent_id, .. },
+            })) => agent_id,
+            other => panic!("expected AgentCreated, got {other:?}"),
+        };
+
+        let in_memory = scratch
+            .state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .cloned()
+            .expect("agent in memory");
+        assert_eq!(in_memory.config.tool_policy, None);
+
+        let path = record_path(&scratch.state.home, &in_memory);
+        let raw = std::fs::read_to_string(&path).expect("read record");
+        assert!(
+            !raw.contains("toolPolicy"),
+            "record without policy should omit toolPolicy: {raw}"
+        );
+    }
 }

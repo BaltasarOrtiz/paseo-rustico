@@ -303,3 +303,103 @@ async fn page_limit_reports_more_entries() {
     assert_eq!(payload["pageInfo"]["nextCursor"], json!(null));
     assert_eq!(payload["pageInfo"]["prevCursor"], json!(null));
 }
+
+#[tokio::test]
+async fn create_agent_request_persists_trimmed_tool_policy_and_rejects_blank_grants() {
+    let home = scratch_home_with_agents();
+    let fake_claude = home.root().join("fake-claude");
+    fs::write(&fake_claude, b"stub").expect("write stub claude binary");
+    let harness = Harness::start_full(home, None, None, Some(fake_claude)).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "create_agent_request",
+            "requestId": "create-policy-1",
+            "workspaceId": "ws_active",
+            "config": {
+                "provider": "claude",
+                "cwd": "H:/GitHub Projects/paseo-rustico",
+                "title": "Policy WS",
+                "toolPolicy": {
+                    "preapproved": [
+                        { "kind": "mcp", "server": " paseo ", "tool": " list_workspaces " }
+                    ]
+                }
+            }
+        }
+    }))
+    .await;
+
+    let created = ws.next_json().await;
+    assert_eq!(created["message"]["type"], "status");
+    assert_eq!(created["message"]["payload"]["status"], "agent_created");
+    assert_eq!(
+        created["message"]["payload"]["requestId"],
+        "create-policy-1"
+    );
+    assert!(
+        created["message"]["payload"]["agent"]
+            .get("toolPolicy")
+            .is_none(),
+        "AgentSnapshot must not expose toolPolicy: {created}"
+    );
+    let created_id = created["message"]["payload"]["agentId"]
+        .as_str()
+        .expect("agentId")
+        .to_string();
+
+    let file_name = format!("{created_id}.json");
+    let record_file = fs::read_dir(harness.home.agents_path())
+        .expect("read agents dir")
+        .flatten()
+        .map(|entry| entry.path().join(&file_name))
+        .find(|path| path.is_file())
+        .expect("created agent record file persisted to disk");
+    let stored: paseo_model::agent::StoredAgent =
+        serde_json::from_str(&fs::read_to_string(&record_file).expect("read record file"))
+            .expect("parse stored agent");
+    let policy = stored
+        .config
+        .tool_policy
+        .as_ref()
+        .expect("toolPolicy persisted");
+    assert_eq!(policy.preapproved.len(), 1);
+    assert_eq!(policy.preapproved[0].server, "paseo");
+    assert_eq!(policy.preapproved[0].tool, "list_workspaces");
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "create_agent_request",
+            "requestId": "create-policy-2",
+            "workspaceId": "ws_active",
+            "config": {
+                "provider": "claude",
+                "cwd": "H:/GitHub Projects/paseo-rustico",
+                "toolPolicy": {
+                    "preapproved": [
+                        { "kind": "mcp", "server": "paseo", "tool": "   " }
+                    ]
+                }
+            }
+        }
+    }))
+    .await;
+
+    let failed = ws.next_json().await;
+    assert_eq!(failed["message"]["type"], "status");
+    assert_eq!(
+        failed["message"]["payload"]["status"],
+        "agent_create_failed"
+    );
+    let error = failed["message"]["payload"]["error"]
+        .as_str()
+        .expect("error string");
+    assert!(
+        error.to_lowercase().contains("tool"),
+        "error must name tool: {error}"
+    );
+}

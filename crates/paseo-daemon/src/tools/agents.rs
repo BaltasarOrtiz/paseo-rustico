@@ -563,6 +563,7 @@ async fn create_agent(
             model: Some(model.to_string()),
             thinking_option_id: args.settings.thinking_option_id,
             title: Some(title),
+            tool_policy: None,
         },
         workspace_id: Some(workspace_id),
         initial_prompt: Some(prompt),

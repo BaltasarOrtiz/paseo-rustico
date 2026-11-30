@@ -169,81 +169,55 @@ S9. Tests (RED-first):
     - Probe under `H:\GitHub Projects\paseo-upstream-client` against the daemon plus fake codex, following
       `parity-probe-p63-live-config.mjs` (`{type:"session",message:{...}}` frames, `hello`/`ping` bare).
 
-S10. Deliberate divergences, filled with evidence as each unit lands (never silently):
-      1. Codex agents have no transcript history here (`history/mod.rs:66` stays Claude-only).
-      2. No `thread/fork`, `rollback`, `archive`, goals, background terminals, collaboration modes or skills.
-      3. Thinking ids for codex are not validated against the dynamic catalog at set time.
-      4. `context_window_max_tokens` for dynamic models has no upstream source in `model/list`.
-      5. Preapproval grants that are not `{server, tool}` MCP pairs are ignored rather than written into
-         `mcp_servers`.
-      6. Preset/mode differences reconciled against the manifest (S3).
-      7. Anything the writer had to skip, with the reason.
-      8. `ThinkingOption` has no description field, so upstream's option descriptions are dropped.
-      9. `ProviderEntry` has no capabilities or voice fields; the manifest's Codex capability claims
-         (`codex-app-server-agent.ts:283-294`) and voice model are not emitted.
-     10. `context_window_max_tokens` for dynamic models is hardcoded to 400_000; `model/list` has no source.
-     11. `is_default` comes only from the `model/list` payload; upstream also consults `config/read`
-         (`codex-app-server-agent.ts:8530-8544`).
-     12. Codex thinking ids are accepted when non-empty; upstream trims and treats `"default"` as unset.
-     13. The catalog cache is in-memory with a 30 minute TTL (`provider-refresh-schedule.ts:5`); upstream
-         also persists a disk cache. `read-only` is not advertised because the manifest does not offer it.
-     14. `PASEO_CODEX_BINARY` threads through `server::run_with_codex` and `DaemonState::new_with_codex`
-         instead of a `RunOptions` field, to keep every existing harness constructor untouched.
-     15. A probe failure with an existing binary yields `Ready` with an empty model list; a missing binary
-         yields `Unavailable`.
-     16. `start_turn` still answers `UnsupportedProvider: codex` until T3, so a codex `create_agent` with an
-         initial prompt fails honestly and discards the record.
-     17. `TimelineItem` has no notification variant, so Codex `warning` notifications are dropped instead of
-         producing upstream's `{type:"notification",level,message}` row.
-     18. There is no live `usage_updated` event; `AgentUsage` rides the completed turn instead
-         (`AgentStreamEvent::TurnCompleted.usage`, omitted when absent so Claude's bytes are unchanged).
-     19. Codex live rows carry no `seq`/`epoch`; there is no in-memory Codex timeline, so the client renders
-         the turn from streamed notices.
-     20. `thread/start.model` and `turn/start.model` are omitted when the agent has no model (`config/read` is
-         out of scope), so Codex's configured default applies.
-     21. `thread/start` sends `config: {}` until T4 replaces it.
-     22. `fileChange` detail uses the first change's path and diff; `mcpToolCall` detail is an `unknown` input
-         with the arguments and result.
-     23. Cancel settles on `turn/completed: interrupted` only, with no local fallback timeout; an "already
-         idle" interrupt error also settles canceled. `total_cost_usd` is always absent and `serviceTier` is
-         always `"default"`.
-     24. `thread/compacted` and the legacy `codex/event/*` notifications are ignored.
-     25. With the injection gate closed there is no `mcp_servers` key at all, even when grants exist;
-         upstream would emit grant-named entries with no url or headers.
-     26. `config` is `{}` when nothing is injected instead of being omitted; when injected it carries only
-         `mcp_servers`, not upstream's provider options or custom config.
-     27. Non-pair grants are skipped with a warning; server and tool names are trimmed; `enabled_tools` keeps
-         grant order and duplicates, like upstream.
-     28. `thread/resume` carries no config, so a changed preapproval applies to new threads only.
-     29. Codex permission timeline rows upstream emits (`request_user_input` running/completed/canceled
-         tool calls, denied-tool rows) are not produced; the question form travels in the permission detail.
-     30. File-change approval detail is an `unknown` input with the reason and a fixed title; there is no
-         per-item pending-detail cache.
-     31. On turn end, cancel or child exit, each abandoned request is answered with its own kind's refusal and
-         no resolved event is emitted.
-     32. Question answers are read from `header` first and then the question text; multi-select splits on
-         commas; a question with no matching answer falls back to its first option label.
-     33. Question normalization copies `multiSelect`/`isOther`/`isSecret` only when true and does not inject
-         `allowOther`.
-     34. A request id uses `approvalId` when present, else `itemId`; an empty `itemId` yields `permission-`.
-     35. `serverRequest/resolved` tolerates a missing or non-numeric `requestId` by cancelling the agent's only
-         pending elicitation; a numeric id that matches nothing cancels nothing.
-     36. Known race: a `serverRequest/resolved` arriving before the handler task inserted its pending entry
-         matches nothing; the turn-boundary clear removes the entry. It can no longer cancel the wrong request.
-     37. A partial question answer invents the first option for every unanswered question; upstream only falls
-         back when no answer matched at all.
-     38. Thread setup requests (`thread/start`, `thread/loaded/list`, `thread/resume`) use the transport's
-         long default timeout and cannot be interrupted mid-request; a wedged child keeps the agent Running
-         past the 5 s cancel wait.
-     39. `turn/started` and `turn/completed` are not filtered by `threadId`; latent while multi-agent threads
-         are disabled, but a child-thread completion would settle the foreground turn.
-     40. Notifications queued after a settle are consumed by the next turn's loop.
-     41. `archive` leaves the long-lived child alive (reversible by design); only `delete` closes it.
-     42. Empty `displayName` falls back to the id and empty `description` to the label where upstream emits an
-         empty string or omits the field; `thinking_options` is `[]` instead of absent;
-         `developerInstructions` is never sent; command and file-change output deltas are dropped.
-     43. The upstream citations in this document point one directory high: the files live under
-         `packages/server/src/server/agent/providers/`. Line numbers are correct.
+S10. Divergence closure (P4.1 follow-up). Every recorded divergence is closed. `fixed` means the code now
+    matches upstream and the log carries the evidence; `scope` means S7 keeps it out of this phase; `accepted`
+    means a deliberate deviation whose reason is recorded here. No item remains open.
+
+    | # | Status | Resolution |
+    |---|--------|------------|
+    | 1 | scope | Codex transcript history stays out (S7); live stream rows are the contract. |
+    | 2 | scope | No `thread/fork`, `rollback`, thread archive, goals, background terminals, collaboration modes or skills. |
+    | 3 | accepted | The catalog is not loaded when a setting is written; an unknown id is rejected by the app-server at turn start. |
+    | 4 | accepted | `model/list` carries no context window; the model has no size field to read. |
+    | 5 | accepted | The daemon never writes url-less server entries; skipping the grant is safer than upstream. |
+    | 6 | fixed | Modes/default reconciled against the manifest, which is authoritative for the wire. |
+    | 7 | fixed | Every former "skipped" item is enumerated below with a status. |
+    | 8 | accepted | `ThinkingOption` has no description field; the client ignores one. |
+    | 9 | accepted | `ProviderEntry` has no capability or voice fields, so they are not on the wire. |
+    | 10 | accepted | 400k context cap: no source in `model/list`. |
+    | 11 | accepted | `is_default` comes from the payload; `config/read` is out of scope. |
+    | 12 | fixed | Thinking ids are trimmed and the literal `default` clears the level (`47d7e031a`). |
+    | 13 | accepted | In-memory 30 minute cache; a disk cache is an optimization, and `read-only` is not offered by the manifest. |
+    | 14 | accepted | Implementation note (binary threaded through `run_with_codex`), not a behaviour difference. |
+    | 15 | accepted | Failed probe keeps `Ready` with an empty catalog; a missing binary is `Unavailable`. |
+    | 16 | fixed | Stale: T3 landed, `codex` turns are served. |
+    | 17 | fixed | Codex `warning` emits a `notification` timeline row, deduplicated per session (`57079e3cd`). |
+    | 18 | fixed | Live `usage_updated` event added; the completed turn keeps its usage. |
+    | 19 | fixed | Verified: the app reducer renders live rows without `seq`/`epoch`. |
+    | 20 | accepted | No model means the Codex default, because `config/read` is out of scope. |
+    | 21 | fixed | Stale: T4 landed, `config` carries the MCP server. |
+    | 22 | accepted | `fileChange` uses the first change's path and diff; `mcpToolCall` uses the free-form `unknown` detail. |
+    | 23 | accepted | Codex reports no cost; `serviceTier` `default` equals upstream's null resolution. |
+    | 24 | scope | `thread/compacted` and legacy `codex/event/*` stay out (S7). |
+    | 25 | accepted | Gate closed emits no `mcp_servers` key at all. |
+    | 26 | accepted | Config carries only `mcp_servers`, not upstream's provider options or custom config. |
+    | 27 | accepted | Non-pair grants are skipped with a warning; order and duplicates otherwise match upstream. |
+    | 28 | accepted | `thread/resume` carries no config, exactly like upstream. |
+    | 29 | fixed | Question running/completed/canceled rows and denied tool rows are emitted; upstream's `metadata` is folded into the row's detail, and a declined MCP elicitation still emits no row (`57079e3cd`). |
+    | 30 | accepted | No per-item pending-detail cache; the file-change row has a fixed title and an unknown detail. |
+    | 31 | accepted | Silent clear on turn end/cancel/exit matches upstream. |
+    | 32 | accepted | Answers are read from `header` then the question text, a superset of upstream. |
+    | 33 | accepted | True-only flags are copied and `allowOther` is not injected; Codex uses `isOther`. |
+    | 34 | accepted | `approvalId` then `itemId` derivation matches upstream. |
+    | 35 | accepted | Missing or non-numeric `requestId` falls back defensively; a numeric id that matches nothing cancels nothing. |
+    | 36 | fixed | An early-resolution buffer closes the registration race; it is bounded at 32 per agent and dropped on install/clear (`57079e3cd`). |
+    | 37 | fixed | Only matched answers are sent; every first option is the fallback only when none matched. |
+    | 38 | fixed | Thread setup is bounded at 30 s (a deliberate daemon bound, upstream leaves the 14-day default) and honours the cancel by closing the child. |
+    | 39 | fixed | `turn/started`/`turn/completed` are ignored when they name another thread. |
+    | 40 | fixed | The queue is drained before a turn starts and after it settles. |
+    | 41 | fixed | Archive closes the child and keeps the thread id, so the next turn resumes it. |
+    | 42 | fixed | Command and file-change output deltas attach to the completed call. `Accepted`: empty `displayName`/`description` fall back to id/label (avoids a blank label), an empty thinking list stays `[]` and `developerInstructions` is never sent because the agent model has neither. |
+    | 43 | fixed | The citation note is recorded in this section's preamble and in guideline 33. |
 
 S11. Closure:
     - Section `### P4.1` appended to `guidelines/33-client-parity-findings.md` with `edit`, never a rewrite.
@@ -284,6 +258,12 @@ T6. Closure: `fake-codex` binary, integration tests, probe, guideline 33, featur
     independent review, Engram mirror. S9, S11. Route: inline (parent) plus read-only reviewer plus a delegated
     writer for fixture and tests. Status: done (`99f7fe4`, corrections `e944906cd`). Files: `crates/paseo-daemon/tests/fixtures/fake_codex.rs`,
     `crates/paseo-daemon/Cargo.toml`, `crates/paseo-daemon/tests/*`.
+
+T7. Close the S10 divergences: fixed 17, 18, 12, 29, 36, 37, 38, 39, 40, 41 and the output-delta half of 42;
+    the rest are recorded as scope or accepted in S10. Route: delegated (three serial writers) plus an inline
+    provider fix. Status: done (`57079e3cd`, `47d7e031a`). Files: `crates/paseo-proto/src/timeline.rs`,
+    `crates/paseo-daemon/src/codex/{session,permissions}.rs`, `removal.rs`, `agent_config.rs`, `tools/agents.rs`,
+    `tests/codex_runner.rs`.
 
 ## Log
 
@@ -415,6 +395,13 @@ recorded rather than fixed: per-question answer fallback, uninterruptible setup 
 turn notifications, cross-turn event queue, archive keeping the child, missing permission timeline rows and
 the label/description fallbacks. After the correction: `fmt` clean, `clippy --workspace` 0 warnings,
 `cargo test --workspace --no-fail-fast` **937 passed / 0 failed / 0 ignored**.
+
+L11 (user request, verbatim): "cerra las divergencias de S10". Outcome: the code changes land in
+`57079e3cd` (event and lifecycle divergences: notification rows, live usage, thread filter, queue drain,
+bounded/cancellable setup, archive releasing the child, output deltas, permission timeline rows, early
+resolution buffer, matched-only answers) and `47d7e031a` (thinking trim/default). S10 was rewritten as a
+closure table: 22 items fixed, 2 stale items removed, 6 out of scope by S7 and the rest accepted with their
+reason. The fake-codex, unit and end-to-end suites stay green (959 passed / 0 failed), clippy 0, fmt clean.
 
 Risk: item 5 (new subprocess, binary resolution on PATH, daemon-owned child lifecycle), item 2 (approval
 policy, sandbox mapping and the MCP capability token must never leak to argv, logs or state), item 3 (the

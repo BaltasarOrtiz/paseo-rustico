@@ -2535,8 +2535,12 @@ Deliberate divergences (full list in the feature document's S10):
 7. Thread setup requests use the transport's long default timeout and cannot be interrupted mid-request;
    `turn/started`/`turn/completed` are not filtered by `threadId` (latent while multi-agent threads are off);
    notifications queued after a settle are consumed by the next turn.
-8. Permission timeline rows upstream emits (running/completed question cards, denied-tool rows) are not
-   produced.
+Follow-up closure (`57079e3cd`, `47d7e031a`): warning rows, live `usage_updated` events, thread-filtered
+turn notifications, boundary queue draining, bounded and cancellable thread setup, archive releasing the
+child, streamed output deltas, permission timeline rows (question cards and denied tool rows), matched-only
+answers and thinking-id normalization are now served. The remaining entries are out of S7 scope (Codex
+history, fork/rollback, goals, terminals, collaboration modes, skills) or accepted with a recorded reason in
+the feature document's S10 closure table.
 
 #### Probe evidence
 

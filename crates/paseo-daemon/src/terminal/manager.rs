@@ -264,6 +264,13 @@ impl TerminalManager {
         true
     }
 
+    /// Announces that one terminal's directory entry changed, such as after a rename.
+    pub fn announce(&self, id: &str) {
+        let _ = self.registry.events.send(TerminalEvent::Changed {
+            terminal_id: id.to_string(),
+        });
+    }
+
     /// Kills every terminal. The daemon calls this when it stops.
     pub fn shutdown(&self) {
         let terminals: Vec<Arc<Terminal>> = self
@@ -350,6 +357,21 @@ mod tests {
         }
         manager.kill(terminal.id());
         assert_eq!(manager.list(None, None), Vec::new());
+    }
+
+    #[test]
+    fn a_title_reported_by_the_shell_reaches_the_directory_entry() {
+        let manager = TerminalManager::new();
+        let (program, args) = echo("title-probe");
+        let spec = CreateSpec {
+            command: Some(program),
+            args,
+            ..CreateSpec::shell(std::env::temp_dir().to_string_lossy().into_owned(), None)
+        };
+        let terminal = manager.create(&spec).expect("spawn");
+        terminal.feed(b"\x1b]2;fed-title\x07");
+        assert_eq!(terminal.info().title.as_deref(), Some("fed-title"));
+        manager.kill(terminal.id());
     }
 
     #[test]

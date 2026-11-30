@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -277,6 +277,152 @@ async fn an_unsubscribed_directory_stops_receiving_pushes() {
     ask(
         &mut ws,
         json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": id }),
+        "kill_terminal_response",
+    )
+    .await;
+}
+
+/// Writes to a terminal without attaching first, which upstream also allows.
+async fn type_into(ws: &mut Ws, terminal_id: &str, data: &str) {
+    ws.send(json!({ "type": "session", "message": {
+        "type": "terminal_input",
+        "terminalId": terminal_id,
+        "message": { "type": "input", "data": data }
+    } }))
+    .await;
+}
+
+async fn capture(ws: &mut Ws, terminal_id: &str, extra: Value) -> Value {
+    let mut message = json!({
+        "type": "capture_terminal_request",
+        "requestId": "cap-1",
+        "terminalId": terminal_id
+    });
+    if let Some(object) = extra.as_object() {
+        for (key, value) in object {
+            message[key] = value.clone();
+        }
+    }
+    ask(ws, message, "capture_terminal_response").await["payload"].clone()
+}
+
+#[tokio::test]
+async fn capture_serves_the_requested_lines_and_counts_every_one() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+    let terminal_id = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await["terminal"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    type_into(&mut ws, &terminal_id, "echo capture-marker\r").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut payload = capture(&mut ws, &terminal_id, json!({})).await;
+    while !payload["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .any(|line| {
+            line.as_str()
+                .is_some_and(|text| text.contains("capture-marker"))
+        })
+    {
+        assert!(
+            Instant::now() < deadline,
+            "capture never saw the output: {payload}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        payload = capture(&mut ws, &terminal_id, json!({})).await;
+    }
+    assert!(payload["totalLines"].as_u64().expect("total") > 0);
+
+    // The shell prints a fresh prompt after the echo, so the marker is in the last few lines.
+    let tail = capture(&mut ws, &terminal_id, json!({ "start": -4, "end": -1 })).await;
+    let tail_lines = tail["lines"].as_array().expect("lines");
+    assert!(tail_lines.len() <= 4, "tail = {tail}");
+    assert!(
+        tail_lines.iter().any(|line| line
+            .as_str()
+            .is_some_and(|text| text.contains("capture-marker"))),
+        "tail = {tail}"
+    );
+
+    let missing = capture(&mut ws, "term_unknown", json!({})).await;
+    assert_eq!(missing["lines"], json!([]));
+    assert_eq!(missing["totalLines"], 0);
+    ask(
+        &mut ws,
+        json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": terminal_id }),
+        "kill_terminal_response",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rename_sets_the_title_and_reports_the_refusals() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+    let terminal_id = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await["terminal"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let renamed = ask(
+        &mut ws,
+        json!({ "type": "terminal.rename.request", "requestId": "r-1",
+                "terminalId": terminal_id, "title": "  Build  " }),
+        "terminal.rename.response",
+    )
+    .await;
+    assert_eq!(renamed["payload"]["success"], true, "renamed = {renamed}");
+    assert_eq!(renamed["payload"]["error"], Value::Null);
+
+    let listed = ask(
+        &mut ws,
+        json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
+        "list_terminals_response",
+    )
+    .await;
+    assert_eq!(listed["payload"]["terminals"][0]["title"], "Build");
+
+    let empty = ask(
+        &mut ws,
+        json!({ "type": "terminal.rename.request", "requestId": "r-2",
+                "terminalId": terminal_id, "title": "   " }),
+        "terminal.rename.response",
+    )
+    .await;
+    assert_eq!(empty["payload"]["error"], "Title is required");
+
+    let long = "x".repeat(201);
+    let too_long = ask(
+        &mut ws,
+        json!({ "type": "terminal.rename.request", "requestId": "r-3",
+                "terminalId": terminal_id, "title": long }),
+        "terminal.rename.response",
+    )
+    .await;
+    assert_eq!(too_long["payload"]["error"], "Title is too long");
+
+    let unknown = ask(
+        &mut ws,
+        json!({ "type": "terminal.rename.request", "requestId": "r-4",
+                "terminalId": "term_unknown", "title": "Nope" }),
+        "terminal.rename.response",
+    )
+    .await;
+    assert_eq!(unknown["payload"]["error"], "Terminal not found");
+    ask(
+        &mut ws,
+        json!({ "type": "kill_terminal_request", "requestId": "k-1", "terminalId": terminal_id }),
         "kill_terminal_response",
     )
     .await;

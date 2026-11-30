@@ -41,13 +41,14 @@ use paseo_proto::rpc::{codes, RpcError};
 use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, SessionMessage};
 use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
 use paseo_proto::terminal::{
-    CreateTerminalPayload, CreateTerminalRequest, CreateTerminalResponse, KillTerminalPayload,
-    KillTerminalRequest, KillTerminalResponse, ListTerminalsResponse, ReplayBeginPayload,
-    ResizeIntent, RestoreMode, SubscribeTerminalPayload, SubscribeTerminalRequest,
-    SubscribeTerminalResponse, SubscribeTerminalsRequest, TerminalClientMessage,
-    TerminalInputRequest, TerminalRestore, TerminalSize, TerminalStreamExit,
-    TerminalStreamExitPayload, TerminalsChanged, TerminalsChangedPayload,
-    UnsubscribeTerminalRequest,
+    CaptureTerminalPayload, CaptureTerminalRequest, CaptureTerminalResponse, CreateTerminalPayload,
+    CreateTerminalRequest, CreateTerminalResponse, KillTerminalPayload, KillTerminalRequest,
+    KillTerminalResponse, ListTerminalsResponse, RenameTerminalPayload, RenameTerminalRequest,
+    RenameTerminalResponse, ReplayBeginPayload, ResizeIntent, RestoreMode,
+    SubscribeTerminalPayload, SubscribeTerminalRequest, SubscribeTerminalResponse,
+    SubscribeTerminalsRequest, TerminalClientMessage, TerminalInputRequest, TerminalRestore,
+    TerminalSize, TerminalStreamExit, TerminalStreamExitPayload, TerminalsChanged,
+    TerminalsChangedPayload, UnsubscribeTerminalRequest,
 };
 use paseo_proto::timeline::{
     AgentStreamEvent, AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
@@ -450,6 +451,52 @@ fn kill_terminal(state: &Arc<DaemonState>, request: &KillTerminalRequest) -> Ses
             request_id: request.request_id.clone(),
         },
     }))
+}
+
+/// Answers one capture request. An unknown terminal is empty, never an error.
+fn capture_terminal(state: &Arc<DaemonState>, request: &CaptureTerminalRequest) -> SessionMessage {
+    let (lines, total_lines) = state.terminals.get(&request.terminal_id).map_or_else(
+        || (Vec::new(), 0),
+        |terminal| terminal.capture_lines(request.start, request.end),
+    );
+    SessionMessage::Known(KnownMessage::CaptureTerminalResponse(
+        CaptureTerminalResponse {
+            payload: CaptureTerminalPayload {
+                terminal_id: request.terminal_id.clone(),
+                lines,
+                total_lines,
+                request_id: request.request_id.clone(),
+            },
+        },
+    ))
+}
+
+/// Answers one rename request, announcing the new title to the directory.
+fn rename_terminal(state: &Arc<DaemonState>, request: &RenameTerminalRequest) -> SessionMessage {
+    let respond = |success: bool, error: Option<&str>| {
+        SessionMessage::Known(KnownMessage::TerminalRenameResponse(
+            RenameTerminalResponse {
+                payload: RenameTerminalPayload {
+                    request_id: request.request_id.clone(),
+                    success,
+                    error: error.map(ToString::to_string),
+                },
+            },
+        ))
+    };
+    let title = request.title.trim();
+    if title.is_empty() {
+        return respond(false, Some("Title is required"));
+    }
+    if title.chars().count() > 200 {
+        return respond(false, Some("Title is too long"));
+    }
+    let Some(terminal) = state.terminals.get(&request.terminal_id) else {
+        return respond(false, Some("Terminal not found"));
+    };
+    terminal.set_title(title);
+    state.terminals.announce(&request.terminal_id);
+    respond(true, None)
 }
 
 /// Attaches a socket to one terminal, answering the slot and queueing the restore.
@@ -1494,6 +1541,12 @@ async fn terminal_reply(
         SessionMessage::Known(KnownMessage::TerminalInput(request)) => {
             apply_terminal_input(state, request, &subscriptions.socket_key);
             None
+        }
+        SessionMessage::Known(KnownMessage::CaptureTerminalRequest(request)) => {
+            Some(capture_terminal(state, request))
+        }
+        SessionMessage::Known(KnownMessage::TerminalRenameRequest(request)) => {
+            Some(rename_terminal(state, request))
         }
         _ => return None,
     };

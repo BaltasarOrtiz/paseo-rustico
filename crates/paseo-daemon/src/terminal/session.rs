@@ -31,13 +31,13 @@ pub enum TerminalError {
 pub struct Terminal {
     id: String,
     name: Mutex<String>,
-    title: Mutex<Option<String>>,
+    title: Arc<Mutex<Option<String>>>,
     cwd: String,
     workspace_id: Option<String>,
     created_at: String,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    screen: Mutex<vt100::Parser>,
+    screen: Mutex<vt100::Parser<TitleCallbacks>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     /// The socket that last claimed the viewport.
     owner: Mutex<Option<String>>,
@@ -72,12 +72,20 @@ impl Terminal {
         child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     ) -> Self {
         let (rows, cols) = non_zero(size);
-        let mut parser = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
+        let title = Arc::new(Mutex::new(None));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            rows,
+            cols,
+            SCROLLBACK_ROWS,
+            TitleCallbacks {
+                title: Arc::clone(&title),
+            },
+        );
         parser.screen_mut().set_scrollback(SCROLLBACK_ROWS);
         Self {
             id,
             name: Mutex::new(name),
-            title: Mutex::new(None),
+            title,
             cwd,
             workspace_id,
             created_at,
@@ -250,6 +258,36 @@ impl Terminal {
             .contents_formatted()
     }
 
+    /// Replaces the title.
+    pub fn set_title(&self, title: &str) {
+        let text = title.trim().to_string();
+        *self.title.lock().unwrap_or_else(PoisonError::into_inner) =
+            (!text.is_empty()).then_some(text);
+    }
+
+    /// Lines of the screen, resolved the way upstream resolves them
+    /// (`terminal-capture.ts:15-59`).
+    #[must_use]
+    pub fn capture_lines(&self, start: Option<i64>, end: Option<i64>) -> (Vec<String>, u64) {
+        let screen = self.screen.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines: Vec<String> = screen
+            .screen()
+            .contents()
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        let total = lines.len() as u64;
+        if lines.is_empty() {
+            return (Vec::new(), total);
+        }
+        let first = resolve_capture_index(start, lines.len(), true);
+        let last = resolve_capture_index(end, lines.len(), false);
+        if first > last {
+            return (Vec::new(), total);
+        }
+        (lines[first..=last].to_vec(), total)
+    }
+
     /// Marks the process as gone.
     pub(crate) fn mark_exited(&self) {
         self.exited.store(true, Ordering::Release);
@@ -274,11 +312,42 @@ impl Drop for Terminal {
     }
 }
 
+/// Keeps the title the shell reports through OSC 0/2.
+pub(crate) struct TitleCallbacks {
+    title: Arc<Mutex<Option<String>>>,
+}
+
+impl vt100::Callbacks for TitleCallbacks {
+    fn set_window_title(&mut self, _screen: &mut vt100::Screen, title: &[u8]) {
+        let text = String::from_utf8_lossy(title).trim().to_string();
+        *self.title.lock().unwrap_or_else(PoisonError::into_inner) =
+            (!text.is_empty()).then_some(text);
+    }
+}
+
 /// The viewport as the screen type wants it, never zero.
 fn non_zero(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
     let rows = NonZeroU16::new(size.rows).unwrap_or(NonZeroU16::MIN);
     let cols = NonZeroU16::new(size.cols).unwrap_or(NonZeroU16::MIN);
     (rows, cols)
+}
+
+/// One capture index, counting from the end when negative and clamped to the screen.
+fn resolve_capture_index(requested: Option<i64>, total: usize, start: bool) -> usize {
+    let fallback = if start { 0 } else { total - 1 };
+    let Some(requested) = requested else {
+        return fallback;
+    };
+    let resolved = if requested < 0 {
+        i64::try_from(total).unwrap_or(i64::MAX) + requested
+    } else {
+        requested
+    };
+    if resolved < 0 {
+        return 0;
+    }
+    let resolved = usize::try_from(resolved).unwrap_or(usize::MAX);
+    resolved.min(total - 1)
 }
 
 /// The queries a console sends and the answers it expects (`terminal.ts:812-851`).

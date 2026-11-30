@@ -78,6 +78,13 @@ impl std::fmt::Display for StartError {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Completed(Option<AgentUsage>),
+    /// A failed turn that still reported the tokens it used.
+    FailedWithUsage {
+        /// What failed.
+        error: String,
+        /// The tokens the provider reported.
+        usage: AgentUsage,
+    },
     Failed(String),
     Canceled,
 }
@@ -685,10 +692,11 @@ async fn on_line(
 
 /// A `result` line: a success that is not flagged as an error ends the turn well.
 fn result_outcome(message: &Value) -> Outcome {
+    let usage = usage_of(message);
     let is_error = message.get("is_error").and_then(Value::as_bool) == Some(true);
     let subtype = message.get("subtype").and_then(Value::as_str);
     if subtype == Some("success") && !is_error {
-        return Outcome::Completed(None);
+        return Outcome::Completed(usage);
     }
     let text = message
         .get("result")
@@ -708,7 +716,29 @@ fn result_outcome(message: &Value) -> Outcome {
         })
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "the turn failed".to_string());
-    Outcome::Failed(text)
+    match usage {
+        Some(usage) => Outcome::FailedWithUsage { error: text, usage },
+        None => Outcome::Failed(text),
+    }
+}
+
+/// The tokens a Claude `result` line reports, when it reports any
+/// (`providers/claude/agent.ts:2374-2387`).
+fn usage_of(message: &Value) -> Option<AgentUsage> {
+    let usage = message.get("usage")?;
+    let number = |field: &str| usage.get(field).and_then(Value::as_u64);
+    let parsed = AgentUsage {
+        input_tokens: number("input_tokens"),
+        cached_input_tokens: number("cache_read_input_tokens"),
+        output_tokens: number("output_tokens"),
+        total_cost_usd: message.get("total_cost_usd").and_then(Value::as_f64),
+        context_window_max_tokens: None,
+        context_window_used_tokens: None,
+    };
+    (parsed.input_tokens.is_some()
+        || parsed.cached_input_tokens.is_some()
+        || parsed.output_tokens.is_some())
+    .then_some(parsed)
 }
 
 /// Stores the session Claude Code reported, so the next turn resumes it.
@@ -757,6 +787,11 @@ async fn finish_turn(
             Some(AttentionReason::Error),
             Some(reason.clone()),
         ),
+        Outcome::FailedWithUsage { error, .. } => (
+            AgentStatus::Error,
+            Some(AttentionReason::Error),
+            Some(error.clone()),
+        ),
         Outcome::Canceled => (AgentStatus::Idle, None, None),
     };
     let mut settled = false;
@@ -790,6 +825,18 @@ async fn finish_turn(
 
     let provider = provider.to_string();
     let turn_id = turn_id.to_string();
+    // A failed turn that used tokens says so before it says it failed
+    // (providers/claude/agent.ts:5441-5443, 5465-5472).
+    if let Outcome::FailedWithUsage { usage, .. } = &outcome {
+        notify(
+            state,
+            agent_id,
+            AgentStreamEvent::UsageUpdated {
+                provider: provider.clone(),
+                usage: usage.clone(),
+            },
+        );
+    }
     notify(
         state,
         agent_id,
@@ -799,11 +846,13 @@ async fn finish_turn(
                 turn_id,
                 usage,
             },
-            Outcome::Failed(error) => AgentStreamEvent::TurnFailed {
-                provider,
-                turn_id,
-                error,
-            },
+            Outcome::Failed(error) | Outcome::FailedWithUsage { error, .. } => {
+                AgentStreamEvent::TurnFailed {
+                    provider,
+                    turn_id,
+                    error,
+                }
+            }
             Outcome::Canceled => AgentStreamEvent::TurnCanceled {
                 provider,
                 turn_id,
@@ -1099,5 +1148,41 @@ mod tests {
             codex_mcp_endpoint(&closed, &agent).await.is_none(),
             "paseoTools.enabled=false closes the gate for Codex too"
         );
+    }
+
+    #[test]
+    fn a_result_line_carries_its_usage_on_success_and_on_failure() {
+        let succeeded = json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "done",
+            "usage": { "input_tokens": 12, "cache_read_input_tokens": 3, "output_tokens": 4 },
+            "total_cost_usd": 0.02
+        });
+        match result_outcome(&succeeded) {
+            Outcome::Completed(Some(usage)) => {
+                assert_eq!(usage.input_tokens, Some(12));
+                assert_eq!(usage.cached_input_tokens, Some(3));
+                assert_eq!(usage.output_tokens, Some(4));
+                assert_eq!(usage.total_cost_usd, Some(0.02));
+                assert_eq!(usage.context_window_max_tokens, None);
+            }
+            other => panic!("expected usage on a completed turn, got {other:?}"),
+        }
+
+        let failed = json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "result": "the turn failed",
+            "usage": { "input_tokens": 7, "output_tokens": 2 }
+        });
+        match result_outcome(&failed) {
+            Outcome::FailedWithUsage { error, usage } => {
+                assert_eq!(error, "the turn failed");
+                assert_eq!(usage.input_tokens, Some(7));
+                assert_eq!(usage.output_tokens, Some(2));
+            }
+            other => panic!("expected usage on a failed turn, got {other:?}"),
+        }
+
+        let plain = json!({ "type": "result", "subtype": "error_during_execution" });
+        assert!(matches!(result_outcome(&plain), Outcome::Failed(_)));
     }
 }

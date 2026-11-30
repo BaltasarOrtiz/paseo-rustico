@@ -1056,3 +1056,90 @@ async fn a_live_patch_stops_mcp_injection_on_the_next_turn() {
         "the turn after the patch must not be handed the server: {second_args}"
     );
 }
+
+/// Subscribes to one agent's directory and timeline, so its live events arrive.
+async fn watch_agent(ws: &mut Ws, id: &str) {
+    let listed = ask(
+        ws,
+        json!({ "type": "fetch_agents_request", "requestId": "list", "subscribe": {} }),
+    )
+    .await;
+    assert_eq!(listed["type"], "fetch_agents_response");
+    let sub = ask(
+        ws,
+        json!({ "type": "agent.timeline.set_subscription.request", "requestId": "s",
+                "agentIds": [id] }),
+    )
+    .await;
+    assert_eq!(sub["type"], "agent.timeline.set_subscription.response");
+}
+
+/// The turn events of one prompt, up to the one that settles it.
+async fn collect_turn_events(ws: &mut Ws, id: &str, prompt: &str) -> Vec<Value> {
+    watch_agent(ws, id).await;
+    send(ws, id, prompt, &json!({})).await;
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next_json())
+            .await
+            .expect("a frame must arrive");
+        let message = &frame["message"];
+        if message["type"] != "agent_stream" || message["payload"]["event"]["type"] == "timeline" {
+            continue;
+        }
+        let event = message["payload"]["event"].clone();
+        let settled = matches!(
+            event["type"].as_str(),
+            Some("turn_completed" | "turn_failed" | "turn_canceled")
+        );
+        events.push(event);
+        if settled {
+            return events;
+        }
+    }
+    panic!("the turn never settled: {events:?}");
+}
+
+fn event_types(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| event["type"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_completed_turn_carries_its_usage() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent = created_agent(&create(&mut ws, &fixture, &json!({})).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+
+    let events = collect_turn_events(&mut ws, &id, "hello").await;
+    assert_eq!(event_types(&events), vec!["turn_started", "turn_completed"]);
+    let usage = &events[1]["usage"];
+    assert_eq!(usage["inputTokens"], 12, "events = {events:?}");
+    assert_eq!(usage["cachedInputTokens"], 3);
+    assert_eq!(usage["outputTokens"], 4);
+    assert_eq!(usage["totalCostUsd"], 0.02);
+}
+
+#[tokio::test]
+async fn a_failed_turn_reports_its_usage_before_it_fails() {
+    let fixture = start().await;
+    let mut ws = connect(&fixture).await;
+    let agent = created_agent(&create(&mut ws, &fixture, &json!({})).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+
+    let events = collect_turn_events(&mut ws, &id, "!fail").await;
+    assert_eq!(
+        event_types(&events),
+        vec!["turn_started", "usage_updated", "turn_failed"],
+        "events = {events:?}"
+    );
+    let usage = &events[1]["usage"];
+    assert_eq!(usage["inputTokens"], 12);
+    assert_eq!(usage["cachedInputTokens"], 3);
+    assert_eq!(usage["outputTokens"], 4);
+    assert_eq!(events[2]["error"], "the fake turn failed");
+}

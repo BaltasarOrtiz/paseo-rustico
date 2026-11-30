@@ -289,12 +289,16 @@ fn main() {
     if prompt.starts_with("!fail") {
         emit(&json!({
             "type": "result", "subtype": "success", "is_error": true,
-            "result": "the fake turn failed", "session_id": session_id
+            "result": "the fake turn failed", "session_id": session_id,
+            "usage": { "input_tokens": 12, "cache_read_input_tokens": 3, "output_tokens": 4 },
+            "total_cost_usd": 0.02
         }));
     } else {
         emit(&json!({
             "type": "result", "subtype": "success", "is_error": false,
-            "result": answer, "session_id": session_id
+            "result": answer, "session_id": session_id,
+            "usage": { "input_tokens": 12, "cache_read_input_tokens": 3, "output_tokens": 4 },
+            "total_cost_usd": 0.02
         }));
     }
 

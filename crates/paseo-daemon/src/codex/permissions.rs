@@ -5,9 +5,10 @@
 //! held in this module's own registry — never Claude's stdin registry — and answered with the
 //! literal shape its method expects.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use paseo_proto::permissions::{PermissionKind, PermissionRequest, PermissionResponse};
+use paseo_proto::timeline::{TimelineItem, ToolCall, ToolCallStatus};
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
@@ -62,10 +63,66 @@ pub struct PendingCodexPermission {
     pub provider: String,
     /// The child's numeric JSON-RPC id, which is what `serverRequest/resolved` names.
     pub request_id: u64,
+    /// The question the app was shown, which is what a denied request's timeline row repeats.
+    pub request: PermissionRequest,
     /// How the answer is written.
     pub kind: PendingKind,
     /// Hands the JSON-RPC result to the task that answers the child.
     pub decide: oneshot::Sender<Value>,
+}
+
+/// A resolution the child sent before its handler registered the request it names.
+///
+/// The transport answers every child request in a task of its own, so a `serverRequest/resolved`
+/// written right after its elicitation can reach the turn loop before that task has inserted the
+/// pending entry. Numeric ids never repeat within one child, so an entry can only ever match the
+/// request it names. The daemon instance is part of the key because this buffer is process-wide,
+/// and `install` and `clear_agent` drop one instance's entries.
+static EARLY_RESOLUTIONS: LazyLock<Mutex<Vec<(String, String, u64)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// How many early resolutions are held; a child resolves far fewer before its handlers run.
+const EARLY_RESOLUTION_LIMIT: usize = 32;
+
+fn early_resolutions() -> std::sync::MutexGuard<'static, Vec<(String, String, u64)>> {
+    EARLY_RESOLUTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps a resolution that found nothing yet, so the request it names is canceled when it arrives.
+fn remember_early_resolution(state: &DaemonState, agent_id: &str, request_id: u64) {
+    let mut early = early_resolutions();
+    let daemon = state.timeline_epoch.as_str();
+    early.retain(|(instance, agent, id)| {
+        !(instance == daemon && agent == agent_id && *id == request_id)
+    });
+    if early.len() >= EARLY_RESOLUTION_LIMIT {
+        early.remove(0);
+    }
+    early.push((daemon.to_string(), agent_id.to_string(), request_id));
+}
+
+/// Takes the resolution the child sent for `request_id` before the request was registered.
+fn take_early_resolution(state: &DaemonState, agent_id: &str, request_id: u64) -> bool {
+    let mut early = early_resolutions();
+    let daemon = state.timeline_epoch.as_str();
+    let found = early.iter().position(|(instance, agent, id)| {
+        instance == daemon && agent == agent_id && *id == request_id
+    });
+    found.map(|index| early.remove(index)).is_some()
+}
+
+fn forget_early_resolutions(state: &DaemonState, agent_id: &str) {
+    let daemon = state.timeline_epoch.as_str();
+    early_resolutions().retain(|(instance, agent, _)| !(instance == daemon && agent == agent_id));
+}
+
+/// Whether any pending request of the agent carries the child's numeric id.
+fn request_is_pending(state: &DaemonState, agent_id: &str, request_id: u64) -> bool {
+    registry(state)
+        .values()
+        .any(|entry| entry.agent_id == agent_id && entry.request_id == request_id)
 }
 
 fn registry(
@@ -92,6 +149,8 @@ enum Kind {
 /// Every handler holds its question in this module's registry, so Claude's stdin writer can never
 /// answer a Codex request and this registry can never answer one of Claude's.
 pub fn install(transport: &CodexTransport, state: &Arc<DaemonState>, agent_id: &str) {
+    // A new child restarts its request ids at 1, so nothing held from a previous one may survive.
+    forget_early_resolutions(state, agent_id);
     for (method, kind) in [
         (COMMAND_APPROVAL, Kind::Command),
         (FILE_CHANGE_APPROVAL, Kind::FileChange),
@@ -137,18 +196,28 @@ async fn ask(
 ) -> Result<Value, String> {
     let id = permission.id.clone();
     let provider = permission.provider.clone();
+    let cancellable = matches!(kind, PendingKind::Elicitation);
+    let refused = withdrawal(&kind);
     let (decide, decided) = oneshot::channel();
     registry(state).insert(
-        (agent_id.to_string(), id),
+        (agent_id.to_string(), id.clone()),
         PendingCodexPermission {
             agent_id: agent_id.to_string(),
-            provider,
+            provider: provider.clone(),
             request_id,
+            request: permission.clone(),
             kind,
             decide,
         },
     );
     crate::permissions::announce_request(state, agent_id, &permission).await;
+    if cancellable && take_early_resolution(state, agent_id, request_id) {
+        // The child withdrew this request before this task registered it. The app has just seen
+        // the request, so answering it now is the resolution the turn loop would have made.
+        let _ = take_pending(state, &id, Some(agent_id));
+        crate::permissions::settle_request(state, agent_id, &id, &provider, &withdrawn()).await;
+        return Ok(refused);
+    }
     decided
         .await
         .map_err(|_| "Codex permission request was withdrawn".to_string())
@@ -250,6 +319,11 @@ async fn user_input(
 ) -> Result<Value, String> {
     let item_id = text(params, "itemId").unwrap_or_default();
     let questions = ready_questions(params.get("questions").unwrap_or(&Value::Null));
+    crate::codex::session::emit(
+        state,
+        agent_id,
+        question_call(&item_id, &questions, ToolCallStatus::Running, None, None),
+    );
     let mut metadata = identity_metadata(params);
     metadata.insert("itemId".to_string(), json!(item_id));
     metadata.insert("questions".to_string(), Value::Array(questions.clone()));
@@ -412,6 +486,187 @@ fn formatted_questions(questions: &[Value]) -> String {
         .to_string()
 }
 
+/// The `Answers:` block upstream appends to a completed question row.
+fn answers_text(answers: &Map<String, Value>) -> Option<String> {
+    if answers.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = answers
+        .iter()
+        .map(|(id, values)| {
+            let labels = values
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!("{id}: {labels}")
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// The question row upstream emits for a `request_user_input` form
+/// (`codex-app-server-agent.ts:1388-1444`).
+fn question_call(
+    call_id: &str,
+    questions: &[Value],
+    status: ToolCallStatus,
+    answers: Option<&Map<String, Value>>,
+    error: Option<Value>,
+) -> TimelineItem {
+    let form = formatted_questions(questions);
+    let text = answers
+        .filter(|_| status == ToolCallStatus::Completed)
+        .and_then(answers_text)
+        .map_or_else(
+            || form.clone(),
+            |answers| format!("{form}\n\nAnswers:\n{answers}"),
+        );
+    let mut detail = Map::from_iter([
+        ("type".to_string(), json!("plain_text")),
+        ("text".to_string(), json!(text)),
+        ("icon".to_string(), json!("brain")),
+        ("questions".to_string(), Value::Array(questions.to_vec())),
+    ]);
+    // `ToolCall` has no metadata field here, so the questions and answers upstream keeps there
+    // travel in the detail the row already carries.
+    if let Some(answers) = answers {
+        detail.insert("answers".to_string(), Value::Object(answers.clone()));
+    }
+    TimelineItem::ToolCall(ToolCall {
+        call_id: call_id.to_string(),
+        name: "request_user_input".to_string(),
+        detail: Value::Object(detail),
+        status,
+        error,
+    })
+}
+
+/// The tool name upstream shows for a denied request (`codex-app-server-agent.ts:5455-5463`).
+fn denied_name(name: &str) -> &str {
+    match name {
+        "CodexBash" => "shell",
+        "CodexFileChange" => "apply_patch",
+        other => other,
+    }
+}
+
+/// The failed row upstream emits when the app refuses a tool request
+/// (`codex-app-server-agent.ts:5450-5484`).
+fn denied_call(request: &PermissionRequest, response: &PermissionResponse) -> TimelineItem {
+    let message = match response {
+        PermissionResponse::Deny { message, .. } => message
+            .clone()
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "Permission denied".to_string()),
+        PermissionResponse::Allow { .. } => "Permission denied".to_string(),
+    };
+    let mut detail = request.detail.clone().unwrap_or_else(|| {
+        json!({
+            "type": "unknown",
+            "input": request.input.clone().map_or(Value::Null, Value::Object),
+            "output": null,
+        })
+    });
+    if let Some(detail) = detail.as_object_mut() {
+        detail.insert("permissionRequestId".to_string(), json!(request.id));
+        detail.insert("denied".to_string(), json!(true));
+    }
+    TimelineItem::ToolCall(ToolCall {
+        call_id: request.id.clone(),
+        name: denied_name(&request.name).to_string(),
+        detail,
+        status: ToolCallStatus::Failed,
+        error: Some(json!({ "message": message })),
+    })
+}
+
+/// The labels each question was answered with, keyed by question id, as the row carries them.
+fn answer_labels(answered: &Value) -> Map<String, Value> {
+    answered
+        .as_object()
+        .map(|answers| {
+            answers
+                .iter()
+                .filter_map(|(id, value)| {
+                    value
+                        .get("answers")
+                        .map(|labels| (id.clone(), labels.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The call id upstream gives a question row: the item id the child named.
+fn question_call_id(request: &PermissionRequest) -> String {
+    request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("itemId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| request.id.clone(), str::to_string)
+}
+
+/// The row upstream emits when a question is answered (`codex-app-server-agent.ts:5319-5340`).
+fn question_answer_call(
+    request: &PermissionRequest,
+    questions: &[Value],
+    response: &PermissionResponse,
+) -> TimelineItem {
+    let call_id = question_call_id(request);
+    match response {
+        PermissionResponse::Allow { .. } => {
+            let labels = answer_labels(&answers(questions, Some(response)));
+            question_call(
+                &call_id,
+                questions,
+                ToolCallStatus::Completed,
+                Some(&labels),
+                None,
+            )
+        }
+        PermissionResponse::Deny {
+            interrupt: Some(true),
+            ..
+        } => question_call(&call_id, questions, ToolCallStatus::Canceled, None, None),
+        PermissionResponse::Deny { message, .. } => {
+            let message = message
+                .clone()
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "Question dismissed".to_string());
+            question_call(
+                &call_id,
+                questions,
+                ToolCallStatus::Failed,
+                None,
+                Some(json!({ "message": message })),
+            )
+        }
+    }
+}
+
+/// The timeline row a resolution adds, if any (`codex-app-server-agent.ts:5266-5270,5319-5340`).
+fn answered_call(
+    entry: &PendingCodexPermission,
+    response: &PermissionResponse,
+) -> Option<TimelineItem> {
+    match &entry.kind {
+        PendingKind::Tool => matches!(response, PermissionResponse::Deny { .. })
+            .then(|| denied_call(&entry.request, response)),
+        PendingKind::Question { questions } => {
+            Some(question_answer_call(&entry.request, questions, response))
+        }
+        PendingKind::Elicitation => None,
+    }
+}
+
 /// The label one question was answered with, as the app wrote it under the header or the text.
 fn chosen_labels(question: &Value, answers: &Map<String, Value>) -> Vec<String> {
     let raw = ["header", "question"].iter().find_map(|key| {
@@ -460,7 +715,21 @@ fn answers(questions: &[Value], response: Option<&PermissionResponse>) -> Value 
         })
         .and_then(|input| input.get("answers"))
         .and_then(Value::as_object);
-    let mut out = Map::new();
+    let matched = matched_answers(questions, provided);
+    // Upstream only invents an answer when nothing matched at all
+    // (`codex-app-server-agent.ts:5302-5316`).
+    if matched.is_empty() {
+        return first_options(questions);
+    }
+    Value::Object(matched)
+}
+
+/// The questions the app actually answered, keyed by question id.
+fn matched_answers(
+    questions: &[Value],
+    provided: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut matched = Map::new();
     for question in questions {
         let Some(id) = question.get("id").and_then(Value::as_str) else {
             continue;
@@ -468,10 +737,23 @@ fn answers(questions: &[Value], response: Option<&PermissionResponse>) -> Value 
         let labels = provided
             .map(|answers| chosen_labels(question, answers))
             .filter(|labels| !labels.is_empty())
-            .or_else(|| first_option(question).map(|label| vec![label]))
             .unwrap_or_default();
         if !labels.is_empty() {
-            out.insert(id.to_string(), json!({ "answers": labels }));
+            matched.insert(id.to_string(), json!({ "answers": labels }));
+        }
+    }
+    matched
+}
+
+/// Every question's first option, which upstream falls back to when no answer matched.
+fn first_options(questions: &[Value]) -> Value {
+    let mut out = Map::new();
+    for question in questions {
+        let Some(id) = question.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(label) = first_option(question) {
+            out.insert(id.to_string(), json!({ "answers": [label] }));
         }
     }
     Value::Object(out)
@@ -525,6 +807,9 @@ pub async fn resolve(
     let Some(entry) = take_pending(state, permission_id, agent_id) else {
         return false;
     };
+    if let Some(item) = answered_call(&entry, response) {
+        crate::codex::session::emit(state, &entry.agent_id, item);
+    }
     let result = match &entry.kind {
         PendingKind::Tool => tool_decision(response),
         PendingKind::Question { questions } => {
@@ -576,6 +861,7 @@ fn take_pending(
 /// The child is answered with a refusal so it stops waiting, but the app sees no resolution: it
 /// never answered, and upstream clears these without one too.
 pub async fn clear_agent(state: &Arc<DaemonState>, agent_id: &str) {
+    forget_early_resolutions(state, agent_id);
     let taken: Vec<((String, String), PendingCodexPermission)> = {
         let mut pending = registry(state);
         let keys: Vec<(String, String)> = pending
@@ -632,6 +918,11 @@ pub async fn resolve_server_request(
         },
     };
     let Some(id) = target else {
+        // The resolution can reach this loop before the spawned handler registered the request
+        // it names, so it is kept until that request arrives and cancels itself.
+        if let Some(named) = named.filter(|named| !request_is_pending(state, agent_id, *named)) {
+            remember_early_resolution(state, agent_id, named);
+        }
         tracing::debug!(
             ?named,
             pending = elicitations.len(),
@@ -652,7 +943,7 @@ mod tests {
         AgentPermissionResponseMessage, PermissionRequest, PermissionResponse,
     };
     use paseo_proto::session::{KnownMessage, SessionMessage};
-    use paseo_proto::timeline::AgentStreamEvent;
+    use paseo_proto::timeline::{AgentStreamEvent, TimelineItem, ToolCall, ToolCallStatus};
     use paseo_store::{DaemonConfig, PaseoHome};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
     use tokio::sync::{broadcast, mpsc};
@@ -822,28 +1113,41 @@ mod tests {
     }
 
     async fn asked(receiver: &mut broadcast::Receiver<AgentNotice>) -> PermissionRequest {
-        match next_event(receiver).await {
-            AgentStreamEvent::PermissionRequested { provider, request } => {
+        loop {
+            if let AgentStreamEvent::PermissionRequested { provider, request } =
+                next_event(receiver).await
+            {
                 assert_eq!(provider, "codex");
-                *request
+                return *request;
             }
-            other => panic!("expected a permission request, got {other:?}"),
         }
     }
 
     async fn answered(
         receiver: &mut broadcast::Receiver<AgentNotice>,
     ) -> (String, PermissionResponse) {
-        match next_event(receiver).await {
-            AgentStreamEvent::PermissionResolved {
+        loop {
+            if let AgentStreamEvent::PermissionResolved {
                 provider,
                 request_id,
                 resolution,
-            } => {
+            } = next_event(receiver).await
+            {
                 assert_eq!(provider, "codex");
-                (request_id, resolution)
+                return (request_id, resolution);
             }
-            other => panic!("expected a permission resolution, got {other:?}"),
+        }
+    }
+
+    async fn tool_call(receiver: &mut broadcast::Receiver<AgentNotice>) -> ToolCall {
+        loop {
+            if let AgentStreamEvent::Timeline {
+                item: TimelineItem::ToolCall(call),
+                ..
+            } = next_event(receiver).await
+            {
+                return call;
+            }
         }
     }
 
@@ -1358,5 +1662,171 @@ mod tests {
         let (id, resolution) = answered(&mut notices).await;
         assert_eq!(id, request.id);
         assert_eq!(resolution, allow());
+    }
+
+    fn three_questions() -> Vec<Value> {
+        ready_questions(&json!([
+            { "id": "q1", "header": "One", "question": "First?",
+              "options": [{ "label": "A" }, { "label": "B" }] },
+            { "id": "q2", "header": "Two", "question": "Second?",
+              "options": [{ "label": "C" }, { "label": "D" }] },
+            { "id": "q3", "header": "Three", "question": "Third?",
+              "options": [{ "label": "E" }, { "label": "F" }] }
+        ]))
+    }
+
+    fn allow_with_answers(answers: Value) -> PermissionResponse {
+        PermissionResponse::Allow {
+            selected_action_id: None,
+            updated_input: Some(Map::from_iter([("answers".to_string(), answers)])),
+            updated_permissions: None,
+        }
+    }
+
+    #[test]
+    fn a_partial_question_answer_delivers_only_the_matched_ones() {
+        let questions = three_questions();
+        let allow = allow_with_answers(json!({ "Two": "D" }));
+        assert_eq!(
+            answers(&questions, Some(&allow)),
+            json!({ "q2": { "answers": ["D"] } }),
+            "an answered question must not invent the other questions' first options"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_matches_no_question_falls_back_to_every_first_option() {
+        let questions = three_questions();
+        let allow = allow_with_answers(json!({ "Nope": "x" }));
+        assert_eq!(
+            answers(&questions, Some(&allow)),
+            json!({
+                "q1": { "answers": ["A"] },
+                "q2": { "answers": ["C"] },
+                "q3": { "answers": ["E"] }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_question_request_runs_and_completes_a_tool_call_row() {
+        let (state, agent, _scratch, _transport, child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(6, "item/tool/requestUserInput", &question_params());
+        let running = tool_call(&mut notices).await;
+        assert_eq!(running.call_id, "item_11");
+        assert_eq!(running.name, "request_user_input");
+        assert_eq!(running.status, ToolCallStatus::Running);
+        assert_eq!(running.error, None);
+        assert_eq!(running.detail["type"], "plain_text");
+        assert_eq!(running.detail["icon"], "brain");
+        assert_eq!(
+            running.detail["text"],
+            "Provider: Which provider should I use?\nOptions: Claude, Codex"
+        );
+        assert_eq!(running.detail["questions"][0]["id"], "q1");
+
+        let request = asked(&mut notices).await;
+        answer(
+            &state,
+            &agent.id,
+            &request.id,
+            allow_with_answers(json!({ "Provider": "Codex" })),
+        )
+        .await;
+        let completed = tool_call(&mut notices).await;
+        assert_eq!(completed.call_id, "item_11");
+        assert_eq!(completed.status, ToolCallStatus::Completed);
+        assert_eq!(completed.error, None);
+        let text = completed.detail["text"].as_str().expect("plain text");
+        assert!(text.ends_with("Answers:\nq1: Codex"), "{text}");
+        assert_eq!(completed.detail["answers"]["q1"][0], "Codex");
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_question_fails_its_tool_call_row() {
+        let (state, agent, _scratch, _transport, child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(6, "item/tool/requestUserInput", &question_params());
+        let request = asked(&mut notices).await;
+        answer(&state, &agent.id, &request.id, deny()).await;
+        let failed = tool_call(&mut notices).await;
+        assert_eq!(failed.call_id, "item_11");
+        assert_eq!(failed.status, ToolCallStatus::Failed);
+        assert_eq!(
+            failed.error.as_ref().unwrap()["message"],
+            "Question dismissed"
+        );
+        assert!(failed.detail.get("answers").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_question_cancels_its_tool_call_row() {
+        let (state, agent, _scratch, _transport, child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(6, "item/tool/requestUserInput", &question_params());
+        let request = asked(&mut notices).await;
+        answer(&state, &agent.id, &request.id, interrupt()).await;
+        let canceled = tool_call(&mut notices).await;
+        assert_eq!(canceled.status, ToolCallStatus::Canceled);
+        assert_eq!(canceled.error, None);
+    }
+
+    #[tokio::test]
+    async fn a_denied_command_fails_a_shell_row() {
+        let (state, agent, _scratch, _transport, child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(4, COMMAND, &command_params());
+        let request = asked(&mut notices).await;
+        answer(&state, &agent.id, &request.id, deny()).await;
+        let failed = tool_call(&mut notices).await;
+        assert_eq!(failed.call_id, "permission-apr_2");
+        assert_eq!(failed.name, "shell");
+        assert_eq!(failed.status, ToolCallStatus::Failed);
+        assert_eq!(
+            failed.error.as_ref().unwrap()["message"],
+            "Permission denied"
+        );
+        assert_eq!(failed.detail["type"], "shell");
+        assert_eq!(failed.detail["permissionRequestId"], "permission-apr_2");
+        assert_eq!(failed.detail["denied"], true);
+    }
+
+    #[tokio::test]
+    async fn a_denied_file_change_fails_an_apply_patch_row() {
+        let (state, agent, _scratch, _transport, child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        child.ask(
+            5,
+            "item/fileChange/requestApproval",
+            &json!({ "itemId": "item_9", "threadId": "thr_1", "turnId": "turn_1", "reason": "add a file" }),
+        );
+        let request = asked(&mut notices).await;
+        answer(&state, &agent.id, &request.id, deny()).await;
+        let failed = tool_call(&mut notices).await;
+        assert_eq!(failed.call_id, "permission-item_9");
+        assert_eq!(failed.name, "apply_patch");
+        assert_eq!(failed.status, ToolCallStatus::Failed);
+        assert_eq!(failed.detail["type"], "unknown");
+        assert_eq!(failed.detail["input"]["reason"], "add a file");
+    }
+
+    #[tokio::test]
+    async fn a_resolution_that_arrives_before_registration_still_cancels() {
+        let (state, agent, _scratch, _transport, mut child) = fixture().await;
+        let mut notices = state.agent_events.subscribe();
+        // The child withdrew the elicitation before the spawned handler task registered it.
+        assert!(!resolve_server_request(&state, &agent.id, &json!({ "requestId": 11 })).await);
+        child.ask(11, "mcpServer/elicitation/request", &form_elicitation());
+        let request = asked(&mut notices).await;
+        assert_eq!(request.name, "CodexMcpElicitation");
+        let response = child.next().await;
+        assert_eq!(response["id"], 11);
+        assert_eq!(
+            response["result"],
+            json!({ "action": "cancel", "content": null, "_meta": null })
+        );
+        assert_eq!(answered(&mut notices).await.0, request.id);
+        assert!(state.codex_permissions.lock().unwrap().is_empty());
     }
 }

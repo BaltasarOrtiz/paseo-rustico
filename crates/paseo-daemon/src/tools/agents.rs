@@ -1127,6 +1127,8 @@ fn append_line(lines: &mut Vec<String>, item: &TimelineItem) {
             }
         }
         TimelineItem::Compaction { .. } => lines.push(COMPACTED.to_string()),
+        // The curator upstream writes has no case for a notification row, so it shows nothing.
+        TimelineItem::Notification { .. } => {}
     }
 }
 

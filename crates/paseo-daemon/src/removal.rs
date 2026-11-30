@@ -93,6 +93,9 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
         return not_found(&request.request_id, agent_id, ARCHIVE_REQUEST);
     }
     cancel_turn(state, agent_id).await;
+    // The child holds a turn nobody will read now, so it goes the way a deleted agent's does.
+    // The record and its thread id stay, so the next turn resumes the thread on a fresh child.
+    crate::codex::session::forget(state, agent_id);
 
     let now = now_rfc3339();
     let updated = update_agent(state, agent_id, |agent| archive_record(agent, &now)).await;

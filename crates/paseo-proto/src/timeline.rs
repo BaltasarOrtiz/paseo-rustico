@@ -202,6 +202,16 @@ pub enum TimelineItem {
         /// Every task, in order.
         items: Vec<TodoItem>,
     },
+    /// A notice from the provider that is not part of the conversation.
+    ///
+    /// Upstream writes it as `{ "type": "notification", "level", "message" }`
+    /// (`codex-app-server-agent.ts:7052-7064`).
+    Notification {
+        /// `info`, `warning` or `error`.
+        level: String,
+        /// What the provider said.
+        message: String,
+    },
     /// The provider compacted its context.
     #[serde(rename_all = "camelCase")]
     Compaction {
@@ -411,6 +421,16 @@ pub enum AgentStreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<AgentUsage>,
     },
+    /// The provider reported the turn's token usage while it runs.
+    ///
+    /// Upstream emits it as `{ type: "usage_updated", provider, usage }`
+    /// (`codex-app-server-agent.ts:7131-7138`).
+    UsageUpdated {
+        /// The provider driving the agent.
+        provider: String,
+        /// The usage the provider just reported.
+        usage: AgentUsage,
+    },
     /// A turn failed.
     #[serde(rename_all = "camelCase")]
     TurnFailed {
@@ -504,4 +524,63 @@ pub struct TimelineReplacementPayload {
     /// The owned subscription this belongs to; absent for a legacy socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_notification_row_writes_upstreams_level_and_message() {
+        let item = TimelineItem::Notification {
+            level: "warning".to_string(),
+            message: "missing metadata".to_string(),
+        };
+        let value = serde_json::to_value(&item).expect("serialize");
+        assert_eq!(
+            value,
+            json!({ "type": "notification", "level": "warning", "message": "missing metadata" })
+        );
+        let back: TimelineItem = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(back, item);
+    }
+
+    #[test]
+    fn a_usage_update_carries_the_provider_and_the_usage() {
+        let usage = AgentUsage {
+            input_tokens: Some(10),
+            cached_input_tokens: Some(2),
+            output_tokens: Some(5),
+            total_cost_usd: None,
+            context_window_max_tokens: Some(400_000),
+            context_window_used_tokens: Some(17),
+        };
+        let event = AgentStreamEvent::UsageUpdated {
+            provider: "codex".to_string(),
+            usage: usage.clone(),
+        };
+        let value = serde_json::to_value(&event).expect("serialize");
+        assert_eq!(value["type"], "usage_updated");
+        assert_eq!(value["provider"], "codex");
+        assert_eq!(value["usage"]["inputTokens"], 10);
+        assert_eq!(value["usage"]["contextWindowUsedTokens"], 17);
+        let back: AgentStreamEvent = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn a_completed_turn_without_usage_still_omits_the_key() {
+        let event = AgentStreamEvent::TurnCompleted {
+            provider: "claude".to_string(),
+            turn_id: "turn_1".to_string(),
+            usage: None,
+        };
+        let value = serde_json::to_value(&event).expect("serialize");
+        assert_eq!(
+            value,
+            json!({ "type": "turn_completed", "provider": "claude", "turnId": "turn_1" })
+        );
+    }
 }

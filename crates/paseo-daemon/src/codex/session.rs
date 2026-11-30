@@ -13,6 +13,7 @@
 //! the notification receiver, so a unit test can drive a scripted app-server over
 //! `tokio::io::duplex` without a process.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -41,6 +42,11 @@ pub const TURN_START_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long `turn/interrupt` waits for its answer. Upstream uses 2 s
 /// (`codex-app-server-agent.ts:176`).
 pub const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a thread setup call (`thread/start`, `thread/loaded/list`, `thread/resume`) waits
+/// before the turn fails. Upstream leaves them on the transport's 14-day default, so a wedged child
+/// kept the agent busy; this bound is the daemon's own. The turn's cancel interrupts them too.
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why a Codex session could not be acquired.
 #[derive(Debug, PartialEq, Eq)]
@@ -182,7 +188,63 @@ pub struct CodexSession {
     transport: CodexTransport,
     events: UnboundedReceiver<CodexNotification>,
     thread_id: Option<String>,
+    buffers: Buffers,
     _connection: Option<CodexConnection>,
+}
+
+/// What a turn accumulates while it runs.
+#[derive(Default)]
+struct Buffers {
+    /// Warnings already shown. Upstream drops a repeat for the life of the agent
+    /// (`codex-app-server-agent.ts:7052-7059`), so this one is never cleared.
+    warnings: BTreeSet<String>,
+    /// Command output streamed for a call that has not completed yet.
+    command_output: HashMap<String, String>,
+    /// File-change output streamed for a call that has not completed yet.
+    file_change_output: HashMap<String, String>,
+}
+
+impl Buffers {
+    /// Whether this warning is the first one with that text.
+    fn warning_is_new(&mut self, message: &str) -> bool {
+        self.warnings.insert(message.to_string())
+    }
+
+    /// Keeps a chunk of command output until the call that produced it completes.
+    fn push_command(&mut self, id: &str, text: &str) {
+        self.command_output
+            .entry(id.to_string())
+            .or_default()
+            .push_str(text);
+    }
+
+    /// Keeps a chunk of file-change output until the call that produced it completes.
+    fn push_file_change(&mut self, id: &str, text: &str) {
+        self.file_change_output
+            .entry(id.to_string())
+            .or_default()
+            .push_str(text);
+    }
+
+    /// The output streamed for a call, taken once the call completes.
+    fn take_output(&mut self, id: &str) -> Option<String> {
+        self.command_output
+            .remove(id)
+            .or_else(|| self.file_change_output.remove(id))
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Drops what a call streamed before it was announced again.
+    fn forget_output(&mut self, id: &str) {
+        self.command_output.remove(id);
+        self.file_change_output.remove(id);
+    }
+
+    /// Drops what belongs to one turn. The warnings stay: they are the session's, not the turn's.
+    fn end_turn(&mut self) {
+        self.command_output.clear();
+        self.file_change_output.clear();
+    }
 }
 
 /// One agent's long-lived child, shared between the runner and later units.
@@ -306,6 +368,7 @@ async fn create(
             transport,
             events,
             thread_id,
+            buffers: Buffers::default(),
             _connection: Some(connection),
         }),
     }))
@@ -331,7 +394,48 @@ pub async fn run_turn(
     result
 }
 
-/// The turn itself: thread, `turn/start`, then notifications until it settles.
+/// Why a thread setup call did not produce an answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetupError {
+    /// The caller cancelled the turn while the call was in flight.
+    Canceled,
+    /// The call failed or timed out; the message names the method.
+    Failed(String),
+}
+
+impl SetupError {
+    /// Prefixes a failure with what the turn was doing. A cancel stays a cancel.
+    fn wrap(self, context: &str) -> Self {
+        match self {
+            Self::Canceled => Self::Canceled,
+            Self::Failed(message) => Self::Failed(format!("{context}: {message}")),
+        }
+    }
+}
+
+/// Runs one thread setup call, bounded by `timeout` and interrupted by the turn's cancel.
+async fn setup_request(
+    transport: &CodexTransport,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<Value, SetupError> {
+    let call = transport.request_with_timeout(method, params, timeout);
+    tokio::pin!(call);
+    tokio::select! {
+        answer = &mut call => answer.map_err(|error| SetupError::Failed(error.to_string())),
+        _ = &mut *cancelled => Err(SetupError::Canceled),
+    }
+}
+
+/// Throws away what the child wrote after a settlement: those notices belong to no turn, and
+/// reading them here would put them inside the next one.
+fn drain(session: &mut CodexSession) {
+    while session.events.try_recv().is_ok() {}
+}
+
+/// The turn itself, with the per-turn buffers dropped around it whatever happens.
 async fn drive(
     session: &mut CodexSession,
     state: &Arc<DaemonState>,
@@ -339,12 +443,35 @@ async fn drive(
     prompt: &str,
     cancelled: oneshot::Receiver<()>,
 ) -> TurnResult {
+    let result = drive_turn(session, state, agent, prompt, cancelled).await;
+    drain(session);
+    session.buffers.end_turn();
+    result
+}
+
+/// Thread, `turn/start`, then notifications until the turn settles.
+async fn drive_turn(
+    session: &mut CodexSession,
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+    prompt: &str,
+    cancelled: oneshot::Receiver<()>,
+) -> TurnResult {
     let mut cancelled = cancelled;
+    drain(session);
     if cancelled.try_recv().is_ok() {
         return TurnResult::Canceled;
     }
-    if let Err(error) = ensure_thread(session, state, agent).await {
-        return TurnResult::Failed(error);
+    if let Err(error) = ensure_thread(session, state, agent, &mut cancelled).await {
+        return match error {
+            SetupError::Canceled => {
+                // A setup call nobody waits for anymore would leave the child answering a turn
+                // that is over, so the session goes with the cancel.
+                session.transport.close();
+                TurnResult::Canceled
+            }
+            SetupError::Failed(message) => TurnResult::Failed(message),
+        };
     }
     let Some(thread_id) = session.thread_id.clone() else {
         return TurnResult::Failed("Codex app-server did not return thread id".to_string());
@@ -364,24 +491,32 @@ async fn ensure_thread(
     session: &mut CodexSession,
     state: &Arc<DaemonState>,
     agent: &StoredAgent,
-) -> Result<(), String> {
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<(), SetupError> {
     if let Some(thread_id) = session.thread_id.clone() {
-        return ensure_loaded(session, agent, &thread_id).await;
+        return ensure_loaded(session, agent, &thread_id, cancelled).await;
     }
     // The capability token travels in this request body only: it is built here, right before the
     // call, and never reaches argv, the agent record or a log line.
     let mcp = crate::runner::codex_mcp_endpoint(state, agent).await;
-    let response = session
-        .transport
-        .request("thread/start", thread_start_params(agent, mcp.as_ref()))
-        .await
-        .map_err(|error| format!("Could not start the Codex thread: {error}"))?;
+    let params = thread_start_params(agent, mcp.as_ref());
+    let response = setup_request(
+        &session.transport,
+        "thread/start",
+        params,
+        SETUP_TIMEOUT,
+        cancelled,
+    )
+    .await
+    .map_err(|error| error.wrap("Could not start the Codex thread"))?;
     let thread_id = response
         .pointer("/thread/id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| "Codex app-server did not return thread id".to_string())?;
+        .ok_or_else(|| {
+            SetupError::Failed("Codex app-server did not return thread id".to_string())
+        })?;
     session.thread_id = Some(thread_id.to_string());
     remember_thread(state, &agent.id, thread_id).await;
     Ok(())
@@ -391,12 +526,17 @@ async fn ensure_loaded(
     session: &CodexSession,
     agent: &StoredAgent,
     thread_id: &str,
-) -> Result<(), String> {
-    let loaded = session
-        .transport
-        .request("thread/loaded/list", json!({}))
-        .await
-        .map_err(|error| format!("Could not list Codex threads: {error}"))?;
+    cancelled: &mut oneshot::Receiver<()>,
+) -> Result<(), SetupError> {
+    let loaded = setup_request(
+        &session.transport,
+        "thread/loaded/list",
+        json!({}),
+        SETUP_TIMEOUT,
+        cancelled,
+    )
+    .await
+    .map_err(|error| error.wrap("Could not list Codex threads"))?;
     let present = loaded
         .get("data")
         .and_then(Value::as_array)
@@ -409,11 +549,15 @@ async fn ensure_loaded(
         "cwd": agent.cwd,
         "excludeTurns": true,
     });
-    session
-        .transport
-        .request("thread/resume", params)
-        .await
-        .map_err(|error| format!("Could not resume the Codex thread: {error}"))?;
+    setup_request(
+        &session.transport,
+        "thread/resume",
+        params,
+        SETUP_TIMEOUT,
+        cancelled,
+    )
+    .await
+    .map_err(|error| error.wrap("Could not resume the Codex thread"))?;
     Ok(())
 }
 
@@ -446,8 +590,9 @@ async fn event_loop(
     thread_id: &str,
     mut cancelled: oneshot::Receiver<()>,
 ) -> TurnResult {
-    let events = &mut session.events;
     let transport = session.transport.clone();
+    let buffers = &mut session.buffers;
+    let events = &mut session.events;
     let mut native_turn_id: Option<String> = None;
     let mut cancel_armed = true;
     let mut cancel_pending = false;
@@ -485,6 +630,9 @@ async fn event_loop(
             continue;
         };
         match note.method.as_str() {
+            // A turn of another thread is not this session's; routing by thread is what upstream
+            // does (codex-app-server-agent.ts:6954-6967, 6987-6997).
+            "turn/started" | "turn/completed" if !for_this_thread(&note.params, thread_id) => {}
             "turn/started" => {
                 native_turn_id = turn_id_of(&note.params);
                 if cancel_pending && !interrupt_sent {
@@ -505,11 +653,21 @@ async fn event_loop(
                     .await;
             }
             "thread/tokenUsage/updated" => {
+                // The live event goes out with the notification; the completed turn keeps its own
+                // copy, as upstream does (codex-app-server-agent.ts:7131-7138).
                 if let Some(parsed) = usage_from(&note.params) {
+                    emit_event(
+                        state,
+                        agent_id,
+                        AgentStreamEvent::UsageUpdated {
+                            provider: CODEX.to_string(),
+                            usage: parsed.clone(),
+                        },
+                    );
                     usage = Some(parsed);
                 }
             }
-            _ => emit_notification(state, agent_id, &note),
+            _ => emit_notification(state, agent_id, &note, buffers),
         }
     }
 }
@@ -592,44 +750,115 @@ fn settle_turn(params: &Value, usage: Option<AgentUsage>) -> TurnResult {
     }
 }
 
-fn emit(state: &DaemonState, agent_id: &str, item: TimelineItem) {
+/// Whether a notification belongs to this session's thread.
+///
+/// A notification without a `threadId` keeps the old behaviour and is ours; one naming another
+/// thread belongs to a child thread and must not touch this turn.
+fn for_this_thread(params: &Value, thread_id: &str) -> bool {
+    params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .is_none_or(|named| named == thread_id)
+}
+
+fn emit_event(state: &DaemonState, agent_id: &str, event: AgentStreamEvent) {
     // Nobody connected is fine.
     let _ = state.agent_events.send(AgentNotice {
         agent_id: agent_id.to_string(),
-        event: AgentStreamEvent::Timeline {
-            provider: CODEX.to_string(),
-            item,
-        },
+        event,
     });
 }
 
-fn emit_notification(state: &DaemonState, agent_id: &str, note: &CodexNotification) {
+pub(crate) fn emit(state: &DaemonState, agent_id: &str, item: TimelineItem) {
+    emit_event(
+        state,
+        agent_id,
+        AgentStreamEvent::Timeline {
+            provider: CODEX.to_string(),
+            item,
+        },
+    );
+}
+
+/// The item id a streamed delta belongs to: the app-server names it `itemId`, and a call id is
+/// accepted as the fallback upstream uses.
+fn delta_item_id(params: &Value) -> Option<&str> {
+    params
+        .get("itemId")
+        .or_else(|| params.get("callId"))
+        .and_then(Value::as_str)
+}
+
+/// The text of one output delta: `delta`, or the `chunk` the command channel uses.
+fn delta_text(params: &Value) -> Option<&str> {
+    params
+        .get("delta")
+        .or_else(|| params.get("chunk"))
+        .and_then(Value::as_str)
+}
+
+fn emit_notification(
+    state: &DaemonState,
+    agent_id: &str,
+    note: &CodexNotification,
+    buffers: &mut Buffers,
+) {
+    let params = &note.params;
     match note.method.as_str() {
         "item/agentMessage/delta" => {
-            if let Some(item) = text_delta(&note.params, true) {
+            if let Some(item) = text_delta(params, true) {
                 emit(state, agent_id, item);
             }
         }
         "item/reasoning/summaryTextDelta" => {
-            if let Some(item) = text_delta(&note.params, false) {
+            if let Some(item) = text_delta(params, false) {
                 emit(state, agent_id, item);
             }
         }
         "item/started" => {
-            if let Some(item) = tool_item(&note.params, true) {
+            if let Some(item) = params
+                .get("item")
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                buffers.forget_output(item);
+            }
+            if let Some(item) = tool_item(params, true, buffers) {
                 emit(state, agent_id, item);
             }
         }
         "item/completed" => {
-            if let Some(item) = tool_item(&note.params, false) {
+            if let Some(item) = tool_item(params, false, buffers) {
                 emit(state, agent_id, item);
             }
         }
-        "turn/plan/updated" => emit(state, agent_id, plan_item(&note.params)),
+        "item/commandExecution/outputDelta" => {
+            if let (Some(id), Some(text)) = (delta_item_id(params), delta_text(params)) {
+                buffers.push_command(id, text);
+            }
+        }
+        "item/fileChange/outputDelta" => {
+            if let (Some(id), Some(text)) = (delta_item_id(params), delta_text(params)) {
+                buffers.push_file_change(id, text);
+            }
+        }
+        "turn/plan/updated" => emit(state, agent_id, plan_item(params)),
         "warning" => {
-            // `TimelineItem` has no notification variant; the text reaches the log only.
-            let message = note.params.get("message").and_then(Value::as_str);
-            tracing::debug!(message = message.unwrap_or(""), "codex warning");
+            // Upstream shows the first warning with a given text and drops the repeat
+            // (codex-app-server-agent.ts:7052-7064).
+            let Some(message) = params.get("message").and_then(Value::as_str) else {
+                return;
+            };
+            if buffers.warning_is_new(message) {
+                emit(
+                    state,
+                    agent_id,
+                    TimelineItem::Notification {
+                        level: "warning".to_string(),
+                        message: message.to_string(),
+                    },
+                );
+            }
         }
         _ => {}
     }
@@ -652,10 +881,16 @@ fn text_delta(params: &Value, assistant: bool) -> Option<TimelineItem> {
     })
 }
 
-fn tool_item(params: &Value, running: bool) -> Option<TimelineItem> {
+fn tool_item(params: &Value, running: bool, buffers: &mut Buffers) -> Option<TimelineItem> {
     let item = params.get("item")?;
     let call_id = item.get("id").and_then(Value::as_str)?.to_string();
-    let (name, detail) = tool_parts(item)?;
+    // What the provider streamed while the call ran belongs to the row that completes it.
+    let streamed = if running {
+        None
+    } else {
+        buffers.take_output(&call_id)
+    };
+    let (name, detail) = tool_parts(item, streamed.as_deref())?;
     let status = if running {
         ToolCallStatus::Running
     } else {
@@ -675,10 +910,13 @@ fn tool_item(params: &Value, running: bool) -> Option<TimelineItem> {
     }))
 }
 
-fn tool_parts(item: &Value) -> Option<(String, Value)> {
+fn tool_parts(item: &Value, streamed: Option<&str>) -> Option<(String, Value)> {
     match item.get("type").and_then(Value::as_str)? {
-        "commandExecution" => Some(("shell".to_string(), command_detail(item))),
-        "fileChange" => Some(("apply_patch".to_string(), file_change_detail(item))),
+        "commandExecution" => Some(("shell".to_string(), command_detail(item, streamed))),
+        "fileChange" => Some((
+            "apply_patch".to_string(),
+            file_change_detail(item, streamed),
+        )),
         "mcpToolCall" => Some((mcp_name(item)?, mcp_detail(item))),
         "webSearch" => Some(("web_search".to_string(), web_search_detail(item))),
         _ => None,
@@ -693,7 +931,7 @@ fn completed_status(status: Option<&Value>) -> ToolCallStatus {
     }
 }
 
-fn command_detail(item: &Value) -> Value {
+fn command_detail(item: &Value, streamed: Option<&str>) -> Value {
     let mut input = Map::new();
     if let Some(command) = item.get("command").and_then(command_text) {
         input.insert("command".to_string(), json!(command));
@@ -701,10 +939,13 @@ fn command_detail(item: &Value) -> Value {
     if let Some(cwd) = item.get("cwd").and_then(Value::as_str) {
         input.insert("cwd".to_string(), json!(cwd));
     }
+    // The final aggregated output wins over what was streamed, as upstream resolves it
+    // (codex-app-server-agent.ts:7306-7307).
     let output = item
         .get("aggregatedOutput")
         .and_then(Value::as_str)
-        .filter(|output| !output.is_empty());
+        .filter(|output| !output.is_empty())
+        .or(streamed);
     crate::history::claude::tool_detail("shell", &Value::Object(input), output)
 }
 
@@ -719,7 +960,7 @@ fn command_text(value: &Value) -> Option<String> {
     }
 }
 
-fn file_change_detail(item: &Value) -> Value {
+fn file_change_detail(item: &Value, streamed: Option<&str>) -> Value {
     let changes = item.get("changes").cloned().unwrap_or(Value::Null);
     if let Some(first) = changes.as_array().and_then(|changes| changes.first()) {
         let mut input = Map::new();
@@ -741,7 +982,18 @@ fn file_change_detail(item: &Value) -> Value {
             return crate::history::claude::tool_detail("apply_patch", &Value::Object(input), None);
         }
     }
-    json!({ "type": "unknown", "input": changes, "output": Value::Null })
+    // An `edit` detail has no field for the streamed patch output, and upstream drops it there
+    // too: it survives only when the detail falls back to `unknown`.
+    let output = item
+        .get("stdout")
+        .and_then(Value::as_str)
+        .filter(|output| !output.is_empty())
+        .or(streamed);
+    json!({
+        "type": "unknown",
+        "input": changes,
+        "output": output.map_or(Value::Null, |output| json!(output)),
+    })
 }
 
 fn mcp_name(item: &Value) -> Option<String> {
@@ -826,7 +1078,7 @@ mod tests {
     use std::time::Duration;
 
     use paseo_model::agent::{AgentStatus, McpToolKind, McpToolRef, ToolPolicy};
-    use paseo_proto::lifecycle::DeleteAgentRequest;
+    use paseo_proto::lifecycle::{ArchiveAgentRequest, DeleteAgentRequest};
     use paseo_proto::session::{KnownMessage, SessionMessage};
     use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -1009,6 +1261,7 @@ mod tests {
                 transport,
                 events,
                 thread_id: thread_id.map(str::to_string),
+                buffers: Buffers::default(),
                 _connection: None,
             }),
         })
@@ -1739,6 +1992,19 @@ mod tests {
                 agent_id: agent.id.clone(),
                 provider: CODEX.to_string(),
                 request_id: 4,
+                request: paseo_proto::permissions::PermissionRequest {
+                    id: "permission-apr_2".to_string(),
+                    provider: CODEX.to_string(),
+                    name: "CodexBash".to_string(),
+                    kind: paseo_proto::permissions::PermissionKind::Tool,
+                    title: None,
+                    description: None,
+                    detail: None,
+                    input: None,
+                    suggestions: None,
+                    actions: None,
+                    metadata: None,
+                },
                 kind: crate::codex::permissions::PendingKind::Tool,
                 decide,
             },
@@ -1774,5 +2040,484 @@ mod tests {
             again,
             SessionMessage::Known(KnownMessage::RpcError(_))
         ));
+    }
+
+    fn archive_request(agent_id: &str, request_id: &str) -> ArchiveAgentRequest {
+        ArchiveAgentRequest {
+            request_id: request_id.to_string(),
+            agent_id: agent_id.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_notification_becomes_one_row_per_message() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport, events, Some("thr_1"));
+        let (_cancel, handle) = spawn_turn(&state, &agent, Arc::clone(&session), "hello");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        for _ in 0..2 {
+            server.notify("warning", json!({ "message": "missing metadata" }));
+        }
+        server.notify("warning", json!({ "message": "another notice" }));
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+
+        match next_event(&mut notices).await {
+            AgentStreamEvent::Timeline {
+                provider,
+                item: TimelineItem::Notification { level, message },
+            } => {
+                assert_eq!(provider, "codex");
+                assert_eq!(level, "warning");
+                assert_eq!(message, "missing metadata");
+            }
+            other => panic!("expected a warning row, got {other:?}"),
+        }
+        match next_event(&mut notices).await {
+            AgentStreamEvent::Timeline {
+                item: TimelineItem::Notification { message, .. },
+                ..
+            } => assert_eq!(message, "another notice"),
+            other => panic!("expected a warning row, got {other:?}"),
+        }
+        assert!(
+            notices.try_recv().is_err(),
+            "a repeated warning is dropped for the life of the session"
+        );
+
+        // The dedupe outlives the turn: the same message in the next turn stays silent.
+        let (_cancel, second) = spawn_turn(&state, &agent, session, "again");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify("warning", json!({ "message": "missing metadata" }));
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(second.await.unwrap(), TurnResult::Completed(None));
+        assert!(notices.try_recv().is_err(), "the dedupe spans turns");
+    }
+
+    #[tokio::test]
+    async fn a_token_usage_update_is_emitted_live() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "thread/tokenUsage/updated",
+            json!({
+                "tokenUsage": {
+                    "last": { "inputTokens": 10, "outputTokens": 5, "total_tokens": 17 },
+                    "model_context_window": 400_000
+                }
+            }),
+        );
+        let expected = AgentUsage {
+            input_tokens: Some(10),
+            cached_input_tokens: None,
+            output_tokens: Some(5),
+            total_cost_usd: None,
+            context_window_max_tokens: Some(400_000),
+            context_window_used_tokens: Some(17),
+        };
+        match next_event(&mut notices).await {
+            AgentStreamEvent::UsageUpdated { provider, usage } => {
+                assert_eq!(provider, "codex");
+                assert_eq!(usage, expected);
+            }
+            other => panic!("expected a live usage update, got {other:?}"),
+        }
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(Some(expected)));
+    }
+
+    #[tokio::test]
+    async fn a_completion_from_another_thread_does_not_settle_the_turn() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, mut handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_other", "turn": { "status": "completed" } }),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut handle)
+                .await
+                .is_err(),
+            "another thread's completion must not settle this turn"
+        );
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_1", "turn": { "status": "completed" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    #[tokio::test]
+    async fn a_turn_started_from_another_thread_is_not_the_native_turn() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/started",
+            json!({ "threadId": "thr_other", "turn": { "id": "turn_other" } }),
+        );
+        cancel.send(()).expect("cancel");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), server.requests.recv())
+                .await
+                .is_err(),
+            "an interrupt must never target another thread's turn"
+        );
+        server.notify(
+            "turn/started",
+            json!({ "threadId": "thr_1", "turn": { "id": "turn_1" } }),
+        );
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        server.respond(&interrupt, json!({}));
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_1", "turn": { "status": "interrupted" } }),
+        );
+        assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+    }
+
+    #[tokio::test]
+    async fn notifications_queued_after_a_settle_do_not_enter_the_next_turn() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport.clone(), events, Some("thr_1"));
+        let (_cancel, first) = spawn_turn(&state, &agent, Arc::clone(&session), "one");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(first.await.unwrap(), TurnResult::Completed(None));
+
+        // The child keeps writing after the settlement: this row belongs to no turn.
+        server.notify(
+            "item/agentMessage/delta",
+            json!({ "itemId": "stale", "delta": "late" }),
+        );
+        // A round trip proves the row above is already queued before the next turn starts.
+        let (probe, ()) = tokio::join!(transport.request("thread/loaded/list", json!({})), async {
+            let request = expect(&mut server, "thread/loaded/list").await;
+            server.respond(&request, json!({}));
+        });
+        probe.expect("probe request");
+
+        let (_cancel, second) = spawn_turn(&state, &agent, session, "two");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        assert_eq!(second.await.unwrap(), TurnResult::Completed(None));
+        assert!(
+            notices.try_recv().is_err(),
+            "a notification queued after a settle must not be processed in the next turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_thread_setup_closes_the_child_and_settles_canceled() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let probe = transport.clone();
+        let session = shared(transport, events, None);
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), Arc::clone(&session));
+        let (cancel, handle) = spawn_turn(&state, &agent, session, "hello");
+        // `thread/start` is in flight and the child never answers it.
+        let _start = expect(&mut server, "thread/start").await;
+        cancel.send(()).expect("cancel");
+        assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+        assert!(probe.is_closed(), "a cancelled setup must close the child");
+        assert!(
+            state
+                .codex_sessions
+                .lock()
+                .unwrap()
+                .get(&agent.id)
+                .is_none(),
+            "the closed session must not stay registered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_setup_call_that_never_answers_times_out_naming_the_method() {
+        let (client, mut server) = FakeServer::start();
+        let (transport, _events) = open(client, &mut server).await;
+        let (_cancel, mut cancelled) = oneshot::channel::<()>();
+        let error = setup_request(
+            &transport,
+            "thread/loaded/list",
+            json!({}),
+            Duration::from_millis(50),
+            &mut cancelled,
+        )
+        .await
+        .expect_err("an unanswered setup call must time out");
+        match error {
+            SetupError::Failed(message) => {
+                assert!(
+                    message.contains("timed out for thread/loaded/list"),
+                    "{message}"
+                );
+            }
+            SetupError::Canceled => panic!("expected a timeout, got a cancel"),
+        }
+        let _ = expect(&mut server, "thread/loaded/list").await;
+    }
+
+    #[tokio::test]
+    async fn archiving_an_agent_closes_its_child_and_keeps_the_thread() {
+        let (state, _scratch) = temp_state(None);
+        let mut agent = codex_agent();
+        agent.persistence = Some(PersistenceHandle {
+            provider: CODEX.to_string(),
+            session_id: "thr_1".to_string(),
+            native_handle: None,
+            metadata: None,
+        });
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let probe = transport.clone();
+        state
+            .codex_sessions
+            .lock()
+            .unwrap()
+            .insert(agent.id.clone(), shared(transport, events, Some("thr_1")));
+
+        let reply = crate::removal::archive(&state, &archive_request(&agent.id, "arch-1")).await;
+        assert!(matches!(
+            reply,
+            SessionMessage::Known(KnownMessage::AgentArchived(_))
+        ));
+        assert!(
+            probe.is_closed(),
+            "the archived agent's child must be closed"
+        );
+        assert!(
+            state
+                .codex_sessions
+                .lock()
+                .unwrap()
+                .get(&agent.id)
+                .is_none(),
+            "an archived agent's child must not stay registered"
+        );
+        let stored = state
+            .agents
+            .read()
+            .await
+            .iter()
+            .find(|agent| agent.id == "agt_codex")
+            .cloned()
+            .expect("the archived record stays");
+        assert!(stored.archived_at.is_some());
+        let persistence = stored.persistence.expect("the thread id stays");
+        assert_eq!(persistence.provider, "codex");
+        assert_eq!(persistence.session_id, "thr_1");
+    }
+
+    #[tokio::test]
+    async fn command_output_deltas_attach_to_the_completed_call() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "item/started",
+            json!({ "item": { "type": "commandExecution", "id": "cmd_1", "command": "cargo test" } }),
+        );
+        server.notify(
+            "item/commandExecution/outputDelta",
+            json!({ "itemId": "cmd_1", "delta": "line one\n" }),
+        );
+        server.notify(
+            "item/commandExecution/outputDelta",
+            json!({ "itemId": "cmd_1", "chunk": "line two\n" }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd_1",
+                    "command": "cargo test",
+                    "status": "completed"
+                }
+            }),
+        );
+        // A final aggregated output wins over what was streamed.
+        server.notify(
+            "item/commandExecution/outputDelta",
+            json!({ "itemId": "cmd_2", "delta": "streamed" }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd_2",
+                    "command": "true",
+                    "status": "completed",
+                    "aggregatedOutput": "final"
+                }
+            }),
+        );
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+
+        let mut calls = Vec::new();
+        for _ in 0..3 {
+            match next_event(&mut notices).await {
+                AgentStreamEvent::Timeline {
+                    item: TimelineItem::ToolCall(call),
+                    ..
+                } => calls.push(call),
+                other => panic!("expected a tool call, got {other:?}"),
+            }
+        }
+        assert_eq!(calls[0].status, ToolCallStatus::Running);
+        assert!(
+            calls[0].detail.get("output").is_none(),
+            "nothing was streamed yet: {}",
+            calls[0].detail
+        );
+        assert_eq!(calls[1].detail["output"], "line one\nline two\n");
+        assert_eq!(calls[2].detail["output"], "final");
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
+    }
+
+    #[tokio::test]
+    async fn file_change_output_deltas_attach_where_the_detail_can_carry_them() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (_cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        // A parseable change becomes an `edit` detail, which has no field for the stream.
+        server.notify(
+            "item/fileChange/outputDelta",
+            json!({ "itemId": "fc_1", "delta": "applied" }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc_1",
+                    "status": "completed",
+                    "changes": [{ "path": "src/lib.rs", "diff": "diff" }]
+                }
+            }),
+        );
+        // Without a path the detail falls back to `unknown`, whose `output` can carry it.
+        server.notify(
+            "item/fileChange/outputDelta",
+            json!({ "itemId": "fc_2", "delta": "Applying patch\n" }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc_2",
+                    "status": "completed",
+                    "changes": [{ "kind": "update" }]
+                }
+            }),
+        );
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            match next_event(&mut notices).await {
+                AgentStreamEvent::Timeline {
+                    item: TimelineItem::ToolCall(call),
+                    ..
+                } => calls.push(call),
+                other => panic!("expected a tool call, got {other:?}"),
+            }
+        }
+        assert_eq!(calls[0].detail["type"], "edit");
+        assert_eq!(calls[1].detail["type"], "unknown");
+        assert_eq!(calls[1].detail["output"], "Applying patch\n");
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
     }
 }

@@ -457,6 +457,13 @@ async fn cancel_interrupts_the_turn_and_settles_it_canceled() {
     subscribe(&mut ws, &agent_id).await;
     send_prompt(&mut ws, &agent_id, "!slow").await;
     wait_for_status(&mut ws, &agent_id, "running").await;
+    // A cancel that lands during thread setup closes the child before the turn exists, so the
+    // interrupt assertion below only means something once the child has accepted the turn.
+    let accepted = Instant::now() + Duration::from_secs(10);
+    while fixture.events("turn_start").is_empty() {
+        assert!(Instant::now() < accepted, "the turn was never accepted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     ws.send(json!({ "type": "session", "message": {
         "type": "cancel_agent_request", "requestId": "c1", "agentId": agent_id

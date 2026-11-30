@@ -1,0 +1,14 @@
+//! The Codex provider: a protocol client for `codex app-server`.
+//!
+//! This module speaks the app-server protocol over a child's stdio. It is not a turn driver: it
+//! owns framing, request ids, pending calls with timeouts, child-initiated request dispatch and an
+//! ordered close, so the session units can build turns on top of it.
+
+pub mod transport;
+
+pub use transport::{
+    initialize_params, request_handler, spawn_app_server, CodexConnection, CodexNotification,
+    CodexTransport, HandlerFuture, RequestHandler, TransportConfig, TransportError, CLIENT_NAME,
+    CLIENT_TITLE, CLIENT_VERSION, CLOSED_MESSAGE, DEFAULT_LINE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
+    INITIALIZE_METHOD, INITIALIZE_TIMEOUT, SHUTDOWN_GRACE, STDERR_TAIL_LIMIT,
+};

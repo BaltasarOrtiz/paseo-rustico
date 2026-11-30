@@ -13,7 +13,7 @@
 //! the notification receiver, so a unit test can drive a scripted app-server over
 //! `tokio::io::duplex` without a process.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -683,6 +683,55 @@ pub(super) async fn remember_thread(state: &Arc<DaemonState>, agent_id: &str, th
     .await;
 }
 
+/// Where the turn stands in its cancellation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelPhase {
+    /// Waiting for the cancel request.
+    Armed,
+    /// Requested, and the interrupt waits for the native turn id (`turn/started`).
+    Pending,
+    /// The interrupt reached the child.
+    Sent,
+    /// The child holds no active turn; the queued notifications settle the turn.
+    Confirmed,
+}
+
+/// Mutable turn-loop state a single notification can change.
+struct TurnFlow<'a> {
+    transport: &'a CodexTransport,
+    state: &'a Arc<DaemonState>,
+    agent_id: &'a str,
+    thread_id: &'a str,
+    native_turn_id: Option<String>,
+    phase: CancelPhase,
+    usage: Option<AgentUsage>,
+}
+
+impl TurnFlow<'_> {
+    /// Interrupts the native turn.
+    ///
+    /// When the child answers that it holds no active turn, everything it already wrote is drained
+    /// first: a completion that raced the interrupt owns the turn, so the cancel is only believed
+    /// once the queue is empty (codex-app-server-agent.ts:6223-6231).
+    async fn interrupt(
+        &mut self,
+        events: &mut UnboundedReceiver<CodexNotification>,
+        pending: &mut VecDeque<CodexNotification>,
+    ) {
+        let Some(turn_id) = self.native_turn_id.clone() else {
+            return;
+        };
+        match interrupt(self.transport, self.thread_id, &turn_id).await {
+            Interrupt::Accepted => self.phase = CancelPhase::Sent,
+            Interrupt::AlreadyIdle => {
+                drain_queued(events, pending, self.thread_id);
+                self.phase = CancelPhase::Confirmed;
+            }
+            Interrupt::Failed(error) => tracing::warn!(%error, "codex interrupt failed"),
+        }
+    }
+}
+
 async fn event_loop(
     session: &mut CodexSession,
     state: &Arc<DaemonState>,
@@ -693,36 +742,43 @@ async fn event_loop(
     let transport = session.transport.clone();
     let buffers = &mut session.buffers;
     let events = &mut session.events;
-    let mut native_turn_id: Option<String> = None;
-    let mut cancel_armed = true;
-    let mut cancel_pending = false;
-    let mut interrupt_sent = false;
-    let mut usage = None;
+    let mut flow = TurnFlow {
+        transport: &transport,
+        state,
+        agent_id,
+        thread_id,
+        native_turn_id: None,
+        phase: CancelPhase::Armed,
+        usage: None,
+    };
+    let mut pending: VecDeque<CodexNotification> = VecDeque::new();
     let close = transport.closed();
     tokio::pin!(close);
     loop {
-        let note = tokio::select! {
-            // A notification already queued must be read before a close is believed: a child that
-            // exited right after `turn/completed` completed the turn, not failed it.
-            biased;
-            _ = &mut cancelled, if cancel_armed => {
-                cancel_armed = false;
-                cancel_pending = true;
-                if let Some(turn_id) = native_turn_id.as_deref() {
-                    match interrupt(&transport, thread_id, turn_id).await {
-                        Interrupt::Accepted => interrupt_sent = true,
-                        Interrupt::AlreadyIdle => return TurnResult::Canceled,
-                        Interrupt::Failed(error) => tracing::warn!(%error, "codex interrupt failed"),
-                    }
+        // A cancel the child answered as already idle is believed only once nothing it wrote is
+        // still waiting.
+        if flow.phase == CancelPhase::Confirmed && pending.is_empty() {
+            return TurnResult::Canceled;
+        }
+        let note = if let Some(queued) = pending.pop_front() {
+            Some(queued)
+        } else {
+            tokio::select! {
+                // A notification already queued must be read before a close is believed: a child
+                // that exited right after `turn/completed` completed the turn, not failed it.
+                biased;
+                _ = &mut cancelled, if flow.phase == CancelPhase::Armed => {
+                    flow.phase = CancelPhase::Pending;
+                    flow.interrupt(events, &mut pending).await;
+                    None
                 }
-                None
+                note = events.recv() => note,
+                reason = &mut close => match events.try_recv() {
+                    // Everything the child wrote before it went away still belongs to this turn.
+                    Ok(note) => Some(note),
+                    Err(_) => return TurnResult::Failed(exit_message(&reason)),
+                },
             }
-            note = events.recv() => note,
-            reason = &mut close => match events.try_recv() {
-                // Everything the child wrote before it went away still belongs to this turn.
-                Ok(note) => Some(note),
-                Err(_) => return TurnResult::Failed(exit_message(&reason)),
-            },
         };
         // `None` means the cancel step ran, or the sender is gone, which only happens once the
         // transport is closed, so the next step fails the turn.
@@ -734,48 +790,71 @@ async fn event_loop(
         if !for_this_thread(&note.params, thread_id) {
             continue;
         }
-        match note.method.as_str() {
-            "thread/compacted" => {
-                // The item completion is the other channel for this event; only one row is shown.
-                if consume_compaction(buffers, CompactionChannel::Notification) {
-                    emit(state, agent_id, compaction_row());
-                }
+        if let Some(result) = handle_note(&mut flow, buffers, events, &mut pending, note).await {
+            return result;
+        }
+    }
+}
+
+/// Applies one notification that belongs to this thread. Returns the result when it ends the turn.
+async fn handle_note(
+    flow: &mut TurnFlow<'_>,
+    buffers: &mut Buffers,
+    events: &mut UnboundedReceiver<CodexNotification>,
+    pending: &mut VecDeque<CodexNotification>,
+    note: CodexNotification,
+) -> Option<TurnResult> {
+    match note.method.as_str() {
+        "thread/compacted" => {
+            // The item completion is the other channel for this event; only one row is shown.
+            if consume_compaction(buffers, CompactionChannel::Notification) {
+                emit(flow.state, flow.agent_id, compaction_row());
             }
-            "turn/started" => {
-                native_turn_id = turn_id_of(&note.params);
-                if cancel_pending && !interrupt_sent {
-                    if let Some(turn_id) = native_turn_id.as_deref() {
-                        match interrupt(&transport, thread_id, turn_id).await {
-                            Interrupt::Accepted => interrupt_sent = true,
-                            Interrupt::AlreadyIdle => return TurnResult::Canceled,
-                            Interrupt::Failed(error) => {
-                                tracing::warn!(%error, "codex interrupt failed");
-                            }
-                        }
-                    }
-                }
+        }
+        "turn/started" => {
+            flow.native_turn_id = turn_id_of(&note.params);
+            if flow.phase == CancelPhase::Pending {
+                flow.interrupt(events, pending).await;
             }
-            "turn/completed" => return settle_turn(&note.params, usage),
-            "serverRequest/resolved" => {
-                crate::codex::permissions::resolve_server_request(state, agent_id, &note.params)
-                    .await;
+        }
+        "turn/completed" => return Some(settle_turn(&note.params, flow.usage.take())),
+        "serverRequest/resolved" => {
+            crate::codex::permissions::resolve_server_request(
+                flow.state,
+                flow.agent_id,
+                &note.params,
+            )
+            .await;
+        }
+        "thread/tokenUsage/updated" => {
+            // The live event goes out with the notification; the completed turn keeps its own
+            // copy, as upstream does (codex-app-server-agent.ts:7131-7138).
+            if let Some(parsed) = usage_from(&note.params) {
+                emit_event(
+                    flow.state,
+                    flow.agent_id,
+                    AgentStreamEvent::UsageUpdated {
+                        provider: CODEX.to_string(),
+                        usage: parsed.clone(),
+                    },
+                );
+                flow.usage = Some(parsed);
             }
-            "thread/tokenUsage/updated" => {
-                // The live event goes out with the notification; the completed turn keeps its own
-                // copy, as upstream does (codex-app-server-agent.ts:7131-7138).
-                if let Some(parsed) = usage_from(&note.params) {
-                    emit_event(
-                        state,
-                        agent_id,
-                        AgentStreamEvent::UsageUpdated {
-                            provider: CODEX.to_string(),
-                            usage: parsed.clone(),
-                        },
-                    );
-                    usage = Some(parsed);
-                }
-            }
-            _ => emit_notification(state, agent_id, &note, buffers),
+        }
+        _ => emit_notification(flow.state, flow.agent_id, &note, buffers),
+    }
+    None
+}
+
+/// Moves the notifications already waiting for this thread out of the channel.
+fn drain_queued(
+    events: &mut UnboundedReceiver<CodexNotification>,
+    pending: &mut VecDeque<CodexNotification>,
+    thread_id: &str,
+) {
+    while let Ok(note) = events.try_recv() {
+        if for_this_thread(&note.params, thread_id) {
+            pending.push_back(note);
         }
     }
 }
@@ -1985,6 +2064,38 @@ mod tests {
             json!({ "turn": { "status": "interrupted" } }),
         );
         assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+    }
+
+    #[tokio::test]
+    async fn a_completion_queued_while_the_interrupt_is_in_flight_beats_the_cancel() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify("turn/started", json!({ "turn": { "id": "turn_1" } }));
+        cancel.send(()).expect("cancel");
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        // The child finished the turn while the interrupt was still in flight, so its completion is
+        // already queued when the interrupt answers that there is no active turn. Upstream settles
+        // from the notification, never from the cancel (codex-app-server-agent.ts:6223-6231).
+        server.notify(
+            "turn/completed",
+            json!({ "turn": { "status": "completed" } }),
+        );
+        server.send(json!({
+            "id": interrupt["id"].clone(),
+            "error": { "code": -32600, "message": "no active turn to interrupt" },
+        }));
+        assert_eq!(handle.await.unwrap(), TurnResult::Completed(None));
     }
 
     #[tokio::test]

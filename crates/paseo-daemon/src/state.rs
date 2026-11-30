@@ -37,6 +37,8 @@ pub struct CachedCodexHistory {
     pub snapshot: Arc<crate::history::TimelineSnapshot>,
     /// Whether the thread may have changed since that read.
     pub stale: bool,
+    /// When a failed read may be retried; `None` means the last read ended well.
+    pub retry_after: Option<std::time::Instant>,
 }
 
 /// A live event of an agent that is not a transcript row, such as the start of a turn.

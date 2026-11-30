@@ -6,7 +6,7 @@
 //! and keeps the result until the agent runs another turn or rewinds.
 
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use paseo_model::agent::StoredAgent;
 use paseo_proto::timeline::{TimelineItem, ToolCall, ToolCallStatus};
@@ -25,6 +25,9 @@ const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const HISTORY_PAGE_SIZE: u64 = 100;
 /// How many pages one read may follow before the rest is dropped.
 const HISTORY_MAX_PAGES: usize = 64;
+/// How long a failed read is remembered: watchers poll once a second, so a wedged child costs one
+/// read per window instead of one per watcher per tick.
+const HISTORY_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// One item of a thread, with the turn it belongs to and the timestamps history rows fall back to.
 pub(crate) struct HistoryItem {
@@ -49,20 +52,46 @@ pub async fn snapshot_for(state: &Arc<DaemonState>, agent: &StoredAgent) -> Arc<
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&agent.id)
-        .map(|cached| (Arc::clone(&cached.snapshot), cached.stale));
-    if let Some((snapshot, false)) = previous {
-        return snapshot;
+        .map(|cached| {
+            (
+                Arc::clone(&cached.snapshot),
+                cached.stale,
+                cached.retry_after,
+            )
+        });
+    if let Some((snapshot, false, _)) = &previous {
+        return Arc::clone(snapshot);
     }
-    let previous = previous.map(|(snapshot, _)| snapshot);
+    // A read that just failed is not retried on every watcher tick: inside the window the previous
+    // reading is served again without touching the child.
+    if let Some((snapshot, _, Some(until))) = &previous {
+        if *until > Instant::now() {
+            return Arc::clone(snapshot);
+        }
+    }
+    let previous = previous.map(|(snapshot, _, _)| snapshot);
     let rows = match read_rows(state, agent).await {
         Ok(rows) => rows,
         // A failed read keeps what the daemon already had; an empty thread is a reading too, and
         // it must replace a longer one (a rewind to the first message leaves no rows).
         Err(error) => {
             tracing::warn!(%error, agent_id = %agent.id, "codex history: read failed");
-            return previous.unwrap_or_else(|| {
+            let snapshot = previous.unwrap_or_else(|| {
                 Arc::new(TimelineSnapshot::empty(state.timeline_epoch.clone(), CODEX))
             });
+            state
+                .codex_timelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    agent.id.clone(),
+                    CachedCodexHistory {
+                        snapshot: Arc::clone(&snapshot),
+                        stale: true,
+                        retry_after: Some(Instant::now() + HISTORY_RETRY_BACKOFF),
+                    },
+                );
+            return snapshot;
         }
     };
     let epoch = match &previous {
@@ -84,6 +113,7 @@ pub async fn snapshot_for(state: &Arc<DaemonState>, agent: &StoredAgent) -> Arc<
             CachedCodexHistory {
                 snapshot: Arc::clone(&snapshot),
                 stale: false,
+                retry_after: None,
             },
         );
     snapshot
@@ -98,6 +128,8 @@ pub fn invalidate(state: &DaemonState, agent_id: &str) {
         .get_mut(agent_id)
     {
         cached.stale = true;
+        // A settled turn forces a read even when the last one failed.
+        cached.retry_after = None;
     }
 }
 
@@ -580,5 +612,67 @@ mod tests {
             assistant_text(&json!({ "type": "agentMessage", "text": "x" })),
             Some("x".to_string())
         );
+    }
+
+    fn window_of(state: &DaemonState, agent_id: &str) -> Option<Instant> {
+        state
+            .codex_timelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(agent_id)
+            .and_then(|cached| cached.retry_after)
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_backs_off_until_the_reading_is_invalidated() {
+        use paseo_store::{DaemonConfig, PaseoHome};
+
+        let home = std::env::temp_dir().join(format!("paseo-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("home");
+        let state = DaemonState::new_with_codex(
+            PaseoHome::at(home.clone()),
+            DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let agent: StoredAgent = serde_json::from_value(json!({
+            "id": "agt_codex",
+            "provider": "codex",
+            "cwd": "/tmp/project",
+            "createdAt": "2026-11-30T00:00:00Z",
+            "updatedAt": "2026-11-30T00:00:00Z",
+            "persistence": { "provider": "codex", "sessionId": "thr_1" }
+        }))
+        .expect("codex agent");
+
+        // No codex binary is configured, so every read fails.
+        let first = snapshot_for(&state, &agent).await;
+        assert!(first.rows.is_empty(), "an unreadable thread serves no rows");
+        let recorded = window_of(&state, "agt_codex").expect("a failed read records its window");
+        assert!(recorded > Instant::now());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = snapshot_for(&state, &agent).await;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            window_of(&state, "agt_codex"),
+            Some(recorded),
+            "the second look must not renew the window because it must not read"
+        );
+        invalidate(&state, "agt_codex");
+        assert_eq!(
+            window_of(&state, "agt_codex"),
+            None,
+            "a settled turn clears the backoff"
+        );
+        let _third = snapshot_for(&state, &agent).await;
+        assert!(
+            window_of(&state, "agt_codex").is_some(),
+            "a read ran again and recorded a new window"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -166,7 +166,7 @@ T8. Advisory #26: the missing mapping, cursor and wire tests. S1, S11. Route: in
     `crates/paseo-proto/src/session.rs`.
 
 T9. Closure: full verification, both probes, review, ledger record. S9, S11, S12, S13, S14. Route: inline.
-    Status: pending. Files: `odd/tasks/provider-p43-hardening.md`,
+    Status: in progress. Files: `odd/tasks/provider-p43-hardening.md`,
     `guidelines/33-client-parity-findings.md`.
 
 ## Log
@@ -427,3 +427,25 @@ The catalog test found a real P4.2 gap: both rewind types were missing from `Kno
 `is_malformed_known` did not recognize them; listed now, no wire change. The fetch gate has no reachable
 case of its own: the fetch serves provider history rows, which never carry `notification`. GREEN: proto
 160, lib 364, clippy --workspace 0, fmt clean.
+
+L12 (independent review, `52f7c37ad..f1469f730`): **no blocker, three advisories**, all recorded here and
+settled in one bounded batch. The reviewer confirmed 9b against upstream's settlement order, 9c's 2 s grace
+inside the 5 s archive wait, 9d's rebuilt close with no lost wakeup, single settlement on every path, the
+Claude bytes unchanged apart from the additive field, and wire compatibility. Advisory 1 was change-caused:
+`TransportError::Closed` came from both `CodexTransport::close` and a failed write in `write_loop`, so a
+child that died mid-write could settle `Canceled` instead of `Failed`; the write loop now reports the child
+as exited and only `close` reports `Closed` (`e0649b431`). Advisory 2: `sent_messages` is cumulative, so a
+prompt a fork discarded after its turn ran still read as unacknowledged; `SentMessage` gained `acknowledged`,
+`turn/started` marks the oldest outstanding prompt, and the predicate now requires it unacknowledged
+(`1cc583861`). Advisory 3 was coverage: the 9c grace branch (cancel during `turn/start`, ack inside the
+window, interrupt on `turn/started`) and the archived record after a canceled turn (record stays archived and
+`Idle`, no attention, no `last_error`, no `turn_failed`, `turn_canceled` still emitted) now have tests
+(`a0d45cfa7`). The reviewer also noted T4's file list was stale: the fix lives in `session.rs`, and
+`finish_turn` needed no change.
+
+L13 (state at closure): `fmt --all --check` clean, `clippy --workspace --all-targets` 0 warnings,
+`cargo test --workspace --no-fail-fast` **1001 passed / 0 failed / 0 ignored**, `run-p42-probe.ps1`
+**14 of 14** and `run-p41-probe.ps1` **17 of 17**, nothing pushed, no PR. Open and recorded in S9: #21, #23,
+#27, Claude rewind, P2 terminals, P7.
+    Risk: item 4 (turn-loop concurrency), item 1 (archived-record settlement), item 3 (additive timeline
+    field and catalog).

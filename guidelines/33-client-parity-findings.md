@@ -2641,3 +2641,63 @@ socket with no notification row and a capable socket with it; the fork with `thr
 `excludeTurns`, `persistExtendedHistory`, cwd, model and the MCP config; the persisted fork
 `thread-2`; the replaced epoch with the shorter row set; the files refusal; the native archive of
 `thread-2`; and a cleanup with no daemon and no surviving `fake-codex`.
+
+
+### P4.3 — Turn-loop hardening and the advisories that fit
+
+**Commits** `fada0b71e` .. `a0d45cfa7`, branch `rust-rewrite`, local only. Feature document:
+`odd/tasks/provider-p43-hardening.md`.
+
+- **9b, a cancel no longer hides a queued completion.** `event_loop` drains every notification already
+  waiting for its thread into a pending queue and processes them in order before believing an
+  `Interrupt::AlreadyIdle`; a `turn/completed` that raced the cancel settles the turn with its own status
+  and usage. The cancel booleans became a `CancelPhase` enum, and the per-note dispatch moved to
+  `handle_note` (`codex-app-server-agent.ts:6223-6231`).
+- **9c, `turn/start` honours a cancel.** `start_native_turn` gives the acknowledgement
+  `INTERRUPT_TIMEOUT` to land; if it does, the loop starts in `CancelPhase::Pending` and interrupts on
+  `turn/started`, so a cancel that merely races the ack does not kill the child. If the ack never arrives
+  the child is closed and the turn settles `Canceled`, the same cleanup a cancelled setup call uses.
+- **9d, a spent close is never polled.** The loop builds `transport.closed()` inside the select instead of
+  pinning it once; once the client is closed the future answers immediately, queued notifications are read
+  first, and re-polling a completed future is impossible by construction.
+- **9e, a turn the daemon closed settles canceled.** Archive and delete close the child when their 5 s
+  cancel wait expires. `TransportError::Closed` now means exactly that (only `CodexTransport::close` sets
+  it; a failed write in the write loop reports the child as exited), so the turn settles `Canceled` and
+  does not resurrect the archived record with `Error`, `requires_attention`, `last_error` or
+  `turn_failed`.
+- **#22, a failed history read backs off.** `CachedCodexHistory` carries `retry_after` (5 s); inside the
+  window the previous reading is served without acquiring the child again, and `history::invalidate`
+  clears the window so a settled turn, archive, delete or rewind still reads.
+- **#24, the compaction row carries its `turnId`.** Additive optional field on
+  `TimelineItem::Compaction`, filled from `thread/compacted` and from `item/completed` through the single
+  `compaction_row` builder and from the history row's turn. Claude's compaction stays without one.
+- **#25, the pre-acknowledgement wording.** An id the daemon sent whose turn has not started is refused with
+  "Cannot rewind before the provider acknowledges the submitted prompt"
+  (`agent-manager.ts:4392-4394`); an id the thread holds, or one a fork dropped after its turn ran, keeps
+  the not-found wording. `SentMessage` records the acknowledgement at `turn/started`.
+- **#26, the missing tests.** The repeated-cursor guard, the `fileChange`/`mcpToolCall`/`webSearch` rows,
+  the item-then-turn timestamp fallbacks and millisecond conversion, and the `agent.rewind.request` /
+  `agent.rewind.response` round trip. The catalog test found a real P4.2 gap: both rewind types were
+  missing from `KnownMessage::TYPES`, so `is_malformed_known` did not recognize them.
+
+Still open and recorded in the feature document's S9: #21 (the Codex fetch is still awaited on the socket
+loop), #23 (the unused `archived=false` branch), #27 (the page-only-notification filter order), Claude
+rewind, P2 terminals and P7.
+
+Deliberate divergences, all in the feature document's S12: the additive `turnId`; a daemon-closed child
+settles canceled; the 2 s ack grace before interrupting; the 5 s failed-read window; the rebuilt close
+future; the `TYPES` listing.
+
+The independent review reported **no blocker and three advisories**. Two were change-caused and fixed in
+the same batch: a broken write no longer reports the daemon's own `Closed` (so a real crash still fails),
+and the pre-acknowledgement wording is limited to a prompt no turn acknowledged (a fork-discarded prompt
+keeps the not-found wording). The third was coverage: the 9c grace branch and the archived record after a
+canceled turn now have tests. Verdicts: protocol correctness sound, lifecycle sound, security clean,
+Claude bytes unchanged apart from the additive field, wire compatibility clean.
+
+#### Probe evidence
+
+Both probes still pass against the real daemon driving `fake-codex`: `run-p42-probe.ps1` **14 of 14** on
+port 6882 (unchanged from P4.2) and `run-p41-probe.ps1` **17 of 17** on port 6881. The full suite is
+**1001 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
+0 warnings.

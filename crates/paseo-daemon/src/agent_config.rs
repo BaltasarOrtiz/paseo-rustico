@@ -143,6 +143,16 @@ fn normalized_model(model_id: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A thinking id, trimmed; Codex's literal `default` clears the level like upstream
+/// (`codex-app-server-agent.ts:417-428`).
+fn normalized_thinking(provider: &str, option_id: &str) -> Option<String> {
+    let option = option_id.trim();
+    if provider == CODEX && option.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    (!option.is_empty()).then(|| option.to_string())
+}
+
 async fn apply_model(
     state: &Arc<DaemonState>,
     request: &SetAgentModelRequest,
@@ -204,6 +214,7 @@ async fn apply_thinking(
     {
         return Err(error);
     }
+    let thinking = thinking.and_then(|option| normalized_thinking(&agent.provider, &option));
     let updated = update_agent(state, &request.agent_id, |agent| {
         agent.config.thinking_option_id.clone_from(&thinking);
         agent.updated_at = now_rfc3339();
@@ -266,6 +277,8 @@ async fn apply_bundle(
     {
         return Err(error);
     }
+    let thinking = thinking
+        .map(|inner| inner.and_then(|option| normalized_thinking(&agent.provider, &option)));
     let model = config
         .model_id
         .as_ref()
@@ -370,6 +383,20 @@ mod tests {
         assert!(invalid_thinking(CODEX, "high").is_none());
         assert!(invalid_thinking(CODEX, "whatever-the-model-said").is_none());
         assert!(invalid_thinking(CODEX, "   ").is_some());
+    }
+
+    #[test]
+    fn codex_thinking_is_trimmed_and_default_clears_it() {
+        assert_eq!(
+            normalized_thinking(CODEX, "  high "),
+            Some("high".to_string())
+        );
+        assert_eq!(normalized_thinking(CODEX, "default"), None);
+        assert_eq!(normalized_thinking(CODEX, "DEFAULT"), None);
+        assert_eq!(
+            normalized_thinking(CLAUDE, "default"),
+            Some("default".into())
+        );
     }
 
     #[test]

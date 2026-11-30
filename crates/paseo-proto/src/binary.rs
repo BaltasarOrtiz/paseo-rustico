@@ -188,6 +188,24 @@ pub fn decode_resize(payload: &[u8]) -> serde_json::Result<(u16, u16)> {
     Ok((size.rows, size.cols))
 }
 
+/// Decodes a resize payload that may name who owns the size.
+///
+/// # Errors
+/// Fails when the payload is not a JSON object with `rows` and `cols`.
+pub fn decode_resize_intent(
+    payload: &[u8],
+) -> serde_json::Result<(u16, u16, Option<crate::terminal::ResizeIntent>)> {
+    #[derive(serde::Deserialize)]
+    struct Size {
+        rows: u16,
+        cols: u16,
+        #[serde(default)]
+        intent: Option<crate::terminal::ResizeIntent>,
+    }
+    let size: Size = serde_json::from_slice(payload)?;
+    Ok((size.rows, size.cols, size.intent))
+}
+
 /// Encodes a resize payload.
 ///
 /// # Errors

@@ -9,7 +9,7 @@ use portable_pty::native_pty_system;
 use tokio::sync::broadcast;
 
 use super::program_and_args;
-use super::session::{read_loop, Terminal, TerminalError, DEFAULT_COLS, DEFAULT_ROWS};
+use super::session::{read_loop, wait_loop, Terminal, TerminalError, DEFAULT_COLS, DEFAULT_ROWS};
 
 /// How many terminal events a socket may fall behind before it is told it lagged.
 const EVENT_BACKLOG: usize = 256;
@@ -198,6 +198,7 @@ impl TerminalManager {
             .master
             .take_writer()
             .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+        let child = Arc::new(Mutex::new(child));
         let terminal = Arc::new(Terminal::new(
             format!("term_{}", uuid::Uuid::new_v4().simple()),
             name,
@@ -207,7 +208,7 @@ impl TerminalManager {
             spec.size,
             writer,
             pair.master,
-            child,
+            Arc::clone(&child),
         ));
         let id = terminal.id().to_string();
         self.registry
@@ -219,29 +220,25 @@ impl TerminalManager {
         let output_id = id.clone();
         let exit_registry = Arc::clone(&self.registry);
         let exit_id = id.clone();
-        let _thread = read_loop(
-            reader,
-            Arc::clone(&terminal),
-            move |bytes| {
-                let _ = output_registry.events.send(TerminalEvent::Output {
-                    terminal_id: output_id.clone(),
-                    data: Arc::from(bytes),
-                });
-            },
-            move || {
-                exit_registry
-                    .terminals
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&exit_id);
-                let _ = exit_registry.events.send(TerminalEvent::Exited {
-                    terminal_id: exit_id.clone(),
-                });
-                let _ = exit_registry.events.send(TerminalEvent::Changed {
-                    terminal_id: exit_id,
-                });
-            },
-        );
+        let _reader = read_loop(reader, Arc::clone(&terminal), move |bytes| {
+            let _ = output_registry.events.send(TerminalEvent::Output {
+                terminal_id: output_id.clone(),
+                data: Arc::from(bytes),
+            });
+        });
+        let _waiter = wait_loop(child, Arc::clone(&terminal), move || {
+            exit_registry
+                .terminals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&exit_id);
+            let _ = exit_registry.events.send(TerminalEvent::Exited {
+                terminal_id: exit_id.clone(),
+            });
+            let _ = exit_registry.events.send(TerminalEvent::Changed {
+                terminal_id: exit_id,
+            });
+        });
         let _ = self
             .registry
             .events
@@ -353,6 +350,58 @@ mod tests {
         }
         manager.kill(terminal.id());
         assert_eq!(manager.list(None, None), Vec::new());
+    }
+
+    #[test]
+    fn viewport_ownership_decides_who_may_resize() {
+        let manager = TerminalManager::new();
+        let (program, args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_string(),
+                vec![
+                    "/d".to_string(),
+                    "/s".to_string(),
+                    "/c".to_string(),
+                    "ping -n 10 127.0.0.1 >nul".to_string(),
+                ],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "sleep 8".to_string()],
+            )
+        };
+        let spec = CreateSpec {
+            command: Some(program),
+            args,
+            ..CreateSpec::shell(std::env::temp_dir().to_string_lossy().into_owned(), None)
+        };
+        let terminal = manager.create(&spec).expect("spawn");
+        terminal.resize_claim("socket-a", 30, 100);
+        assert_eq!(
+            terminal.size(),
+            TerminalSize {
+                rows: 30,
+                cols: 100
+            }
+        );
+        terminal.resize_update("socket-b", 40, 120);
+        assert_eq!(
+            terminal.size(),
+            TerminalSize {
+                rows: 30,
+                cols: 100
+            }
+        );
+        terminal.resize_update("socket-a", 40, 120);
+        assert_eq!(
+            terminal.size(),
+            TerminalSize {
+                rows: 40,
+                cols: 120
+            }
+        );
+        manager.kill(terminal.id());
     }
 
     #[test]

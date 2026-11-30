@@ -335,6 +335,20 @@ pub fn owned_hello() -> Value {
     })
 }
 
+/// A hello that advertises the capabilities a test needs.
+pub async fn handshake_with(ws: &mut Ws, capabilities: serde_json::Value) {
+    ws.send(json!({
+        "type": "hello",
+        "clientId": "it-caps",
+        "clientType": "cli",
+        "protocolVersion": 1,
+        "capabilities": capabilities
+    }))
+    .await;
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["payload"]["status"], "server_info");
+}
+
 pub async fn handshake_owned(ws: &mut Ws) {
     ws.send(owned_hello()).await;
     let frame = ws.next_json().await;

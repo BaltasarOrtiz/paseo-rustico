@@ -21,6 +21,7 @@ use paseo_proto::agents::{
     AgentUpdateMessage, CheckoutLite, FetchAgentRequest, FetchAgentResponse, FetchAgentsRequest,
     FetchAgentsResponse, ProjectPlacement,
 };
+use paseo_proto::binary::TerminalFrame;
 use paseo_proto::daemon::{
     BrowserToolsPayload, CorsPayload, DaemonConfigPayload, DaemonGetStatusPayload,
     DaemonGetStatusRequest, DaemonGetStatusResponse, GetDaemonConfigPayload,
@@ -41,8 +42,12 @@ use paseo_proto::session::{KnownMessage, PingMessage, PongMessage, PongPayload, 
 use paseo_proto::status::{DaemonConfigChanged, StatusMessage, StatusPayload};
 use paseo_proto::terminal::{
     CreateTerminalPayload, CreateTerminalRequest, CreateTerminalResponse, KillTerminalPayload,
-    KillTerminalRequest, KillTerminalResponse, ListTerminalsResponse, SubscribeTerminalsRequest,
-    TerminalSize, TerminalsChanged, TerminalsChangedPayload,
+    KillTerminalRequest, KillTerminalResponse, ListTerminalsResponse, ReplayBeginPayload,
+    ResizeIntent, RestoreMode, SubscribeTerminalPayload, SubscribeTerminalRequest,
+    SubscribeTerminalResponse, SubscribeTerminalsRequest, TerminalClientMessage,
+    TerminalInputRequest, TerminalRestore, TerminalSize, TerminalStreamExit,
+    TerminalStreamExitPayload, TerminalsChanged, TerminalsChangedPayload,
+    UnsubscribeTerminalRequest,
 };
 use paseo_proto::timeline::{
     AgentStreamEvent, AgentStreamMessage, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
@@ -163,9 +168,17 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         .capabilities
         .as_ref()
         .is_some_and(|capabilities| capabilities.is_enabled(TIMELINE_NOTIFICATIONS));
+    // A client that decodes begin/data/end gets a chunked replay; an older one gets one Restore frame
+    // (`terminal-restore.ts:24-34`).
+    let chunked_replay = hello
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.is_enabled("terminal_chunked_replay"));
     let subscriptions = SocketState {
         owned,
         notifications,
+        chunked_replay,
+        socket_key: format!("socket:{}", uuid::Uuid::new_v4()),
         ..SocketState::default()
     };
     serve_messages(&mut socket, state, subscriptions).await;
@@ -275,12 +288,7 @@ async fn forward_feed(
             }
             updates
         }
-        Feed::Terminal(Ok(event)) => terminal_event_messages(state, subscriptions, &event),
-        // A lagged socket may have missed a creation or a death: refresh every directory it holds.
-        Feed::Terminal(Err(RecvError::Lagged(skipped))) => {
-            let _ = skipped;
-            terminal_directory_updates(state, subscriptions)
-        }
+        Feed::Terminal(_) => unreachable!("terminal feeds are handled by the socket loop"),
         Feed::Push(Err(RecvError::Lagged(skipped)))
         | Feed::Notice(Err(RecvError::Lagged(skipped)))
         | Feed::Change(Err(RecvError::Lagged(skipped))) => {
@@ -290,25 +298,9 @@ async fn forward_feed(
         }
         Feed::Push(Err(RecvError::Closed))
         | Feed::Notice(Err(RecvError::Closed))
-        | Feed::Change(Err(RecvError::Closed))
-        | Feed::Terminal(Err(RecvError::Closed)) => return false,
+        | Feed::Change(Err(RecvError::Closed)) => return false,
     };
     send_all(socket, message).await
-}
-
-/// The pushes one terminal event earns: a directory refresh, never one per output chunk.
-fn terminal_event_messages(
-    state: &Arc<DaemonState>,
-    subscriptions: &SocketState,
-    event: &crate::terminal::TerminalEvent,
-) -> Vec<SessionMessage> {
-    match event {
-        crate::terminal::TerminalEvent::Changed { .. }
-        | crate::terminal::TerminalEvent::Exited { .. } => {
-            terminal_directory_updates(state, subscriptions)
-        }
-        crate::terminal::TerminalEvent::Output { .. } => Vec::new(),
-    }
 }
 
 /// The current directory for every subscription this socket holds.
@@ -460,6 +452,259 @@ fn kill_terminal(state: &Arc<DaemonState>, request: &KillTerminalRequest) -> Ses
     }))
 }
 
+/// Attaches a socket to one terminal, answering the slot and queueing the restore.
+fn subscribe_terminal(
+    state: &Arc<DaemonState>,
+    request: &SubscribeTerminalRequest,
+    request_subscription: &str,
+    subscriptions: &mut SocketState,
+) -> SessionMessage {
+    let refused = |error: &str| {
+        SessionMessage::Known(KnownMessage::SubscribeTerminalResponse(
+            SubscribeTerminalResponse {
+                payload: SubscribeTerminalPayload::refused(
+                    request.terminal_id.clone(),
+                    error,
+                    request.request_id.clone(),
+                ),
+            },
+        ))
+    };
+    let Some(terminal) = state.terminals.get(&request.terminal_id) else {
+        return refused("Terminal not found");
+    };
+    let Some(slot) = free_terminal_slot(subscriptions) else {
+        return refused("No terminal stream slots available");
+    };
+    let subscription_id = subscriptions
+        .owned
+        .then(|| request_subscription.to_string());
+    subscriptions.terminal_streams.insert(
+        slot,
+        TerminalStream {
+            terminal_id: request.terminal_id.clone(),
+            id: subscription_id.clone(),
+        },
+    );
+    // A legacy client may claim the viewport as part of attaching (`terminal-session-controller.ts:750-756`).
+    if !subscriptions.owned {
+        if let Some(size) = request.restore.as_ref().and_then(|restore| restore.size) {
+            terminal.resize_claim(&subscriptions.socket_key, size.rows, size.cols);
+        }
+    }
+    let frames = restore_frames(
+        &terminal,
+        slot,
+        request.restore.as_ref(),
+        subscriptions.chunked_replay,
+    );
+    subscriptions.outbox.extend(frames);
+    SessionMessage::Known(KnownMessage::SubscribeTerminalResponse(
+        SubscribeTerminalResponse {
+            payload: SubscribeTerminalPayload::attached(
+                request.terminal_id.clone(),
+                slot,
+                subscription_id,
+                request.request_id.clone(),
+            ),
+        },
+    ))
+}
+
+/// The lowest slot the socket is not using.
+fn free_terminal_slot(subscriptions: &SocketState) -> Option<u8> {
+    (0..=u8::MAX).find(|slot| !subscriptions.terminal_streams.contains_key(slot))
+}
+
+/// Releases every stream of one terminal on this socket.
+fn release_terminal_stream(request: &UnsubscribeTerminalRequest, subscriptions: &mut SocketState) {
+    subscriptions
+        .terminal_streams
+        .retain(|_, stream| stream.terminal_id != request.terminal_id);
+}
+
+/// Writes keystrokes, or applies a viewport change, from a JSON `terminal_input`.
+fn apply_terminal_input(
+    state: &Arc<DaemonState>,
+    request: &TerminalInputRequest,
+    socket_key: &str,
+) {
+    let Some(terminal) = state.terminals.get(&request.terminal_id) else {
+        return;
+    };
+    apply_client_message(&terminal, socket_key, &request.message);
+}
+
+/// Applies one client message to a terminal.
+fn apply_client_message(
+    terminal: &crate::terminal::Terminal,
+    socket_key: &str,
+    message: &TerminalClientMessage,
+) {
+    match message {
+        TerminalClientMessage::Input { data } => terminal.write(data.as_bytes()),
+        TerminalClientMessage::Resize { rows, cols, intent } => {
+            apply_resize(terminal, socket_key, *rows, *cols, *intent);
+        }
+        TerminalClientMessage::Other => {}
+    }
+}
+
+/// Applies a viewport change with upstream's ownership rule.
+fn apply_resize(
+    terminal: &crate::terminal::Terminal,
+    socket_key: &str,
+    rows: u16,
+    cols: u16,
+    intent: Option<ResizeIntent>,
+) {
+    match intent.unwrap_or(ResizeIntent::Claim) {
+        ResizeIntent::Claim => terminal.resize_claim(socket_key, rows, cols),
+        ResizeIntent::Update => terminal.resize_update(socket_key, rows, cols),
+    }
+}
+
+/// The frames a fresh attachment receives for the requested restore mode.
+///
+/// Only the visible screen is replayed: `vt100` exposes no formatted history, which the feature
+/// document records as a divergence from upstream's 10 000-row replay.
+fn restore_frames(
+    terminal: &crate::terminal::Terminal,
+    slot: u8,
+    restore: Option<&TerminalRestore>,
+    chunked: bool,
+) -> Vec<Vec<u8>> {
+    let mode = restore.map_or(RestoreMode::Live, |restore| restore.mode);
+    if mode == RestoreMode::Live {
+        return Vec::new();
+    }
+    let data = terminal.screen_ansi().into_bytes();
+    if !chunked {
+        return vec![TerminalFrame::restore(slot, data).encode().to_vec()];
+    }
+    let size = terminal.size();
+    let metadata = ReplayBeginPayload {
+        rows: size.rows,
+        cols: size.cols,
+        retained_history_lines: 0,
+    };
+    let begin = serde_json::to_vec(&metadata).unwrap_or_default();
+    let mut frames = vec![TerminalFrame::replay_begin(slot, begin).encode().to_vec()];
+    for chunk in data.chunks(64 * 1024) {
+        frames.push(
+            TerminalFrame::replay_data(slot, chunk.to_vec())
+                .encode()
+                .to_vec(),
+        );
+    }
+    frames.push(TerminalFrame::replay_end(slot).encode().to_vec());
+    frames
+}
+
+/// Sends one terminal event to the socket: its messages first, then its binary frames.
+async fn deliver_terminal_feed(
+    socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
+    subscriptions: &mut SocketState,
+    event: Result<crate::terminal::TerminalEvent, broadcast::error::RecvError>,
+) -> bool {
+    let Some((messages, frames)) = terminal_feed(state, subscriptions, event) else {
+        return false;
+    };
+    send_all(socket, messages).await && send_binary_all(socket, frames).await
+}
+
+/// The messages and frames one terminal event produces for this socket.
+///
+/// `None` means the terminal feed closed, which ends the socket.
+fn terminal_feed(
+    state: &Arc<DaemonState>,
+    subscriptions: &mut SocketState,
+    event: Result<crate::terminal::TerminalEvent, broadcast::error::RecvError>,
+) -> Option<(Vec<SessionMessage>, Vec<Vec<u8>>)> {
+    match event {
+        Ok(crate::terminal::TerminalEvent::Output { terminal_id, data }) => {
+            let frames = subscriptions
+                .terminal_streams
+                .iter()
+                .filter(|(_, stream)| stream.terminal_id == terminal_id)
+                .map(|(slot, _)| {
+                    TerminalFrame::output(*slot, data.to_vec())
+                        .encode()
+                        .to_vec()
+                })
+                .collect();
+            Some((Vec::new(), frames))
+        }
+        Ok(crate::terminal::TerminalEvent::Exited { terminal_id }) => {
+            Some((terminal_exits(subscriptions, &terminal_id), Vec::new()))
+        }
+        Ok(crate::terminal::TerminalEvent::Changed { .. }) => {
+            Some((terminal_directory_updates(state, subscriptions), Vec::new()))
+        }
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            tracing::warn!(skipped, "a socket fell behind terminal output");
+            Some(terminal_resync(state, subscriptions))
+        }
+        Err(broadcast::error::RecvError::Closed) => None,
+    }
+}
+
+/// The stream exits one terminal's death earns, removing the streams as it goes.
+fn terminal_exits(subscriptions: &mut SocketState, terminal_id: &str) -> Vec<SessionMessage> {
+    let ended: Vec<TerminalStream> = subscriptions
+        .terminal_streams
+        .iter()
+        .filter(|(_, stream)| stream.terminal_id == terminal_id)
+        .map(|(_, stream)| stream.clone())
+        .collect();
+    subscriptions
+        .terminal_streams
+        .retain(|_, stream| stream.terminal_id != terminal_id);
+    ended
+        .into_iter()
+        .map(|stream| {
+            SessionMessage::Known(KnownMessage::TerminalStreamExit(TerminalStreamExit {
+                payload: TerminalStreamExitPayload {
+                    subscription_id: stream.id,
+                    terminal_id: stream.terminal_id,
+                    error: None,
+                },
+            }))
+        })
+        .collect()
+}
+
+/// Re-sends every directory and every attached screen after the socket fell behind.
+fn terminal_resync(
+    state: &Arc<DaemonState>,
+    subscriptions: &mut SocketState,
+) -> (Vec<SessionMessage>, Vec<Vec<u8>>) {
+    let messages = terminal_directory_updates(state, subscriptions);
+    let mut frames = Vec::new();
+    let streams: Vec<(u8, String)> = subscriptions
+        .terminal_streams
+        .iter()
+        .map(|(slot, stream)| (*slot, stream.terminal_id.clone()))
+        .collect();
+    for (slot, terminal_id) in streams {
+        if let Some(terminal) = state.terminals.get(&terminal_id) {
+            let restore = TerminalRestore {
+                mode: RestoreMode::VisibleSnapshot,
+                scrollback_lines: None,
+                size: None,
+            };
+            frames.extend(restore_frames(
+                &terminal,
+                slot,
+                Some(&restore),
+                subscriptions.chunked_replay,
+            ));
+        }
+    }
+    (messages, frames)
+}
+
 async fn serve_messages(
     socket: &mut WebSocket,
     state: Arc<DaemonState>,
@@ -517,7 +762,13 @@ async fn serve_messages(
                 }
             }
             feed = feeds.next() => {
-                if !forward_feed(socket, &state, &subscriptions, feed).await {
+                let delivered = match feed {
+                    Feed::Terminal(event) => {
+                        deliver_terminal_feed(socket, &state, &mut subscriptions, event).await
+                    }
+                    other => forward_feed(socket, &state, &subscriptions, other).await,
+                };
+                if !delivered {
                     break;
                 }
             }
@@ -658,6 +909,15 @@ struct TerminalDirectory {
     workspace_id: Option<String>,
 }
 
+/// One terminal a socket is attached to.
+#[derive(Clone)]
+struct TerminalStream {
+    /// The terminal whose bytes this slot carries.
+    terminal_id: String,
+    /// The owned subscription id, when the socket is owned.
+    id: Option<String>,
+}
+
 /// The name upstream gives one directory subscription (`terminal-subscription-key.ts:6-13`).
 fn terminal_subscription_key(cwd: Option<&str>, workspace_id: Option<&str>) -> String {
     if cwd.is_none() && workspace_id.is_none() {
@@ -690,6 +950,12 @@ struct SocketState {
     event_subscriptions: HashMap<String, HashSet<String>>,
     /// Set by `subscribe_terminals_request`, keyed by the scope's subscription key.
     terminal_directories: HashMap<String, TerminalDirectory>,
+    /// Set by `subscribe_terminal_request`, keyed by the slot its frames carry.
+    terminal_streams: HashMap<u8, TerminalStream>,
+    /// Whether the client decodes chunked replays (`terminal_chunked_replay`).
+    chunked_replay: bool,
+    /// This socket's stable identity, used for viewport ownership.
+    socket_key: String,
     /// Set by `subscribe_checkout_diff_request`, keyed by subscription id.
     checkout_diffs: HashMap<String, WatchedDiff>,
     /// Set by `fs.file.subscribe.request`, keyed by subscription id.
@@ -768,12 +1034,43 @@ async fn push_diffs(
 /// frame arrives.
 async fn handle_binary(
     socket: &mut WebSocket,
+    state: &Arc<DaemonState>,
     subscriptions: &mut SocketState,
     bytes: &[u8],
 ) -> bool {
-    match subscriptions.uploads.receive(bytes) {
-        Some(answer) => send(socket, &answer.into()).await,
-        None => true,
+    if let Some(answer) = subscriptions.uploads.receive(bytes) {
+        return send(socket, &answer.into()).await;
+    }
+    apply_terminal_frame(state, subscriptions, bytes);
+    true
+}
+
+/// Applies one binary terminal frame: keystrokes or a viewport change.
+fn apply_terminal_frame(state: &Arc<DaemonState>, subscriptions: &SocketState, bytes: &[u8]) {
+    let Ok(frame) = TerminalFrame::decode(bytes) else {
+        return;
+    };
+    let Some(stream) = subscriptions.terminal_streams.get(&frame.slot) else {
+        return;
+    };
+    let Some(terminal) = state.terminals.get(&stream.terminal_id) else {
+        return;
+    };
+    match frame.opcode {
+        paseo_proto::binary::TerminalOpcode::Input => {
+            let text = String::from_utf8_lossy(&frame.payload);
+            if !text.is_empty() {
+                terminal.write(text.as_bytes());
+            }
+        }
+        paseo_proto::binary::TerminalOpcode::Resize => {
+            if let Ok((rows, cols, intent)) =
+                paseo_proto::binary::decode_resize_intent(&frame.payload)
+            {
+                apply_resize(&terminal, &subscriptions.socket_key, rows, cols, intent);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1014,7 +1311,7 @@ async fn handle_incoming(
             )
             .await
         }
-        Message::Binary(bytes) => handle_binary(socket, subscriptions, &bytes).await,
+        Message::Binary(bytes) => handle_binary(socket, state, subscriptions, &bytes).await,
         Message::Ping(_) | Message::Pong(_) => true,
         Message::Close(_) => false,
     }
@@ -1186,6 +1483,17 @@ async fn terminal_reply(
         }
         SessionMessage::Known(KnownMessage::KillTerminalRequest(request)) => {
             Some(kill_terminal(state, request))
+        }
+        SessionMessage::Known(KnownMessage::SubscribeTerminalRequest(request)) => Some(
+            subscribe_terminal(state, request, subscription_id, subscriptions),
+        ),
+        SessionMessage::Known(KnownMessage::UnsubscribeTerminalRequest(request)) => {
+            release_terminal_stream(request, subscriptions);
+            None
+        }
+        SessionMessage::Known(KnownMessage::TerminalInput(request)) => {
+            apply_terminal_input(state, request, &subscriptions.socket_key);
+            None
         }
         _ => return None,
     };

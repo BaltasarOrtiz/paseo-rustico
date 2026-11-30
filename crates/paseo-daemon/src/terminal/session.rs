@@ -38,7 +38,9 @@ pub struct Terminal {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     screen: Mutex<vt100::Parser>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    /// The socket that last claimed the viewport.
+    owner: Mutex<Option<String>>,
     /// The tail of the previous chunk, kept only while it could be an unfinished query.
     pending: Mutex<Vec<u8>>,
     exited: AtomicBool,
@@ -67,7 +69,7 @@ impl Terminal {
         size: TerminalSize,
         writer: Box<dyn Write + Send>,
         master: Box<dyn MasterPty + Send>,
-        child: Box<dyn Child + Send + Sync>,
+        child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     ) -> Self {
         let (rows, cols) = non_zero(size);
         let mut parser = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
@@ -82,7 +84,9 @@ impl Terminal {
             writer: Mutex::new(writer),
             master: Mutex::new(master),
             screen: Mutex::new(parser),
-            child: Mutex::new(child),
+            child,
+
+            owner: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
             exited: AtomicBool::new(false),
         }
@@ -166,6 +170,25 @@ impl Terminal {
             .set_size(rows, cols);
     }
 
+    /// Takes viewport ownership and applies the new size.
+    pub fn resize_claim(&self, owner: &str, rows: u16, cols: u16) {
+        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = Some(owner.to_string());
+        self.resize(rows, cols);
+    }
+
+    /// Applies a size only when this socket owns the viewport.
+    pub fn resize_update(&self, owner: &str, rows: u16, cols: u16) {
+        let is_owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            == Some(owner);
+        if is_owner {
+            self.resize(rows, cols);
+        }
+    }
+
     /// The viewport the PTY currently has.
     #[must_use]
     pub fn size(&self) -> TerminalSize {
@@ -244,7 +267,7 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         self.mark_exited();
         self.child
-            .get_mut()
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .kill()
             .ok();
@@ -353,11 +376,13 @@ fn pending_tail(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Reads the PTY until the process closes it.
+///
+/// `ConPTY` keeps the output pipe open while the master is held, so end of file is not proof the
+/// process died: `wait_loop` owns that verdict.
 pub(crate) fn read_loop(
     mut reader: Box<dyn Read + Send>,
     terminal: Arc<Terminal>,
     on_output: impl Fn(&[u8]) + Send + 'static,
-    on_exit: impl FnOnce() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
@@ -369,6 +394,29 @@ pub(crate) fn read_loop(
                     on_output(&buffer[..read]);
                 }
             }
+        }
+    })
+}
+
+/// Waits for the process to end and reports it once.
+pub(crate) fn wait_loop(
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    terminal: Arc<Terminal>,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        loop {
+            let ended = {
+                let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+                match child.try_wait() {
+                    Ok(None) => false,
+                    Ok(Some(_)) | Err(_) => true,
+                }
+            };
+            if ended {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         terminal.mark_exited();
         on_exit();

@@ -2347,3 +2347,96 @@ injection into `--allowedTools` including tampered disk records; unknown `caller
 `tools/list`) and 3 advisories (`~/` expansion before `is_relative` in `create_workspace`; hardcoded `cwd` in
 `tests/agents.rs`; RAII cleanup in `paseo-store/src/config.rs` tests). All 5 were fixed in `b96ebccaf`, and a
 scoped recheck answered FIXED for both blockers and all 3 advisories with 0 new blockers or advisories.
+
+### P6.3 Live daemon config and P6 closure (`odd/tasks/client-parity-p63-live-config.md`)
+
+`set_daemon_config_request` is served with atomic persistence, an in-memory swap and a live
+`daemon_config_changed` broadcast, and `/mcp/agents` now serves upstream's top-level tool schemas to
+caller-less requests, closing P6.1 S11 item 13. Six commits (`99594df83`, `4972ece41`, `901c7b179`,
+`7eb45086e`, `6571ea96f`, `9a7e3c10c`), one real-client probe, 853 tests green (815 before).
+
+- **Wire contract.** The request carries `{ requestId, config: <opaque patch> }` and the answer carries the
+  **complete effective config** (`messages.ts:1847-1851, 5774-5782`), never a patch echo or a changed slice.
+  There is no error field: a rejected patch answers `rpc_error` with `code: "handler_error"`,
+  `requestType: "set_daemon_config_request"` and `Request failed: <reason>`
+  (`messages.ts:4303-4311`, `session.ts:2546-2568`). `paseo-proto` does not depend on `paseo-store`, so the
+  patch travels as `serde_json::Value` and the daemon deserializes it into `DaemonConfigPatch`.
+- **Patchable subset.** `mcp.injectIntoAgents`, `providers.<id>.paseoTools { enabled?, disabledTools? }` and
+  `removeProviders: string[]`. `mcp.enabled` is **not** mutable through the RPC, exactly like upstream's
+  `MutableDaemonConfigPatchSchema` (`messages.ts:285-309`): it parses inside `mcp` and is dropped by the
+  allow-list (`daemon-config-store.ts:404-437`). Every other upstream key parses and is ignored.
+- **Merge semantics.** Objects merge per field, every array is replaced wholesale
+  (`daemon-config-store.ts:100-119`), so patching only `paseoTools.enabled` preserves `disabledTools` and
+  vice versa, while a second `disabledTools` patch replaces the list instead of appending. `removeProviders`
+  deduplicates, rejects blank ids, is a no-op for unknown ids, and runs after the provider merge. A patch
+  that changes nothing persists nothing and broadcasts nothing. Explicit `null` is rejected on the two
+  fields that model "present but null" (`paseoTools.enabled`, `paseoTools.disabledTools`); absent means no
+  change, matching Zod's `.optional()` which admits `undefined` and not `null`.
+- **Atomicity.** Validation and the merge produce a candidate clone; `config.json` is written with the
+  existing temp-file-plus-rename writer (`paseo-store/src/atomic.rs:30-56`) **before** the in-memory swap, so
+  a failed write leaves memory untouched and a failed validation writes nothing. Concurrent patches serialize
+  on the new `DaemonState.config_write` mutex held from the read through the swap, following the
+  `checkout_write.rs:238-241` idiom. Upstream's promise-chain mutex and its post-apply rollback dance are not
+  needed because nothing is applied before the write succeeds.
+- **Mutable state.** `DaemonState.config` is a `tokio::sync::RwLock<DaemonConfig>`, consistent with
+  `projects`/`workspaces`/`agents`. `server_info`, `daemon_config_response` and `mcp_injection_file` became
+  async; every other reader clones inside a read guard and drops it before awaiting, so no guard crosses an
+  `await` beyond its acquisition. `DaemonState::new` kept its signature, which is why all nine
+  integration-test constructors compiled untouched.
+- **Live effect, no restart.** The next agent turn re-reads the lock in `runner::mcp_injection_file` (a
+  `paseoTools.enabled = false` patch stops `--mcp-config` injection on the very next turn) and the next
+  `/mcp/agents` request re-resolves `tools::catalog` against the provider policy (a tool disabled live
+  disappears from `tools/list` and answers `-32602` on `tools/call`).
+- **Broadcast.** One `{ type: "status", payload: { status: "daemon_config_changed", config } }` per changed
+  patch reaches every socket through `push_events`, before the correlated response resolves
+  (`websocket-server.ts:2358-2366`, `messages.ts:4362-4367`). `StatusPayload::DaemonConfigChanged` already
+  existed in `status.rs` but carried `sections` and was emitted nowhere; it now carries the full config and
+  nothing else.
+- **Caller-scoped schemas.** `CallerState` resolves a `ToolScope`, and `create_agent` / `send_agent_prompt`
+  are served per scope exactly as `paseo-tools.ts:629, 1260-1345, 2016-2024` builds them: the agent variant
+  defaults `notifyOnFinish` to `true` and admits `queue` in `activeTurnBehavior`
+  (`["interrupt","steer","queue"]`, `messages.ts:1384`); the top-level variant defaults it to `false`,
+  admits only `["interrupt","steer"]` (`messages.ts:1381`), and uses upstream's "Agent-scoped only: ..."
+  wording. `queue` remains refused at call time (P6.1 S11 item 4), which is a recorded divergence, not an
+  oversight.
+
+Divergences, all deliberate:
+
+1. `providers` stays flat at the top level of `config.json` (P6.2 divergence 1); the wire shape is unchanged.
+2. Provider keys `enabled` and `additionalModels` are accepted and dropped because `ProviderConfig` models
+   only `paseoTools`; upstream persists them (`messages.ts:188-194`).
+3. `relay`, `usage`, `browserTools`, `metadataGeneration`, `agentProfiles`, `terminalProfiles`,
+   `plugins` and `features` are accepted and ignored: this daemon reports them as static defaults in
+   `get_daemon_config_response` and has no backing model. `relay` is dropped wholesale rather than partially
+   applied, so upstream's "relay is controlled by a launch override" error has no analogue here.
+4. No `daemon.manage` operation authorization: the ws is gated by the handshake password only, like every
+   other request this daemon serves (`session.ts:2531-2542` is not ported).
+5. `metadataGeneration` provider pruning and persisted `agents.providers` override pruning on
+   `removeProviders` (`daemon-config-store.ts:141-155, 915-918`) are not implemented because neither structure
+   exists in this daemon.
+6. `mcp: null`, `providers: null` and `removeProviders: null` read as "no change" instead of failing the
+   parse; only the two double-option fields enforce upstream's null rejection.
+7. `Harness::restart` is test-only: it aborts the daemon task, clears the pid record and reloads
+   `DaemonConfig::load` from disk exactly as the CLI does, which is what makes the restart assertion mean
+   "the file survived" rather than "the process kept its memory".
+
+#### Probe evidence
+
+`parity-probe-p63-live-config.mjs` with `run-p63-probe.ps1` passed 29 of 29 checks (27 client checks plus 2
+runner cleanup checks) against the real client on a temp repository, a dedicated `PASEO_HOME` and
+`CLAUDE_CONFIG_DIR`, with `fake-claude.exe` and every other `CLAUDE*` variable stripped. The probe keeps two
+raw WebSocket sessions on the wire contract (hello, session-enveloped request/response, broadcast) and uses
+the real client only for the agent and the turn that hands it the MCP url and capability token:
+`get_daemon_config` reported the file-backed defaults; `initialize` answered; an agent-scoped `tools/list`
+returned all 16 tools with `queue` admitted and `notifyOnFinish` defaulting to `true`, while the caller-less
+`tools/list` returned all 16 with `["interrupt","steer"]` and `false` (and `create_agent` `false`/agent
+`true`); one patch set `disabledTools: ["list_workspaces"]` and `mcp.injectIntoAgents: false`, and the answer
+carried the complete config with `mcp.enabled` still `true`, the array replaced wholesale and every untouched
+section present; both sockets received exactly one `daemon_config_changed` carrying that same config and a
+second window stayed silent; `config.json` persisted the patch atomically; the agent-scoped `tools/list`
+then returned 15 tools without `list_workspaces`, calling it answered `-32602` with no `isError`, and the
+top-level list still returned 16; the next turn ran with no `--mcp-config` inherited; a patch naming only
+`mcp.enabled` answered unchanged and broadcast nothing; an invalid `removeProviders: [""]` answered
+`rpc_error` with `handler_error` and left `config.json` untouched; a later `get_daemon_config` reported the
+live values; no per-turn config file and no `fake-claude` survived the port-PID shutdown.
+

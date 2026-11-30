@@ -204,7 +204,7 @@ T2. Activity tracking, the hook route, the shell environment and the announcemen
     `crates/paseo-daemon/tests/terminals.rs`, `crates/paseo-daemon/tests/terminal_stream.rs`.
 
 T3. Archive a workspace: answer, tear down, and kill its terminals. S1, S5, S8, S9, S10.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`0fe098663`).
     Files: `crates/paseo-daemon/src/worktrees.rs`, `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/src/terminal/manager.rs`, `crates/paseo-daemon/tests/terminals.rs`,
     `crates/paseo-daemon/tests/terminal_stream.rs`.
@@ -478,3 +478,13 @@ the event. RED, observed before the implementation: the five new integration tes
 carried no environment ("no PASEO_ACTIVITY_TOKEN appeared in ... %PASEO_ACTIVITY_TOKEN%"). GREEN:
 `terminals` 18 (was 12), lib 385 (was 378), workspace 1062 passed / 0 failed (was 1049), clippy 0, fmt
 clean. `shouldNotify` is true on every copy per S10.1.
+
+L6 (T3 delivered, commit `0fe098663`): `archive_workspace_request` is answered. The handler resolves the
+workspace id, runs the existing teardown scoped to it, and answers `archive_workspace_response` with the
+record's `archivedAt` or the plain-string error, including upstream's `Workspace not found: <id>`. The
+teardown now kills the workspace's PTYs (`TerminalManager::kill_for_workspace`) before `archive_registry`,
+so an attached stream receives `terminal_stream_exit` and every directory subscription re-emits an empty
+list, while a sibling workspace's terminal survives. RED, observed before the implementation: all three new
+tests failed with "timed out waiting for a frame", because the message was dropped as unknown. GREEN:
+`terminals` 22 (was 18), workspace 1066 passed / 0 failed (was 1062), clippy 0, fmt clean. `canceled` is
+never sent (S10.3) and the kill has no grace period (S10.5).

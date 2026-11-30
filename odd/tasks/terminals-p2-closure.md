@@ -197,7 +197,7 @@ T1. Terminal activity and attention wire, and the archive workspace message pair
     `crates/paseo-proto/src/binary.rs`.
 
 T2. Activity tracking, the hook route, the shell environment and the announcement. S2, S3, S4, S8, S9, S10.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`893b4c81f`).
     Files: `crates/paseo-daemon/src/terminal/manager.rs`, `crates/paseo-daemon/src/terminal/session.rs`,
     `crates/paseo-daemon/src/terminal/mod.rs`, `crates/paseo-daemon/src/server.rs`,
     `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/src/state.rs`,
@@ -466,3 +466,15 @@ RED, observed by mutation: dropping `"terminal_attention_required"` from `TYPES`
 modelled); restored. GREEN: proto 181 passed (was 174), workspace 1049 passed / 0 failed (was 1042), clippy 0,
 fmt clean. `Terminal::info()` answers `activity: None` so the daemon keeps building until T2 tracks it; no
 capability is claimed before it works.
+
+L5 (T2 delivered, commit `893b4c81f`): `crates/paseo-daemon/src/terminal/activity.rs` holds the tracker
+(`set`, `interrupt`, `snapshot`, with upstream's transitions), the title table and the announcement;
+`Terminal` carries a token and the tracker, `info()` serves the snapshot, each create bakes
+`PASEO_TERMINAL_ID`, `PASEO_ACTIVITY_TOKEN` and `PASEO_TERMINAL_ACTIVITY_URL` into the child,
+`POST /api/terminal-activity` (loopback, per-terminal token, `204`/`400`/`403`) applies a report, and
+an activity change re-emits the directory while a finished or needs-input transition sends
+`terminal_attention_required` on the feed, tagged with the `subscriptionId` of an owned socket that named
+the event. RED, observed before the implementation: the five new integration tests failed because the shell
+carried no environment ("no PASEO_ACTIVITY_TOKEN appeared in ... %PASEO_ACTIVITY_TOKEN%"). GREEN:
+`terminals` 18 (was 12), lib 385 (was 378), workspace 1062 passed / 0 failed (was 1049), clippy 0, fmt
+clean. `shouldNotify` is true on every copy per S10.1.

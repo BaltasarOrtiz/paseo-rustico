@@ -52,6 +52,8 @@ pub struct CreateSpec {
     pub args: Vec<String>,
     /// The initial viewport.
     pub size: TerminalSize,
+    /// Where a hook reports this terminal's activity. Absent when the daemon has no HTTP address.
+    pub activity_url: Option<String>,
 }
 
 impl CreateSpec {
@@ -68,6 +70,7 @@ impl CreateSpec {
                 rows: DEFAULT_ROWS,
                 cols: DEFAULT_COLS,
             },
+            activity_url: None,
         }
     }
 }
@@ -189,6 +192,7 @@ impl TerminalManager {
             format!("Terminal {}", in_directory + 1)
         });
         let id = format!("term_{}", uuid::Uuid::new_v4().simple());
+        let activity_token = uuid::Uuid::new_v4().simple().to_string();
         let (program, args, script) = program_and_args(spec, &self.script_dir, &id)?;
         let pty = native_pty_system();
         let pair = pty
@@ -199,6 +203,11 @@ impl TerminalManager {
         command.cwd(&spec.cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "kitty");
+        command.env("PASEO_TERMINAL_ID", &id);
+        if let Some(url) = &spec.activity_url {
+            command.env("PASEO_TERMINAL_ACTIVITY_URL", url);
+            command.env("PASEO_ACTIVITY_TOKEN", &activity_token);
+        }
         let child = match pair.slave.spawn_command(command) {
             Ok(child) => child,
             Err(error) => {
@@ -219,6 +228,7 @@ impl TerminalManager {
         let terminal = Arc::new(Terminal::new(
             id.clone(),
             name,
+            activity_token,
             spec.cwd.clone(),
             spec.workspace_id.clone(),
             crate::state::now_rfc3339(),

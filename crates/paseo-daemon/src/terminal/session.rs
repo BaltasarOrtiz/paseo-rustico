@@ -34,6 +34,10 @@ pub enum TerminalError {
 pub struct Terminal {
     id: String,
     name: Mutex<String>,
+    /// The secret a hook presents when it reports this terminal's activity.
+    activity_token: String,
+    /// What the terminal is doing, per the hook reports and the user's interrupts.
+    activity: Mutex<crate::terminal::activity::ActivityTracker>,
     title: Arc<Mutex<Option<String>>>,
     cwd: String,
     workspace_id: Option<String>,
@@ -68,6 +72,7 @@ impl Terminal {
     pub(crate) fn new(
         id: String,
         name: String,
+        activity_token: String,
         cwd: String,
         workspace_id: Option<String>,
         created_at: String,
@@ -90,6 +95,8 @@ impl Terminal {
         Self {
             id,
             name: Mutex::new(name),
+            activity_token,
+            activity: Mutex::new(crate::terminal::activity::ActivityTracker::new()),
             title,
             cwd,
             workspace_id,
@@ -159,9 +166,51 @@ impl Terminal {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
             created_at: Some(self.created_at.clone()),
-            // Activity is modelled on the wire; nothing produces it until the tracker lands.
-            activity: None,
+            activity: self.activity(),
         }
+    }
+
+    /// The display name every push repeats.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The secret a hook presents with its report.
+    #[must_use]
+    pub fn activity_token(&self) -> &str {
+        &self.activity_token
+    }
+
+    /// What the terminal is doing, absent while nothing is known.
+    #[must_use]
+    pub fn activity(&self) -> Option<paseo_proto::terminal::TerminalActivity> {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot()
+    }
+
+    /// Applies one activity report and answers what it did.
+    pub fn set_activity(
+        &self,
+        state: paseo_proto::terminal::TerminalActivityState,
+    ) -> crate::terminal::activity::ActivityChange {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set(state)
+    }
+
+    /// Forgets a working state after a user interrupt; true when it changed.
+    pub fn interrupt_activity(&self) -> bool {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interrupt()
     }
 
     /// Writes keystrokes to the PTY. A write to a dead terminal is dropped.

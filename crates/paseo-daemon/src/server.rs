@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use paseo_model::agent::{AgentStatus, AttentionReason, StoredAgent};
 use paseo_model::project::Project;
@@ -139,13 +139,17 @@ pub async fn serve(
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/files/download", get(download))
+        .route("/api/terminal-activity", post(terminal_activity))
         .route("/mcp/agents", get(mcp_get).post(mcp_post))
         .route(paseo_proto::WS_PATH, get(ws_upgrade))
         .with_state(state);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -383,6 +387,84 @@ fn is_json_file(path: &std::path::Path) -> bool {
         && path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
+/// One report from an installed agent hook.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalActivityReport {
+    terminal_id: String,
+    token: String,
+    state: ReportedActivity,
+}
+
+/// The three states a hook may report.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ReportedActivity {
+    /// Something is working.
+    Running,
+    /// Something finished.
+    Idle,
+    /// Something waits for the human.
+    NeedsInput,
+}
+
+impl From<ReportedActivity> for paseo_proto::terminal::TerminalActivityState {
+    fn from(reported: ReportedActivity) -> Self {
+        match reported {
+            ReportedActivity::Running => Self::Working,
+            ReportedActivity::Idle => Self::Idle,
+            ReportedActivity::NeedsInput => Self::Attention,
+        }
+    }
+}
+
+/// `POST /api/terminal-activity`: an installed hook says what a terminal is doing.
+///
+/// Local and token-gated, and deliberately outside the daemon password, as upstream is
+/// (`packages/server/src/server/bootstrap.ts:258-313, 820-825`).
+async fn terminal_activity(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    body: Bytes,
+) -> Response {
+    if !peer.ip().to_canonical().is_loopback() {
+        return forbidden_activity();
+    }
+    let Ok(report) = serde_json::from_slice::<TerminalActivityReport>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid terminal activity report" })),
+        )
+            .into_response();
+    };
+    let Some(terminal) = state.terminals.get(&report.terminal_id) else {
+        return forbidden_activity();
+    };
+    if terminal.activity_token() != report.token {
+        return forbidden_activity();
+    }
+    match terminal.set_activity(report.state.into()) {
+        crate::terminal::activity::ActivityChange::Unchanged => {}
+        crate::terminal::activity::ActivityChange::Changed => {
+            state.terminals.announce(&report.terminal_id);
+        }
+        crate::terminal::activity::ActivityChange::Attention(reason) => {
+            state.terminals.announce(&report.terminal_id);
+            crate::terminal::activity::announce(&state, &terminal, reason);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The one refusal an activity report can receive.
+fn forbidden_activity() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "Forbidden" })),
+    )
+        .into_response()
 }
 
 async fn health() -> impl IntoResponse {

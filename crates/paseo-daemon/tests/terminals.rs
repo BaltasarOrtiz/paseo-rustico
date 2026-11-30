@@ -490,3 +490,326 @@ async fn an_owned_release_stops_the_directory_pushes() {
     )
     .await;
 }
+
+/// POSTs one activity report to the daemon's HTTP listener and answers its status.
+async fn post_activity(addr: &str, body: Value) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let payload = body.to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to the daemon");
+    let request = format!(
+        "POST /api/terminal-activity HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the report");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read the answer");
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Echoes one environment variable into a live shell and returns its value.
+async fn shell_variable(ws: &mut Ws, terminal_id: &str, name: &str) -> String {
+    let command = if cfg!(windows) {
+        format!("echo %{name}%")
+    } else {
+        format!("echo {}{name}", '$')
+    };
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "terminal_input",
+            "terminalId": terminal_id,
+            "message": { "type": "input", "data": format!("{command}\r") }
+        }
+    }))
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let captured = ask(
+            ws,
+            json!({
+                "type": "capture_terminal_request",
+                "terminalId": terminal_id,
+                "requestId": "cap-env"
+            }),
+            "capture_terminal_response",
+        )
+        .await;
+        let lines = captured["payload"]["lines"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for line in lines {
+            let text = line.as_str().unwrap_or_default().trim().to_string();
+            let matched = match name {
+                "PASEO_TERMINAL_ACTIVITY_URL" => text.starts_with("http://"),
+                "PASEO_ACTIVITY_TOKEN" => {
+                    text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit())
+                }
+                _ => text.starts_with("term_"),
+            };
+            if matched {
+                return text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {name} appeared in {captured}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The activity token a created terminal carries, read from its own environment.
+async fn activity_token(ws: &mut Ws, terminal_id: &str) -> String {
+    shell_variable(ws, terminal_id, "PASEO_ACTIVITY_TOKEN").await
+}
+
+#[tokio::test]
+async fn a_hook_that_finishes_announces_finished_attention() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let terminal = &payload["terminal"];
+    let id = terminal["id"].as_str().expect("id").to_string();
+    let name = terminal["name"].as_str().expect("name").to_string();
+    let token = activity_token(&mut ws, &id).await;
+
+    let running = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": token, "state": "running" }),
+    )
+    .await;
+    assert_eq!(running, 204);
+    let idle = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": token, "state": "idle" }),
+    )
+    .await;
+    assert_eq!(idle, 204);
+
+    let announced = next_of(&mut ws, "terminal_attention_required").await;
+    assert_eq!(announced["payload"]["terminalId"], json!(id));
+    assert_eq!(announced["payload"]["cwd"], json!(forwarded(&cwd)));
+    assert_eq!(announced["payload"]["reason"], "finished");
+    assert_eq!(announced["payload"]["title"], "Terminal finished");
+    assert_eq!(announced["payload"]["body"], json!(name));
+    assert_eq!(announced["payload"]["shouldNotify"], true);
+
+    let listed = ask(
+        &mut ws,
+        json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
+        "list_terminals_response",
+    )
+    .await;
+    let activity = &listed["payload"]["terminals"][0]["activity"];
+    assert_eq!(activity["state"], "idle", "listed = {listed}");
+    assert_eq!(activity["attentionReason"], "finished");
+    assert!(activity["changedAt"].is_number(), "listed = {listed}");
+}
+
+#[tokio::test]
+async fn a_hook_that_needs_input_announces_needs_input_attention() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+    let token = activity_token(&mut ws, &id).await;
+
+    for state in ["running", "needs-input"] {
+        let status = post_activity(
+            &harness.addr,
+            json!({ "terminalId": id, "token": token, "state": state }),
+        )
+        .await;
+        assert_eq!(status, 204, "state = {state}");
+    }
+
+    let announced = next_of(&mut ws, "terminal_attention_required").await;
+    assert_eq!(announced["payload"]["reason"], "needs_input");
+    assert_eq!(announced["payload"]["title"], "Terminal needs input");
+
+    let listed = ask(
+        &mut ws,
+        json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
+        "list_terminals_response",
+    )
+    .await;
+    let activity = &listed["payload"]["terminals"][0]["activity"];
+    assert_eq!(activity["attentionReason"], "needs_input");
+}
+
+#[tokio::test]
+async fn an_interrupt_clears_working_without_announcing_attention() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+    let token = activity_token(&mut ws, &id).await;
+    let running = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": token, "state": "running" }),
+    )
+    .await;
+    assert_eq!(running, 204);
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "terminal_input",
+            "terminalId": id,
+            "message": { "type": "input", "data": "\u{3}" }
+        }
+    }))
+    .await;
+
+    let listed = ask(
+        &mut ws,
+        json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
+        "list_terminals_response",
+    )
+    .await;
+    let terminal = &listed["payload"]["terminals"][0];
+    assert_eq!(terminal["id"], json!(id));
+    assert!(
+        terminal.get("activity").is_none() || terminal["activity"].is_null(),
+        "an interrupt leaves no activity: {listed}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(frame) = ws.try_next_json(Duration::from_millis(200)).await {
+            assert_ne!(
+                frame["message"]["type"], "terminal_attention_required",
+                "an interrupt never announces: {frame}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_activity_route_refuses_a_foreign_token_an_unknown_terminal_and_a_bad_body() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+    let token = activity_token(&mut ws, &id).await;
+
+    let wrong_token = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": "not-the-token", "state": "running" }),
+    )
+    .await;
+    assert_eq!(wrong_token, 403);
+
+    let unknown_terminal = post_activity(
+        &harness.addr,
+        json!({ "terminalId": "term_unknown", "token": token, "state": "running" }),
+    )
+    .await;
+    assert_eq!(unknown_terminal, 403);
+
+    let bad_body = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": token, "state": "sleeping" }),
+    )
+    .await;
+    assert_eq!(bad_body, 400);
+}
+
+#[tokio::test]
+async fn a_created_terminal_carries_the_activity_environment() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+
+    let url = shell_variable(&mut ws, &id, "PASEO_TERMINAL_ACTIVITY_URL").await;
+    assert!(url.ends_with("/api/terminal-activity"), "url = {url}");
+    assert!(url.starts_with("http://127.0.0.1:"), "url = {url}");
+    let echoed_id = shell_variable(&mut ws, &id, "PASEO_TERMINAL_ID").await;
+    assert_eq!(echoed_id, id);
+}
+
+#[tokio::test]
+async fn an_owned_socket_receives_terminal_attention_tagged_with_its_subscription() {
+    let cwd = workspace_dir();
+    let home = Harness::scratch_home();
+    register_workspace(&home, &cwd, None);
+    let harness = Harness::start_in(home, None).await;
+    let mut ws = harness.connect().await;
+    handshake_owned(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "session.events.set_subscription.request",
+            "requestId": "events-1",
+            "events": ["terminal_attention_required"]
+        }
+    }))
+    .await;
+    let subscribed = next_of(&mut ws, "session.events.set_subscription.response").await;
+    let subscription_id = subscribed["payload"]["subscriptionId"]
+        .as_str()
+        .or_else(|| subscribed["subscriptionId"].as_str())
+        .expect("owned subscription id")
+        .to_string();
+
+    let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
+    let id = payload["terminal"]["id"].as_str().expect("id").to_string();
+    let token = activity_token(&mut ws, &id).await;
+    for state in ["running", "idle"] {
+        let status = post_activity(
+            &harness.addr,
+            json!({ "terminalId": id, "token": token, "state": state }),
+        )
+        .await;
+        assert_eq!(status, 204);
+    }
+
+    let announced = next_of(&mut ws, "terminal_attention_required").await;
+    assert_eq!(
+        announced["payload"]["subscriptionId"],
+        json!(subscription_id)
+    );
+}

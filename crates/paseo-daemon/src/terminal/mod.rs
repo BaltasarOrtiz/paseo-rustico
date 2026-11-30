@@ -4,6 +4,7 @@
 //! runs them in process instead: a restart closes every shell, which the feature document records as
 //! a deliberate divergence.
 
+pub mod activity;
 mod manager;
 mod session;
 

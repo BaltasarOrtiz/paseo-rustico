@@ -427,6 +427,7 @@ async fn create_terminal(
             rows: crate::terminal::DEFAULT_ROWS,
             cols: crate::terminal::DEFAULT_COLS,
         }),
+        activity_url: crate::terminal::activity::activity_url(&state.listen),
     };
     match state.terminals.create(&spec) {
         Ok(terminal) => SessionMessage::Known(KnownMessage::CreateTerminalResponse(
@@ -579,7 +580,17 @@ fn apply_terminal_input(
     let Some(terminal) = state.terminals.get(&request.terminal_id) else {
         return;
     };
-    apply_client_message(&terminal, socket_key, &request.message);
+    if apply_client_message(&terminal, socket_key, &request.message) {
+        state.terminals.announce(&request.terminal_id);
+    }
+}
+
+/// Clears a working terminal when the user interrupts it with Ctrl-C or Escape.
+///
+/// Upstream treats exactly those two keystrokes as the interrupt that ends a working state without
+/// announcing a finish (`packages/server/src/terminal/terminal.ts:188, 1093-1095`).
+fn note_interrupt(terminal: &crate::terminal::Terminal, data: &str) -> bool {
+    (data == "\u{3}" || data == "\u{1b}") && terminal.interrupt_activity()
 }
 
 /// Applies one client message to a terminal.
@@ -587,13 +598,17 @@ fn apply_client_message(
     terminal: &crate::terminal::Terminal,
     socket_key: &str,
     message: &TerminalClientMessage,
-) {
+) -> bool {
     match message {
-        TerminalClientMessage::Input { data } => terminal.write(data.as_bytes()),
+        TerminalClientMessage::Input { data } => {
+            terminal.write(data.as_bytes());
+            note_interrupt(terminal, data)
+        }
         TerminalClientMessage::Resize { rows, cols, intent } => {
             apply_resize(terminal, socket_key, *rows, *cols, *intent);
+            false
         }
-        TerminalClientMessage::Other => {}
+        TerminalClientMessage::Other => false,
     }
 }
 
@@ -911,6 +926,9 @@ fn tagged(message: &SessionMessage, id: &str) -> SessionMessage {
         SessionMessage::Known(KnownMessage::AgentPermissionResolved(found)) => {
             found.payload.subscription_id = id;
         }
+        SessionMessage::Known(KnownMessage::TerminalAttentionRequired(found)) => {
+            found.payload.subscription_id = id;
+        }
         SessionMessage::Known(KnownMessage::Status(status)) => {
             if let StatusPayload::DaemonConfigChanged(changed) = &mut status.payload {
                 changed.subscription_id = id;
@@ -1108,6 +1126,9 @@ fn apply_terminal_frame(state: &Arc<DaemonState>, subscriptions: &SocketState, b
             let text = String::from_utf8_lossy(&frame.payload);
             if !text.is_empty() {
                 terminal.write(text.as_bytes());
+                if note_interrupt(&terminal, &text) {
+                    state.terminals.announce(terminal.id());
+                }
             }
         }
         paseo_proto::binary::TerminalOpcode::Resize => {

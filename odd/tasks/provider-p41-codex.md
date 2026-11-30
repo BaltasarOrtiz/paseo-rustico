@@ -416,7 +416,12 @@ expire); thread routing stops at `turn/started`/`turn/completed` and not every n
 no child threads exist); the pinned `close` future can be polled after completion in a narrow pre-existing
 race; the cancel branch can still win over an already-queued completion and `turn/start` is not cancellable
 (pre-existing); and the new notification row ignores the `timeline_notifications` capability gate
-(pre-existing pattern for every gated row). Final state: `fmt` clean, `clippy --workspace` 0 warnings,
+(pre-existing pattern for every gated row). The review's follow-up tightened the thread-routing advisory with
+direct upstream evidence: upstream attaches `threadId` to `warning` and `thread/tokenUsage/updated` and routes
+every notification by thread (`codex-app-server-agent.ts:6223-6231, 3038-3043, 3087-3098`), so a child
+thread's usage would become the root turn's usage; latent while child threads stay out of scope. It also
+recorded a pre-existing Claude gap outside this change: upstream emits `usage_updated` on failed Claude
+turns, and the Rust Claude path does not. Final state: `fmt` clean, `clippy --workspace` 0 warnings,
 `cargo test --workspace --no-fail-fast` **959 passed / 0 failed / 0 ignored**.
 
 Risk: item 5 (new subprocess, binary resolution on PATH, daemon-owned child lifecycle), item 2 (approval

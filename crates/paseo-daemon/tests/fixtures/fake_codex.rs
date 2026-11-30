@@ -57,8 +57,36 @@ fn serve(lines: &mut impl Iterator<Item = String>) {
                 respond(&message, &json!({ "data": data }));
             }
             "thread/resume" => {
+                if archive_marker().exists() {
+                    // The daemon is expected to unarchive and retry, like upstream.
+                    emit(&json!({
+                        "id": message.get("id").cloned().unwrap_or(Value::Null),
+                        "error": {
+                            "code": -32600,
+                            "message": format!(
+                                "session {THREAD_ID} is archived. Run `codex unarchive {THREAD_ID}` to restore it."
+                            )
+                        }
+                    }));
+                    continue;
+                }
                 let id = thread.clone().unwrap_or_else(|| THREAD_ID.to_string());
                 respond(&message, &json!({ "thread": { "id": id } }));
+            }
+            "thread/archive" | "thread/unarchive" => {
+                capture(
+                    "thread_archive",
+                    json!({
+                        "method": method,
+                        "params": params_of(&message)
+                    }),
+                );
+                if method == "thread/archive" {
+                    let _ = std::fs::write(archive_marker(), b"1");
+                } else {
+                    let _ = std::fs::remove_file(archive_marker());
+                }
+                respond(&message, &json!({}));
             }
             "turn/start" => handle_turn(lines, &message),
             "turn/interrupt" => {
@@ -69,6 +97,15 @@ fn serve(lines: &mut impl Iterator<Item = String>) {
             _ => respond(&message, &json!({})),
         }
     }
+}
+
+/// Where this fake remembers that the thread is archived, shared by every child it starts.
+fn archive_marker() -> std::path::PathBuf {
+    let base = std::env::var_os("FAKE_CODEX_CAPTURE").map_or_else(
+        || std::env::temp_dir().join("fake-codex"),
+        std::path::PathBuf::from,
+    );
+    base.with_extension("archived")
 }
 
 fn params_of(message: &Value) -> Value {

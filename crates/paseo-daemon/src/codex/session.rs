@@ -43,6 +43,9 @@ pub const TURN_START_TIMEOUT: Duration = Duration::from_secs(90);
 /// (`codex-app-server-agent.ts:176`).
 pub const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long `thread/archive` and `thread/unarchive` wait before the call is abandoned.
+pub const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a thread setup call (`thread/start`, `thread/loaded/list`, `thread/resume`) waits
 /// before the turn fails. Upstream leaves them on the transport's 14-day default, so a wedged child
 /// kept the agent busy; this bound is the daemon's own. The turn's cancel interrupts them too.
@@ -57,6 +60,8 @@ pub enum SessionError {
     Spawn(String),
     /// The handshake with the child failed.
     Handshake(String),
+    /// A request to the child failed or was refused.
+    Request(String),
 }
 
 impl std::fmt::Display for SessionError {
@@ -74,6 +79,7 @@ impl std::fmt::Display for SessionError {
                     "Could not initialize codex app-server: {message}"
                 )
             }
+            Self::Request(message) => write!(formatter, "Codex app-server refused: {message}"),
         }
     }
 }
@@ -316,6 +322,55 @@ pub fn forget(state: &DaemonState, agent_id: &str) {
     super::history::forget(state, agent_id);
 }
 
+/// Archives or restores a thread on a throwaway app-server, the way upstream does
+/// (`codex-app-server-agent.ts:8552-8587`).
+///
+/// # Errors
+/// Fails when the executable is missing or the child refuses the call. Restoring a thread with no
+/// archived rollout is not an error: it is already where the caller wants it.
+pub async fn update_thread_archive(
+    state: &Arc<DaemonState>,
+    thread_id: &str,
+    archived: bool,
+) -> Result<(), SessionError> {
+    let binary = crate::providers::find_codex(state.codex_binary.as_deref())
+        .ok_or(SessionError::MissingBinary)?;
+    let (connection, _events) = spawn_app_server(
+        &binary,
+        &app_server_extra_args(),
+        None,
+        TransportConfig::default(),
+    )
+    .map_err(|error| SessionError::Spawn(error.to_string()))?;
+    let transport = connection.transport();
+    let call = async {
+        transport
+            .handshake()
+            .await
+            .map_err(|error| SessionError::Handshake(error.to_string()))?;
+        let method = if archived {
+            "thread/archive"
+        } else {
+            "thread/unarchive"
+        };
+        transport
+            .request_with_timeout(method, json!({ "threadId": thread_id }), ARCHIVE_TIMEOUT)
+            .await
+            .map(|_| ())
+            .map_err(|error| SessionError::Request(error.to_string()))
+    }
+    .await;
+    connection.close().await;
+    match call {
+        Err(SessionError::Request(message))
+            if !archived && message.contains("no archived rollout found") =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Returns the agent's live child, starting one when there is none.
 ///
 /// # Errors
@@ -556,16 +611,41 @@ async fn ensure_loaded(
         "cwd": agent.cwd,
         "excludeTurns": true,
     });
-    setup_request(
+    let resumed = setup_request(
         &session.transport,
         "thread/resume",
         params,
         SETUP_TIMEOUT,
         cancelled,
     )
-    .await
-    .map_err(|error| error.wrap("Could not resume the Codex thread"))?;
-    Ok(())
+    .await;
+    match resumed {
+        Ok(_) => Ok(()),
+        // A thread archived outside this daemon is restored and resumed, like upstream
+        // (`codex-app-server-agent.ts:162-168, 4595-4609`).
+        Err(SetupError::Failed(message)) if message.contains("is archived") => {
+            setup_request(
+                &session.transport,
+                "thread/unarchive",
+                json!({ "threadId": thread_id }),
+                SETUP_TIMEOUT,
+                cancelled,
+            )
+            .await
+            .map_err(|error| error.wrap("Could not unarchive the Codex thread"))?;
+            setup_request(
+                &session.transport,
+                "thread/resume",
+                json!({ "threadId": thread_id, "cwd": agent.cwd, "excludeTurns": true }),
+                SETUP_TIMEOUT,
+                cancelled,
+            )
+            .await
+            .map_err(|error| error.wrap("Could not resume the Codex thread"))?;
+            Ok(())
+        }
+        Err(error) => Err(error.wrap("Could not resume the Codex thread")),
+    }
 }
 
 async fn remember_thread(state: &Arc<DaemonState>, agent_id: &str, thread_id: &str) {

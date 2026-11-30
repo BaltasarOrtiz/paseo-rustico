@@ -668,3 +668,48 @@ async fn a_notification_row_reaches_only_a_capable_socket() {
         "events = {plain:?}"
     );
 }
+
+#[tokio::test]
+async fn archiving_a_codex_agent_archives_its_thread_and_a_later_turn_restores_it() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let archived = request(
+        &mut ws,
+        json!({ "type": "archive_agent_request", "requestId": "arch", "agentId": agent_id }),
+        "agent_archived",
+    )
+    .await;
+    assert_eq!(archived["payload"]["agentId"], json!(agent_id));
+
+    let archive = fixture.first("thread_archive");
+    assert_eq!(archive["method"], "thread/archive", "archive = {archive}");
+    assert_eq!(archive["params"]["threadId"], "thread-1");
+
+    // The archived thread refuses a resume, so the daemon restores it and tries again.
+    send_prompt(&mut ws, &agent_id, "another prompt").await;
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+    assert!(
+        events.iter().any(|event| event["type"] == "turn_completed"),
+        "events = {events:?}"
+    );
+    let calls: Vec<String> = fixture
+        .events("thread_archive")
+        .iter()
+        .filter_map(|row| row["method"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        calls,
+        vec!["thread/archive".to_string(), "thread/unarchive".to_string()],
+        "calls = {calls:?}"
+    );
+    assert_eq!(
+        fixture.events("thread_start").len(),
+        1,
+        "the stored thread is reused, never restarted"
+    );
+}

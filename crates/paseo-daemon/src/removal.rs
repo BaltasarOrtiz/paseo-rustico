@@ -93,9 +93,27 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
         return not_found(&request.request_id, agent_id, ARCHIVE_REQUEST);
     }
     cancel_turn(state, agent_id).await;
+    // The thread id must be read before the child is forgotten, and the native archive runs
+    // after the runtime is closed, the way upstream orders it (`agent-manager.ts:2506-2521`).
+    let thread_id = state
+        .agents
+        .read()
+        .await
+        .iter()
+        .find(|agent| agent.id == agent_id)
+        .and_then(crate::codex::history::thread_id_of);
     // The child holds a turn nobody will read now, so it goes the way a deleted agent's does.
     // The record and its thread id stay, so the next turn resumes the thread on a fresh child.
     crate::codex::session::forget(state, agent_id);
+    if let Some(thread_id) = thread_id {
+        // Best effort: a failed native archive must not fail the archive the caller asked for
+        // (`agent-manager.ts:6815-6837`).
+        if let Err(error) =
+            crate::codex::session::update_thread_archive(state, &thread_id, true).await
+        {
+            tracing::warn!(%error, %agent_id, "codex thread archive failed");
+        }
+    }
 
     let now = now_rfc3339();
     let updated = update_agent(state, agent_id, |agent| archive_record(agent, &now)).await;

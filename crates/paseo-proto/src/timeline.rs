@@ -337,6 +337,33 @@ pub struct AgentStreamPayload {
     pub subscription_id: Option<String>,
 }
 
+/// Token usage a provider reported for a turn.
+///
+/// Mirrors upstream `packages/server/src/server/agent/agent-sdk-types.ts:233-240`. Every field is
+/// optional: a provider reports only what it knows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsage {
+    /// Input tokens of the turn's last request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    /// The part of the input the provider served from cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// Total cost in US dollars, when the provider prices the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// The model's context window, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_max_tokens: Option<u64>,
+    /// How much of the context window is used, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_used_tokens: Option<u64>,
+}
+
 /// A live event. Only timeline rows are produced: nothing here runs an agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -380,6 +407,9 @@ pub enum AgentStreamEvent {
         provider: String,
         /// The turn's id.
         turn_id: String,
+        /// Token usage the provider reported for the turn, omitted when it reported none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<AgentUsage>,
     },
     /// A turn failed.
     #[serde(rename_all = "camelCase")]

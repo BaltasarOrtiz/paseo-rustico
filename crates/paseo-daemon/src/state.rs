@@ -187,6 +187,11 @@ pub struct DaemonState {
     pub codex_binary: Option<PathBuf>,
     /// The probed Codex model catalog, kept until it goes stale.
     pub codex_catalog: tokio::sync::Mutex<Option<crate::providers::CachedCodexCatalog>>,
+    /// The long-lived Codex app-server child of each agent, by agent id.
+    ///
+    /// One child serves every turn of one agent; a session whose child went away is dropped and
+    /// replaced on the next turn.
+    pub codex_sessions: Mutex<HashMap<String, crate::codex::session::SharedSession>>,
     /// Projections already built from a transcript, so paging one does not re-read the file.
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// The password, when one is configured. `None` means the daemon is open, which is only
@@ -285,6 +290,7 @@ impl DaemonState {
             claude_binary,
             codex_binary,
             codex_catalog: tokio::sync::Mutex::new(None),
+            codex_sessions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),

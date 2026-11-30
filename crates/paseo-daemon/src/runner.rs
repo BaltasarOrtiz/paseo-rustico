@@ -18,14 +18,14 @@ use std::time::Duration;
 use paseo_model::agent::{
     ActiveTurn, AgentStatus, AttentionReason, PersistenceHandle, StoredAgent, ToolPolicy,
 };
-use paseo_proto::timeline::AgentStreamEvent;
+use paseo_proto::timeline::{AgentStreamEvent, AgentUsage};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::permissions::{self, StdinHandle};
-use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE};
+use crate::providers::{self, CLAUDE, CLAUDE_DEFAULT_MODE, CODEX};
 use crate::records::update_agent;
 use crate::state::{AgentNotice, DaemonState, RunningTurn};
 
@@ -44,6 +44,10 @@ pub enum StartError {
     UnsupportedProvider(String),
     /// The `claude` executable is not there.
     MissingBinary,
+    /// The `codex` executable is not there.
+    MissingCodexBinary,
+    /// A Codex session could not be started; the message explains why.
+    Codex(String),
     /// A turn is already running.
     Busy,
 }
@@ -58,6 +62,10 @@ impl std::fmt::Display for StartError {
             Self::MissingBinary => formatter.write_str(
                 "The claude executable was not found. Install Claude Code or set PASEO_CLAUDE_BINARY",
             ),
+            Self::MissingCodexBinary => formatter.write_str(
+                "The codex executable was not found. Install Codex or set PASEO_CODEX_BINARY",
+            ),
+            Self::Codex(message) => formatter.write_str(message),
             Self::Busy => formatter.write_str(
                 "Agent is already running. Cancel it, or send with activeTurnBehavior interrupt",
             ),
@@ -66,9 +74,9 @@ impl std::fmt::Display for StartError {
 }
 
 /// How a turn ended.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Outcome {
-    Completed,
+    Completed(Option<AgentUsage>),
     Failed(String),
     Canceled,
 }
@@ -91,11 +99,15 @@ pub async fn start_turn(
         .find(|agent| agent.id == agent_id)
         .cloned()
         .ok_or(StartError::UnknownAgent)?;
-    if agent.provider != CLAUDE {
-        return Err(StartError::UnsupportedProvider(agent.provider));
-    }
-    let binary =
-        providers::find_claude(state.claude_binary.as_deref()).ok_or(StartError::MissingBinary)?;
+    let provider = agent.provider.clone();
+    let binary = if provider == CLAUDE {
+        providers::find_claude(state.claude_binary.as_deref()).ok_or(StartError::MissingBinary)?
+    } else if provider == CODEX {
+        providers::find_codex(state.codex_binary.as_deref())
+            .ok_or(StartError::MissingCodexBinary)?
+    } else {
+        return Err(StartError::UnsupportedProvider(provider));
+    };
 
     let (cancel, cancelled) = oneshot::channel();
     {
@@ -113,6 +125,20 @@ pub async fn start_turn(
             },
         );
     }
+
+    // A Codex child lives across turns, so it is acquired before the agent is marked running: a
+    // session that cannot be started is an honest start error, not a failed turn.
+    let codex_session = if provider == CODEX {
+        match crate::codex::session::acquire(state, &agent).await {
+            Ok(session) => Some(session),
+            Err(error) => {
+                forget_turn(state, agent_id);
+                return Err(StartError::Codex(error.to_string()));
+            }
+        }
+    } else {
+        None
+    };
 
     let turn_id = uuid::Uuid::new_v4().to_string();
     let started_at = crate::state::now_rfc3339();
@@ -140,7 +166,7 @@ pub async fn start_turn(
         state,
         agent_id,
         AgentStreamEvent::TurnStarted {
-            provider: CLAUDE.to_string(),
+            provider: provider.clone(),
             turn_id: turn_id.clone(),
         },
     );
@@ -150,8 +176,21 @@ pub async fn start_turn(
         let prompt = prompt.to_string();
         let turn_id = turn_id.clone();
         async move {
-            let outcome = drive(&state, &running, &binary, &prompt, cancelled).await;
-            finish_turn(&state, &running.id, &turn_id, outcome).await;
+            let outcome = match codex_session {
+                Some(session) => match crate::codex::session::run_turn(
+                    &state, &running, session, &prompt, cancelled,
+                )
+                .await
+                {
+                    crate::codex::session::TurnResult::Completed(usage) => {
+                        Outcome::Completed(usage)
+                    }
+                    crate::codex::session::TurnResult::Failed(error) => Outcome::Failed(error),
+                    crate::codex::session::TurnResult::Canceled => Outcome::Canceled,
+                },
+                None => drive(&state, &running, &binary, &prompt, cancelled).await,
+            };
+            finish_turn(&state, &running.id, &turn_id, &provider, outcome).await;
         }
     });
     Ok(turn_id)
@@ -614,7 +653,7 @@ fn result_outcome(message: &Value) -> Outcome {
     let is_error = message.get("is_error").and_then(Value::as_bool) == Some(true);
     let subtype = message.get("subtype").and_then(Value::as_str);
     if subtype == Some("success") && !is_error {
-        return Outcome::Completed;
+        return Outcome::Completed(None);
     }
     let text = message
         .get("result")
@@ -661,12 +700,18 @@ async fn remember_session(state: &Arc<DaemonState>, agent_id: &str, session_id: 
 }
 
 /// Settles the agent after its turn and announces how it ended.
-async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, outcome: Outcome) {
+async fn finish_turn(
+    state: &Arc<DaemonState>,
+    agent_id: &str,
+    turn_id: &str,
+    provider: &str,
+    outcome: Outcome,
+) {
     // A question still waiting has no turn left to answer it.
     permissions::cancel_all(state, agent_id).await;
     let now = crate::state::now_rfc3339();
     let (status, attention, error) = match &outcome {
-        Outcome::Completed => (AgentStatus::Idle, Some(AttentionReason::Finished), None),
+        Outcome::Completed(_) => (AgentStatus::Idle, Some(AttentionReason::Finished), None),
         Outcome::Failed(reason) => (
             AgentStatus::Error,
             Some(AttentionReason::Error),
@@ -703,13 +748,17 @@ async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, ou
         crate::attention::announce(state, &agent, reason, &now);
     }
 
-    let provider = CLAUDE.to_string();
+    let provider = provider.to_string();
     let turn_id = turn_id.to_string();
     notify(
         state,
         agent_id,
         match outcome {
-            Outcome::Completed => AgentStreamEvent::TurnCompleted { provider, turn_id },
+            Outcome::Completed(usage) => AgentStreamEvent::TurnCompleted {
+                provider,
+                turn_id,
+                usage,
+            },
             Outcome::Failed(error) => AgentStreamEvent::TurnFailed {
                 provider,
                 turn_id,

@@ -166,7 +166,7 @@ T8. Advisory #26: the missing mapping, cursor and wire tests. S1, S11. Route: in
     `crates/paseo-proto/src/session.rs`.
 
 T9. Closure: full verification, both probes, review, ledger record. S9, S11, S12, S13, S14. Route: inline.
-    Status: in progress. Files: `odd/tasks/provider-p43-hardening.md`,
+    Status: done (`fdaaae9c3`). Files: `odd/tasks/provider-p43-hardening.md`,
     `guidelines/33-client-parity-findings.md`.
 
 ## Log

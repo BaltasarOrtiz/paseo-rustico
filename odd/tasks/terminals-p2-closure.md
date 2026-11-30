@@ -192,7 +192,7 @@ S11. Closure: full verification at the head of the branch (`fmt --all --check`, 
 ## Tasks
 
 T1. Terminal activity and attention wire, and the archive workspace message pair. S2, S3, S5, S7, S8, S9, S10.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`af3a9b12c`).
     Files: `crates/paseo-proto/src/terminal.rs`, `crates/paseo-proto/src/session.rs`,
     `crates/paseo-proto/src/binary.rs`.
 
@@ -456,3 +456,13 @@ archived (`workspace-archive-service.ts:740-883`). Advisories: `stripAnsi` is pa
 #27 filters after paging (`crates/paseo-daemon/src/ws.rs:2234`); #23 is a dead branch
 (`crates/paseo-daemon/src/codex/session.rs:331-378`). The P2 probe asserts terminal CRUD, replay and capture,
 nothing about attention or archive (`parity-probe-p2-terminals.mjs:15-29`).
+
+L4 (T1 delivered, commit `af3a9b12c`): `TerminalInfo.activity` is on the wire with `TerminalActivityState`
+(`idle|working|attention`), `TerminalAttentionReason` (`finished|needs_input`) and an epoch-millisecond
+`changedAt`; `terminal_attention_required` carries the upstream payload; `archive_workspace_request` /
+`archive_workspace_response` are modelled with both nullable fields always present and `canceled` optional.
+RED, observed by mutation: dropping `"terminal_attention_required"` from `TYPES` made
+`the_terminal_family_is_in_the_catalog` panic at `session.rs:2164` ("terminal_attention_required" is not
+modelled); restored. GREEN: proto 181 passed (was 174), workspace 1049 passed / 0 failed (was 1042), clippy 0,
+fmt clean. `Terminal::info()` answers `activity: None` so the daemon keeps building until T2 tracks it; no
+capability is claimed before it works.

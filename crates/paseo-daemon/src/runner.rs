@@ -8,6 +8,7 @@
 //! Tools that need permission are denied by Claude Code in this mode and the model sees the
 //! denial; no permission prompt reaches the app yet.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use paseo_model::agent::{
-    ActiveTurn, AgentStatus, AttentionReason, PersistenceHandle, StoredAgent,
+    ActiveTurn, AgentStatus, AttentionReason, PersistenceHandle, StoredAgent, ToolPolicy,
 };
 use paseo_proto::timeline::AgentStreamEvent;
 use serde_json::{json, Value};
@@ -198,6 +199,25 @@ fn notify(state: &DaemonState, agent_id: &str, event: AgentStreamEvent) {
     });
 }
 
+/// Maps per-agent MCP tool grants to exact Claude `--allowedTools` entries
+/// (`mcp__<server>__<tool>`), deduplicating while preserving first-seen order.
+///
+/// Mirrors upstream `packages/server/src/server/agent/providers/claude/options.ts:96-106`.
+fn preapproved_mcp_tools(policy: Option<&ToolPolicy>) -> Vec<String> {
+    let Some(policy) = policy else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut allowed = Vec::new();
+    for grant in &policy.preapproved {
+        let name = format!("mcp__{}__{}", grant.server, grant.tool);
+        if seen.insert(name.clone()) {
+            allowed.push(name);
+        }
+    }
+    allowed
+}
+
 /// The command line of one turn. `--allow-dangerously-skip-permissions` is passed only for the
 /// mode that asks for every permission check to be lifted.
 ///
@@ -245,10 +265,16 @@ fn claude_args(agent: &StoredAgent, mcp_config: Option<&Path>) -> Vec<String> {
     }
     if let Some(config) = mcp_config {
         // No `--strict-mcp-config`: upstream passes it only for model discovery, and on a launch
-        // it would cut the CLI off from the user's own servers. No `--allowedTools` either: this
-        // daemon has no per-agent tool policy, so a Paseo tool call asks through the broker.
+        // it would cut the CLI off from the user's own servers.
         args.push("--mcp-config".to_string());
         args.push(config.to_string_lossy().into_owned());
+    }
+    // `--allowedTools` comes solely from `agent.config.tool_policy.preapproved` (exact
+    // `mcp__<server>__<tool>` names, no wildcards, no implicit Paseo defaults). Mirrors upstream
+    // `providers/claude/options.ts:96-106` and `@anthropic-ai/claude-agent-sdk/sdk.mjs:169`.
+    let allowed = preapproved_mcp_tools(agent.config.tool_policy.as_ref());
+    if !allowed.is_empty() {
+        args.push(format!("--allowedTools={}", allowed.join(",")));
     }
     args
 }
@@ -347,13 +373,24 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Writes this turn's MCP config file, or answers nothing when this turn is not injected.
+///
+/// Injection is gated by daemon `mcp.enabled`, `mcp.inject_into_agents`, and the agent provider's
+/// `paseoTools` policy (`runtime-mcp-config.ts:45`, `agent-manager.ts:6634-6647`). Only
+/// `paseoTools.enabled == Some(false)` suppresses injection; individual `disabledTools` still
+/// inject the server and are filtered per request on `/mcp/agents`.
 fn mcp_injection_file(
     state: &DaemonState,
-    agent_id: &str,
+    agent: &StoredAgent,
 ) -> std::io::Result<Option<InjectedMcpConfig>> {
-    if !(state.config.mcp.enabled && state.config.mcp.inject_into_agents) {
+    let policy =
+        crate::tools::policy::resolve_paseo_tool_policy(&agent.provider, &state.config.providers);
+    if !(state.config.mcp.enabled
+        && state.config.mcp.inject_into_agents
+        && crate::tools::policy::is_paseo_tool_policy_enabled(policy))
+    {
         return Ok(None);
     }
+    let agent_id = agent.id.as_str();
     // `DaemonState::new` always resolves this from `CLAUDE_CONFIG_DIR` or the home directory.
     // Without it there is no private place for the token, and a guessed path would leave a file
     // nobody removes, so the turn runs without the server instead.
@@ -429,7 +466,7 @@ async fn drive(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Outcome {
     // Held for the rest of the turn: dropping it is what removes the file, on every return below.
-    let mcp_config = match mcp_injection_file(state, &agent.id) {
+    let mcp_config = match mcp_injection_file(state, agent) {
         Ok(config) => config,
         Err(error) => {
             return Outcome::Failed(format!("could not write the MCP configuration: {error}"))
@@ -668,4 +705,185 @@ async fn finish_turn(state: &Arc<DaemonState>, agent_id: &str, turn_id: &str, ou
             },
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use paseo_model::agent::{McpToolKind, McpToolRef, ToolPolicy};
+    use paseo_store::{
+        DaemonConfig, McpConfig, PaseoHome, ProviderConfig, ProviderPaseoToolsPolicy,
+    };
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("paseo-runner-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create scratch dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_agent(tool_policy: Option<ToolPolicy>) -> StoredAgent {
+        let mut agent: StoredAgent = serde_json::from_value(json!({
+            "id": "agt_test",
+            "provider": CLAUDE,
+            "cwd": ".",
+            "createdAt": "2026-11-30T00:00:00Z",
+            "updatedAt": "2026-11-30T00:00:00Z"
+        }))
+        .expect("deserialize test agent");
+        agent.config.tool_policy = tool_policy;
+        agent
+    }
+
+    fn test_state(config: DaemonConfig) -> (Arc<DaemonState>, PathBuf, ScratchDir) {
+        let scratch = ScratchDir::new();
+        let home_dir = scratch.0.join("home");
+        let claude_dir = scratch.0.join("claude");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+        std::fs::create_dir_all(&claude_dir).expect("create claude dir");
+        let state = DaemonState::new(
+            PaseoHome::at(home_dir),
+            config,
+            "127.0.0.1:41234".to_string(),
+            None,
+            Some(claude_dir.clone()),
+            None,
+        );
+        (state, claude_dir, scratch)
+    }
+
+    fn grant(server: &str, tool: &str) -> McpToolRef {
+        McpToolRef {
+            kind: McpToolKind::Mcp,
+            server: server.to_string(),
+            tool: tool.to_string(),
+        }
+    }
+
+    #[test]
+    fn claude_args_omits_allowed_tools_when_policy_absent_or_empty() {
+        let absent = claude_args(&test_agent(None), None);
+        assert!(
+            !absent.iter().any(|arg| arg.starts_with("--allowedTools")),
+            "absent policy must emit no --allowedTools: {absent:?}"
+        );
+
+        let empty = claude_args(
+            &test_agent(Some(ToolPolicy {
+                preapproved: Vec::new(),
+            })),
+            None,
+        );
+        assert!(
+            !empty.iter().any(|arg| arg.starts_with("--allowedTools")),
+            "empty preapproved must emit no --allowedTools: {empty:?}"
+        );
+    }
+
+    #[test]
+    fn claude_args_emits_exact_deduplicated_allowed_tools_in_order() {
+        let agent = test_agent(Some(ToolPolicy {
+            preapproved: vec![
+                grant("paseo", "list_workspaces"),
+                grant("custom", "ping"),
+                grant("paseo", "list_workspaces"),
+                grant("paseo", "get_agent_status"),
+            ],
+        }));
+
+        let args = claude_args(&agent, None);
+        let allowed_flags: Vec<&String> = args
+            .iter()
+            .filter(|arg| arg.starts_with("--allowedTools"))
+            .collect();
+        assert_eq!(
+            allowed_flags,
+            vec![&"--allowedTools=mcp__paseo__list_workspaces,mcp__custom__ping,mcp__paseo__get_agent_status".to_string()],
+            "args = {args:?}"
+        );
+        assert!(
+            !allowed_flags[0].contains('*'),
+            "wildcards are forbidden: {}",
+            allowed_flags[0]
+        );
+    }
+
+    #[test]
+    fn mcp_injection_file_skips_when_provider_paseo_tools_disabled() {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            CLAUDE.to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: Some(false),
+                    disabled_tools: None,
+                }),
+            },
+        );
+        let config = DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            providers,
+            ..DaemonConfig::default()
+        };
+        let (state, claude_dir, _scratch) = test_state(config);
+        let agent = test_agent(None);
+
+        let injected = mcp_injection_file(&state, &agent).expect("injection check succeeds");
+        assert!(
+            injected.is_none(),
+            "enabled=false must suppress MCP injection"
+        );
+        assert!(
+            !claude_dir.join("paseo").exists(),
+            "no per-turn MCP directory may be created when disabled"
+        );
+    }
+
+    #[test]
+    fn mcp_injection_file_still_writes_config_when_only_disabled_tools_set() {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            CLAUDE.to_string(),
+            ProviderConfig {
+                paseo_tools: Some(ProviderPaseoToolsPolicy {
+                    enabled: None,
+                    disabled_tools: Some(vec!["archive_workspace".to_string()]),
+                }),
+            },
+        );
+        let config = DaemonConfig {
+            mcp: McpConfig {
+                enabled: true,
+                inject_into_agents: true,
+            },
+            providers,
+            ..DaemonConfig::default()
+        };
+        let (state, _claude_dir, _scratch) = test_state(config);
+        let agent = test_agent(None);
+
+        let injected = mcp_injection_file(&state, &agent)
+            .expect("injection succeeds")
+            .expect("disabledTools alone must not suppress MCP server injection");
+        let path = injected.path.clone();
+        assert!(path.exists(), "config file should exist while held");
+        drop(injected);
+        assert!(!path.exists(), "config file must be removed on drop");
+    }
 }

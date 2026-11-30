@@ -6,11 +6,12 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
+use paseo_store::{DaemonConfig, McpConfig, PaseoHome, ProviderConfig, ProviderPaseoToolsPolicy};
 use serde_json::{json, Value};
 
 use common::{handshake, Harness, Ws};
@@ -885,5 +886,105 @@ async fn a_cancelled_turn_removes_the_injected_file() {
     assert!(
         !fixture.claude.join("paseo").join(&id).exists(),
         "the agent's directory must be gone"
+    );
+}
+
+#[tokio::test]
+async fn preapproved_tool_policy_passes_exact_allowed_tools_without_leaking_token() {
+    let fixture = start_configured(mcp_config(true, true)).await;
+    let mut ws = connect(&fixture).await;
+    let agent = created_agent(
+        &create(
+            &mut ws,
+            &fixture,
+            &json!({
+                "config": {
+                    "toolPolicy": {
+                        "preapproved": [
+                            { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" },
+                            { "kind": "mcp", "server": "paseo", "tool": "get_agent_status" },
+                            { "kind": "mcp", "server": "paseo", "tool": "list_workspaces" }
+                        ]
+                    }
+                },
+                "initialPrompt": "!args"
+            }),
+        )
+        .await,
+    );
+    let id = agent["id"].as_str().expect("id").to_string();
+    wait_for_status(&mut ws, &id, "idle").await;
+
+    let texts = assistant_texts(&mut ws, &id).await;
+    let args = texts.first().expect("the fake echoes its arguments");
+    let allowed_flags: Vec<&str> = args
+        .split(' ')
+        .filter(|part| part.starts_with("--allowedTools"))
+        .collect();
+    assert_eq!(
+        allowed_flags,
+        vec!["--allowedTools=mcp__paseo__list_workspaces,mcp__paseo__get_agent_status"],
+        "args = {args}"
+    );
+    assert!(
+        !allowed_flags[0].contains('*'),
+        "wildcards are forbidden: {}",
+        allowed_flags[0]
+    );
+
+    let path = injected_path(args).expect("--mcp-config names the file it was given");
+    let config = injected_config(&fixture);
+    let token = config["mcpServers"]["paseo"]["headers"]["Authorization"]
+        .as_str()
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .expect("a bearer token in injected config");
+    assert!(
+        !args.contains(token),
+        "the capability token must never reach argv: args = {args}"
+    );
+    assert!(
+        !path.exists(),
+        "the per-turn config file must be deleted after the turn: {}",
+        path.display()
+    );
+}
+
+#[tokio::test]
+async fn disabled_provider_paseo_tools_skips_mcp_injection() {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "claude".to_string(),
+        ProviderConfig {
+            paseo_tools: Some(ProviderPaseoToolsPolicy {
+                enabled: Some(false),
+                disabled_tools: None,
+            }),
+        },
+    );
+    let config = DaemonConfig {
+        mcp: McpConfig {
+            enabled: true,
+            inject_into_agents: true,
+        },
+        providers,
+        ..DaemonConfig::default()
+    };
+    let fixture = start_configured(config).await;
+    let mut ws = connect(&fixture).await;
+    let agent =
+        created_agent(&create(&mut ws, &fixture, &json!({ "initialPrompt": "!args" })).await);
+    let id = agent["id"].as_str().expect("id").to_string();
+    wait_for_status(&mut ws, &id, "idle").await;
+
+    let texts = assistant_texts(&mut ws, &id).await;
+    let args = texts.first().expect("the fake echoes its arguments");
+    assert!(!args.contains("--mcp-config"), "args = {args}");
+    assert!(
+        !fixture.claude.join("paseo-mcp-copy.json").exists(),
+        "no paseo-mcp-copy.json may be written when provider paseoTools.enabled is false"
+    );
+    assert!(
+        !fixture.claude.join("paseo").exists(),
+        "no per-turn MCP directory may be created when provider paseoTools.enabled is false"
     );
 }

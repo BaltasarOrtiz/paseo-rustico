@@ -75,6 +75,13 @@ impl CreateSpec {
     }
 }
 
+/// Points the installed hook wrapper at this binary, when the platform can name it.
+fn bake_hook_cli(command: &mut portable_pty::CommandBuilder) {
+    if let Ok(cli) = std::env::current_exe() {
+        command.env("PASEO_HOOK_CLI", cli);
+    }
+}
+
 /// The registry of running terminals.
 pub struct TerminalManager {
     registry: Arc<Registry>,
@@ -208,6 +215,7 @@ impl TerminalManager {
             command.env("PASEO_TERMINAL_ACTIVITY_URL", url);
             command.env("PASEO_ACTIVITY_TOKEN", &activity_token);
         }
+        bake_hook_cli(&mut command);
         let child = match pair.slave.spawn_command(command) {
             Ok(child) => child,
             Err(error) => {

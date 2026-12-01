@@ -9,6 +9,7 @@
 //! Design and rationale: `guidelines/05-daemon-core.md`.
 
 pub mod agent_config;
+pub mod agent_hooks;
 pub mod attention;
 pub mod checkout;
 pub mod checkout_history;

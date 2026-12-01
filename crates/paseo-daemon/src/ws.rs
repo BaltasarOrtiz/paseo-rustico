@@ -2049,8 +2049,14 @@ async fn commit_config_patch(
         .config
         .save(&state.home.config_path())
         .map_err(|error| error.to_string())?;
+    let hooks_changed =
+        current.enable_terminal_agent_hooks != outcome.config.enable_terminal_agent_hooks;
+    let hooks_enabled = outcome.config.enable_terminal_agent_hooks;
     let committed = config_payload(&outcome.config);
     *state.config.write().await = outcome.config;
+    if hooks_changed {
+        crate::agent_hooks::reconcile_and_log(hooks_enabled);
+    }
     Ok((committed, true))
 }
 

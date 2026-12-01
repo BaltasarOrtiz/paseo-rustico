@@ -90,6 +90,8 @@ pub async fn run_with_codex(
     load_projects(&state).await;
     load_workspaces(&state).await;
     load_agents(&state).await;
+    // Installing is opt-in and never fatal: a refused write leaves the setting as the operator set it.
+    crate::agent_hooks::reconcile_and_log(state.config.read().await.enable_terminal_agent_hooks);
     let _poller = spawn_agent_poller(state.clone());
 
     let desktop_managed = state.config.read().await.desktop_managed;

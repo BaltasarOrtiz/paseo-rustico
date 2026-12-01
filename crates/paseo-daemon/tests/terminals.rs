@@ -560,6 +560,9 @@ async fn shell_variable(ws: &mut Ws, terminal_id: &str, name: &str) -> String {
                 "PASEO_ACTIVITY_TOKEN" => {
                     text.len() == 32 && text.chars().all(|c| c.is_ascii_hexdigit())
                 }
+                "PASEO_HOOK_CLI" => std::env::current_exe()
+                    .map(|path| path.display().to_string())
+                    .is_ok_and(|expected| text == expected),
                 _ => text.starts_with("term_"),
             };
             if matched {
@@ -786,6 +789,14 @@ async fn a_created_terminal_carries_the_activity_environment() {
     assert!(url.starts_with("http://127.0.0.1:"), "url = {url}");
     let echoed_id = shell_variable(&mut ws, &id, "PASEO_TERMINAL_ID").await;
     assert_eq!(echoed_id, id);
+    let hook_cli = shell_variable(&mut ws, &id, "PASEO_HOOK_CLI").await;
+    assert_eq!(
+        hook_cli,
+        std::env::current_exe()
+            .expect("the test binary")
+            .display()
+            .to_string()
+    );
 }
 
 #[tokio::test]

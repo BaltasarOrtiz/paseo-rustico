@@ -212,7 +212,7 @@ T4. The descriptor store, the `list` RPC and the `upsert` and `remove` updates, 
 
 T5. Child timelines: `timeline.get` with the projected page and the `timeline` update, reusing the existing
     timeline window and subscription machinery. S6.2, S6.3, S7.4, S10, S11.
-    Route: inline. Status: pending.
+    Route: delegated. Status: done (`2140071b2`).
     Files: `crates/paseo-proto/src/provider_subagents.rs`, `crates/paseo-daemon/src/provider_subagents.rs`,
     `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/tests/provider_subagents.rs`.
 
@@ -369,3 +369,18 @@ L9 (state): T1 to T4 are committed on @@rust-rewrite@@ and nothing is pushed. Th
 three Codex item kinds onto rows and answers the descriptor family, but @@features.providerSubagents@@ is
 deliberately **not** claimed yet: the store has no producer until T6, and the child pane needs T5. What
 remains is T5 (child timelines), T6 (Codex routing into the store), T7 (claims, docs, probe, review).
+
+L10 (T5 delivered by a bounded writer, commit @@2140071b2@@): each child keeps its own rows, epoch and
+next sequence beside its descriptor, and @@timeline_page@@ projects them with
+@@history::projection::project@@ and pages them with @@Projection::page@@, so the window, the cursors,
+@@hasOlder@@/@@hasNewer@@, @@staleCursor@@ and @@reset@@ come from the same machinery the agent timeline
+already uses. The @@update@@ union gained its @@timeline@@ kind and @@set_subscription@@ covers it, so the
+existing capability gate in @@pushed_to@@ needed no change. RED, observed: twelve compile errors for the
+missing @@Timeline@@ variant and @@timeline_page@@; after the store landed, three assertion failures
+because adjacent assistant rows without ids merge — the fixtures now carry per-row ids, which is what a
+provider's own items have. Suite: proto 188, lib 436, @@provider_subagents@@ 4, @@codex_runner@@ 19,
+clippy 0, fmt clean. The writer recorded four divergences, all in the ledger's S12 territory: cursors are
+always serialized rather than omitted on an empty page (both shapes satisfy the optional schema), each
+child mints its own epoch instead of sharing the daemon's, the page defaults live in the store rather
+than in @@ws@@, and the timeline tests seed a real @@DaemonState@@ and drive the real socket because the
+harness keeps its state private.

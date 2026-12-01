@@ -8,7 +8,7 @@ pub mod activity;
 mod manager;
 mod session;
 
-pub use manager::{is_within, CreateSpec, TerminalEvent, TerminalManager};
+pub use manager::{is_within, normalize_path, CreateSpec, TerminalEvent, TerminalManager};
 pub use session::{Terminal, TerminalError, DEFAULT_COLS, DEFAULT_ROWS, SCROLLBACK_ROWS};
 
 use std::path::Path;

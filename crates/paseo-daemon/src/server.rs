@@ -429,7 +429,7 @@ async fn terminal_activity(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     body: Bytes,
 ) -> Response {
-    if !peer.ip().to_canonical().is_loopback() {
+    if !is_loopback_peer(peer) {
         return forbidden_activity();
     }
     let Ok(report) = serde_json::from_slice::<TerminalActivityReport>(&body) else {
@@ -456,6 +456,11 @@ async fn terminal_activity(
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Whether the peer is this machine, which is the whole gate on the activity route.
+fn is_loopback_peer(peer: std::net::SocketAddr) -> bool {
+    peer.ip().to_canonical().is_loopback()
 }
 
 /// The one refusal an activity report can receive.
@@ -667,4 +672,22 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
     tracing::info!("shutdown requested");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_peer;
+
+    fn peer(address: &str) -> std::net::SocketAddr {
+        address.parse().expect("a socket address")
+    }
+
+    #[test]
+    fn the_activity_route_only_accepts_a_loopback_peer() {
+        assert!(is_loopback_peer(peer("127.0.0.1:5000")));
+        assert!(is_loopback_peer(peer("[::1]:5000")));
+        assert!(is_loopback_peer(peer("[::ffff:127.0.0.1]:5000")));
+        assert!(!is_loopback_peer(peer("192.0.2.7:5000")));
+        assert!(!is_loopback_peer(peer("[2001:db8::1]:5000")));
+    }
 }

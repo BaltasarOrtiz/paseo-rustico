@@ -151,8 +151,10 @@ pub fn activity_url(listen: &str) -> Option<String> {
     let (host, port) = listen.rsplit_once(':')?;
     port.parse::<u16>().ok()?;
     let host = match host {
-        // A wildcard bind is not reachable from a hook; loopback always is.
-        "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        // A wildcard bind is not reachable from a hook; the loopback of the same family is
+        // (`packages/server/src/server/bootstrap.ts:226-234`).
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
         other => other,
     };
     Some(format!("http://{host}:{port}/api/terminal-activity"))
@@ -249,6 +251,10 @@ mod tests {
         assert_eq!(
             activity_url("[::1]:6767").as_deref(),
             Some("http://[::1]:6767/api/terminal-activity")
+        );
+        assert_eq!(
+            activity_url("[::]:6767").as_deref(),
+            Some("http://[::1]:6767/api/terminal-activity"),
         );
         assert_eq!(activity_url("no-port"), None);
     }

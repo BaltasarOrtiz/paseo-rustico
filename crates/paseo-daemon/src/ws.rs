@@ -375,36 +375,41 @@ async fn resolve_terminal_workspace(
     // An exact match wins; otherwise the longest active workspace whose directory contains the
     // requested one, skipping the user's home, as upstream resolves a path
     // (`packages/server/src/server/resolve-workspace-id-for-path.ts:17-60`).
+    let resolved = crate::terminal::normalize_path(cwd);
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .ok();
-    for workspace in workspaces
-        .iter()
-        .filter(|workspace| workspace.archived_at.is_none())
-    {
-        if crate::terminal::is_within(&workspace.cwd, cwd)
-            && crate::terminal::is_within(cwd, &workspace.cwd)
-        {
-            return Ok(workspace.workspace_id.clone());
-        }
-    }
-    let mut best: Option<&paseo_model::workspace::Workspace> = None;
-    for workspace in workspaces
-        .iter()
-        .filter(|workspace| workspace.archived_at.is_none())
-    {
-        let is_home = home.as_deref().is_some_and(|home| {
-            crate::terminal::is_within(home, &workspace.cwd)
-                && crate::terminal::is_within(&workspace.cwd, home)
-        });
-        if is_home || !crate::terminal::is_within(&workspace.cwd, cwd) {
+        .ok()
+        .map(|home| crate::terminal::normalize_path(&home));
+    let mut exact_archived: Option<&paseo_model::workspace::Workspace> = None;
+    let mut best: Option<(&paseo_model::workspace::Workspace, usize)> = None;
+    for workspace in workspaces.iter() {
+        let workspace_cwd = crate::terminal::normalize_path(&workspace.cwd);
+        let same = crate::terminal::is_within(&workspace_cwd, &resolved)
+            && crate::terminal::is_within(&resolved, &workspace_cwd);
+        if same {
+            if workspace.archived_at.is_none() {
+                return Ok(workspace.workspace_id.clone());
+            }
+            exact_archived = exact_archived.or(Some(workspace));
             continue;
         }
-        if best.is_none_or(|best| workspace.cwd.len() > best.cwd.len()) {
-            best = Some(workspace);
+        if workspace.archived_at.is_some() {
+            continue;
+        }
+        let is_home = home.as_deref().is_some_and(|home| {
+            crate::terminal::is_within(home, &workspace_cwd)
+                && crate::terminal::is_within(&workspace_cwd, home)
+        });
+        if is_home || !crate::terminal::is_within(&workspace_cwd, &resolved) {
+            continue;
+        }
+        if best.is_none_or(|(_, length)| workspace_cwd.len() > length) {
+            best = Some((workspace, workspace_cwd.len()));
         }
     }
-    best.map(|workspace| workspace.workspace_id.clone())
+    exact_archived
+        .map(|workspace| workspace.workspace_id.clone())
+        .or_else(|| best.map(|(workspace, _)| workspace.workspace_id.clone()))
         .ok_or_else(|| "workspaceId is required".to_string())
 }
 
@@ -2328,15 +2333,25 @@ fn visible_page(
     request: &PageRequest,
     notifications: bool,
 ) -> crate::history::projection::Page {
+    // A socket that shows notifications, or a timeline with none to hide, pages exactly as before:
+    // only a socket that hides rows pays for a filtered copy.
+    if notifications || !projection.entries.iter().any(is_notification) {
+        return projection.page(request);
+    }
     let mut visible = projection.clone();
     retain_visible(&mut visible.entries, notifications);
     visible.page(request)
 }
 
+/// Whether a row is a notification, the one item a socket can refuse to see.
+fn is_notification(entry: &TimelineEntry) -> bool {
+    matches!(entry.item, TimelineItem::Notification { .. })
+}
+
 /// Drops the rows a socket did not say it understands.
 fn retain_visible(entries: &mut Vec<TimelineEntry>, notifications: bool) {
     if !notifications {
-        entries.retain(|entry| !matches!(entry.item, TimelineItem::Notification { .. }));
+        entries.retain(|entry| !is_notification(entry));
     }
 }
 

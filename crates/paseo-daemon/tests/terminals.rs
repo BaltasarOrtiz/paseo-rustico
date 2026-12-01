@@ -675,6 +675,12 @@ async fn an_interrupt_clears_working_without_announcing_attention() {
     let payload = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await;
     let id = payload["terminal"]["id"].as_str().expect("id").to_string();
     let token = activity_token(&mut ws, &id).await;
+    ask(
+        &mut ws,
+        json!({ "type": "subscribe_terminals_request", "requestId": "s-1", "cwd": forwarded(&cwd) }),
+        "terminals_changed",
+    )
+    .await;
     let running = post_activity(
         &harness.addr,
         json!({ "terminalId": id, "token": token, "state": "running" }),
@@ -692,6 +698,28 @@ async fn an_interrupt_clears_working_without_announcing_attention() {
     }))
     .await;
 
+    // Every frame is inspected here, not filtered away: an announcement published before the list
+    // answer would otherwise be swallowed and the assertion below could never fail.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_directory_push = false;
+    while Instant::now() < deadline {
+        if let Some(frame) = ws.try_next_json(Duration::from_millis(200)).await {
+            assert_ne!(
+                frame["message"]["type"], "terminal_attention_required",
+                "an interrupt never announces: {frame}"
+            );
+            if frame["message"]["type"] == "terminals_changed" {
+                saw_directory_push = true;
+            }
+        }
+    }
+    // A positive control: the scan really observes the frames this interrupt produces, so the
+    // absence above is not silence.
+    assert!(
+        saw_directory_push,
+        "the interrupt's directory push went through the scan"
+    );
+
     let listed = ask(
         &mut ws,
         json!({ "type": "list_terminals_request", "requestId": "l-1", "cwd": forwarded(&cwd) }),
@@ -704,16 +732,6 @@ async fn an_interrupt_clears_working_without_announcing_attention() {
         terminal.get("activity").is_none() || terminal["activity"].is_null(),
         "an interrupt leaves no activity: {listed}"
     );
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if let Some(frame) = ws.try_next_json(Duration::from_millis(200)).await {
-            assert_ne!(
-                frame["message"]["type"], "terminal_attention_required",
-                "an interrupt never announces: {frame}"
-            );
-        }
-    }
 }
 
 #[tokio::test]

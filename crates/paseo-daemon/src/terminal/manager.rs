@@ -373,6 +373,25 @@ pub fn is_within(root: &str, candidate: &str) -> bool {
             .all(|(left, right)| same_component(left, right))
 }
 
+/// Resolves `.` and `..` lexically, the way upstream's `path.resolve` does before comparing paths
+/// (`packages/server/src/server/resolve-workspace-id-for-path.ts:22-45`).
+#[must_use]
+pub fn normalize_path(path: &str) -> String {
+    let mut resolved = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    resolved.push("..");
+                }
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved.to_string_lossy().into_owned()
+}
+
 /// The components of a path, as text.
 fn components(path: &str) -> Vec<String> {
     Path::new(path)
@@ -414,6 +433,13 @@ mod tests {
                 vec!["-c".to_string(), format!("echo {text}")],
             )
         }
+    }
+
+    #[test]
+    fn normalization_resolves_dots_without_touching_the_root() {
+        assert_eq!(normalize_path("H:/proj/../proj"), r"H:\proj");
+        assert_eq!(normalize_path("H:/proj/./sub"), r"H:\proj\sub");
+        assert_eq!(normalize_path("H:/proj"), r"H:\proj");
     }
 
     #[test]

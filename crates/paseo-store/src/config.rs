@@ -113,6 +113,11 @@ pub struct DaemonConfig {
     pub relay: RelayConfig,
     /// MCP server settings.
     pub mcp: McpConfig,
+
+    /// Whether this daemon installs agent hooks that report terminal activity.
+    ///
+    /// Off by default: installing writes into the user's own agent configuration.
+    pub enable_terminal_agent_hooks: bool,
     /// Per-provider settings keyed by exact provider id (e.g. `"claude"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderConfig>,
@@ -178,7 +183,7 @@ impl DaemonConfig {
 ///
 /// Unknown keys parse and are then dropped, mirroring upstream's `.partial().passthrough()`
 /// schema plus its allow-list (`pickSupportedPatchFields`). Only `mcp.injectIntoAgents`,
-/// `providers.<id>.paseoTools` and `removeProviders` are applied; everything else
+/// `providers.<id>.paseoTools`, `enableTerminalAgentHooks` and `removeProviders` are applied; everything else
 /// (`mcp.enabled`, `relay`, `browserTools`, provider `enabled`/`additionalModels`, ...) is
 /// accepted and silently ignored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -190,6 +195,8 @@ pub struct DaemonConfigPatch {
     pub providers: Option<BTreeMap<String, ProviderConfigPatch>>,
     /// Provider ids to delete after the merge.
     pub remove_providers: Option<Vec<String>>,
+    /// New value for [`DaemonConfig::enable_terminal_agent_hooks`].
+    pub enable_terminal_agent_hooks: Option<bool>,
 }
 
 /// The mutable subset of [`McpConfig`].
@@ -295,6 +302,10 @@ impl DaemonConfigPatch {
             }
         }
 
+        if let Some(enable) = self.enable_terminal_agent_hooks {
+            candidate.enable_terminal_agent_hooks = enable;
+        }
+
         if let Some(remove) = &self.remove_providers {
             remove_providers(&mut candidate, remove)?;
         }
@@ -366,6 +377,50 @@ fn remove_providers(candidate: &mut DaemonConfig, ids: &[String]) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_agent_hooks_start_disabled() {
+        assert!(!DaemonConfig::default().enable_terminal_agent_hooks);
+    }
+
+    #[test]
+    fn the_terminal_hook_setting_survives_a_save_then_load() {
+        let dir = ScratchDir::new();
+        let path = dir.0.join("config.json");
+        let config = DaemonConfig {
+            enable_terminal_agent_hooks: true,
+            ..Default::default()
+        };
+        config.save(&path).expect("save configuration");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read config json"))
+                .expect("parse config json");
+        assert_eq!(raw["enableTerminalAgentHooks"], true);
+
+        let loaded = DaemonConfig::load(&path).expect("load configuration");
+        assert!(loaded.enable_terminal_agent_hooks);
+    }
+
+    #[test]
+    fn a_patch_turns_the_terminal_hook_setting_on_and_off() {
+        let on = patch_from_json(r#"{"enableTerminalAgentHooks":true}"#)
+            .apply(&DaemonConfig::default())
+            .expect("apply patch");
+        assert!(on.changed);
+        assert!(on.config.enable_terminal_agent_hooks);
+
+        let off = patch_from_json(r#"{"enableTerminalAgentHooks":false}"#)
+            .apply(&on.config)
+            .expect("apply patch");
+        assert!(off.changed);
+        assert!(!off.config.enable_terminal_agent_hooks);
+
+        let same = patch_from_json(r#"{"enableTerminalAgentHooks":false}"#)
+            .apply(&DaemonConfig::default())
+            .expect("apply patch");
+        assert!(!same.changed, "an unchanged value is not a change");
+    }
 
     #[test]
     fn defaults_are_loopback_6767() {

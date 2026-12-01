@@ -1985,7 +1985,7 @@ fn config_payload(config: &DaemonConfig) -> DaemonConfigPayload {
             providers: Vec::new(),
         },
         auto_archive_after_merge: false,
-        enable_terminal_agent_hooks: false,
+        enable_terminal_agent_hooks: config.enable_terminal_agent_hooks,
         append_system_prompt: String::new(),
         hostnames: (!config.hostnames.is_empty()).then(|| config.hostnames.clone()),
         cors: (!config.cors_origins.is_empty()).then(|| CorsPayload {

@@ -440,3 +440,58 @@ async fn the_patched_config_survives_a_restart() {
     assert_full_config(&got["payload"]["config"]);
     assert_eq!(got["payload"]["config"], accepted["payload"]["config"]);
 }
+
+#[tokio::test]
+async fn daemon_config_reports_the_configured_terminal_hook_setting() {
+    let config = DaemonConfig {
+        enable_terminal_agent_hooks: true,
+        ..Default::default()
+    };
+    let harness = Harness::start_with_config(config).await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": { "type": "get_daemon_config_request", "requestId": "cfg-hooks" }
+    }))
+    .await;
+
+    let frame = ws.next_json().await;
+    assert_eq!(frame["message"]["type"], "get_daemon_config_response");
+    assert_eq!(
+        frame["message"]["payload"]["config"]["enableTerminalAgentHooks"],
+        json!(true)
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_hook_patch_persists_and_is_announced() {
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(set_request(
+        "cfg-hooks-set",
+        &json!({ "enableTerminalAgentHooks": true }),
+    ))
+    .await;
+
+    let reply = answer(&mut ws).await;
+    assert_eq!(reply["type"], "set_daemon_config_response");
+    assert_eq!(
+        reply["payload"]["config"]["enableTerminalAgentHooks"],
+        json!(true)
+    );
+    assert_eq!(
+        config_on_disk(&harness)["enableTerminalAgentHooks"],
+        json!(true)
+    );
+
+    ws.send(get_request("cfg-hooks-get")).await;
+    let got = answer(&mut ws).await;
+    assert_eq!(
+        got["payload"]["config"]["enableTerminalAgentHooks"],
+        json!(true)
+    );
+}

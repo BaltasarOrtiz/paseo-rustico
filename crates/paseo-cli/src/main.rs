@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 //! The `paseo` binary.
 //!
-//! Three jobs today: start the daemon in the foreground, report what the daemon would do with
-//! its configuration, and report the version. The full command surface (agents, terminals,
-//! workspaces, network, plugins) is described in `guidelines/02-cli-and-commands.md`.
+//! Four jobs today: start the daemon in the foreground, report what the daemon would do with its
+//! configuration, report the version, and report terminal activity from an installed agent hook.
+//! The full command surface (agents, terminals, workspaces, network, plugins) is described in
+//! `guidelines/02-cli.md`.
+
+mod hooks;
 
 use std::process::ExitCode;
 
@@ -34,6 +37,15 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Record agent hook activity.
+    Hooks {
+        /// Agent hook source.
+        #[arg(value_name = "agent")]
+        agent: String,
+        /// Agent hook event.
+        #[arg(value_name = "event")]
+        event: String,
     },
 }
 
@@ -67,12 +79,16 @@ async fn main() -> ExitCode {
 
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let home = match cli.home {
-        Some(path) => PaseoHome::at(path),
-        None => PaseoHome::resolve().context("cannot determine the Paseo home directory")?,
-    };
 
+    // A hook is driven only by the environment: it must not need a home, and it must never fail.
+    if let Command::Hooks { agent, event } = &cli.command {
+        hooks::run(agent, event);
+        return Ok(());
+    }
+
+    let home = resolve_home(cli.home.as_deref())?;
     match cli.command {
+        Command::Hooks { .. } => Ok(()),
         Command::Daemon { action } => match action {
             DaemonAction::Run { listen } => {
                 let config = DaemonConfig::load(&home.config_path())
@@ -105,6 +121,13 @@ async fn run() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+    }
+}
+
+fn resolve_home(override_value: Option<&str>) -> anyhow::Result<PaseoHome> {
+    match override_value {
+        Some(path) => Ok(PaseoHome::at(path)),
+        None => PaseoHome::resolve().context("cannot determine the Paseo home directory"),
     }
 }
 

@@ -14,7 +14,7 @@ use paseo_store::{DaemonConfig, McpConfig, PaseoHome};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use common::{handshake, read_codex_capture, Harness, Ws};
+use common::{handshake, handshake_with, read_codex_capture, Harness, Ws};
 
 const PROJECTS: &str = r#"[
   {
@@ -308,6 +308,101 @@ async fn collect_until_settled(ws: &mut Ws, agent_id: &str) -> Vec<Value> {
         if settled {
             return events;
         }
+    }
+}
+
+/// The stream events and provider-subagent updates of one turn, up to its settlement.
+///
+/// The agent stream and the provider-subagent updates travel on separate broadcast channels, so an
+/// update sent before the settlement can still be queued behind it; the drain after the settlement
+/// keeps the test from sampling a half-delivered turn.
+async fn collect_turn(ws: &mut Ws, agent_id: &str) -> (Vec<Value>, Vec<Value>) {
+    let mut events = Vec::new();
+    let mut updates = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the turn never settled: {events:?}"
+        );
+        let message = ws.next_json().await["message"].clone();
+        if absorb(&message, agent_id, &mut events, &mut updates) {
+            break;
+        }
+    }
+    while let Some(frame) = ws.try_next_json(Duration::from_millis(300)).await {
+        absorb(&frame["message"], agent_id, &mut events, &mut updates);
+    }
+    (events, updates)
+}
+
+/// Folds one frame into what a turn collected; answers whether the turn settled.
+fn absorb(
+    message: &Value,
+    agent_id: &str,
+    events: &mut Vec<Value>,
+    updates: &mut Vec<Value>,
+) -> bool {
+    if message["type"] == "agent.provider_subagents.update" {
+        updates.push(message["payload"].clone());
+        return false;
+    }
+    if message["type"] != "agent_stream" || message["payload"]["agentId"] != agent_id {
+        return false;
+    }
+    let event = message["payload"]["event"].clone();
+    let settled = matches!(
+        event["type"].as_str(),
+        Some("turn_completed" | "turn_failed" | "turn_canceled")
+    );
+    events.push(event);
+    settled
+}
+
+/// The last descriptor the capable socket heard about one child.
+fn last_upsert(updates: &[Value], id: &str) -> Value {
+    updates
+        .iter()
+        .rev()
+        .find(|update| update["kind"] == "upsert" && update["subagent"]["id"] == id)
+        .map_or_else(
+            || panic!("no upsert for {id}: {updates:?}"),
+            |update| update["subagent"].clone(),
+        )
+}
+
+/// Proves a socket that never advertised the capability hears no provider-subagent update.
+///
+/// The turn itself is the positive control: the socket must see it settle, so a silent socket
+/// cannot pass the test by having stopped reading.
+async fn assert_no_provider_updates(ws: &mut Ws, agent_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the plain socket never saw the turn settle"
+        );
+        let message = ws.next_json().await["message"].clone();
+        assert_ne!(
+            message["type"], "agent.provider_subagents.update",
+            "the plain socket heard a provider subagent update: {message}"
+        );
+        let settled = message["type"] == "agent_stream"
+            && message["payload"]["agentId"] == agent_id
+            && matches!(
+                message["payload"]["event"]["type"].as_str(),
+                Some("turn_completed" | "turn_failed" | "turn_canceled")
+            );
+        if settled {
+            break;
+        }
+    }
+    // Anything pushed before the settlement but still queued up must be seen too.
+    while let Some(frame) = ws.try_next_json(Duration::from_millis(300)).await {
+        assert_ne!(
+            frame["message"]["type"], "agent.provider_subagents.update",
+            "the plain socket heard a provider subagent update: {frame}"
+        );
     }
 }
 
@@ -1039,4 +1134,97 @@ async fn a_sub_agent_spawn_completes_into_a_tool_card() {
     assert_eq!(card["item"]["detail"]["type"], "sub_agent");
     assert_eq!(card["item"]["detail"]["description"], "investigate");
     assert_eq!(card["item"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_codex_child_reaches_the_provider_subagent_family() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut capable = fixture.harness.connect().await;
+    handshake_with(&mut capable, json!({ "provider_subagents": true })).await;
+    let mut plain = fixture.harness.connect().await;
+    handshake(&mut plain).await;
+
+    let agent_id = create_codex(&mut capable, &fixture, &json!({})).await;
+    subscribe(&mut capable, &agent_id).await;
+    subscribe(&mut plain, &agent_id).await;
+    send_prompt(&mut capable, &agent_id, "!children").await;
+    let (events, updates) = collect_turn(&mut capable, &agent_id).await;
+    assert!(
+        events.iter().any(|event| event["type"] == "turn_completed"),
+        "events = {events:?}"
+    );
+
+    // The spawn carries the task and the card id; the activity names the child after its path.
+    let child = last_upsert(&updates, "child-1");
+    assert_eq!(child["parentAgentId"], json!(agent_id));
+    assert_eq!(child["provider"], "codex");
+    assert_eq!(child["title"], "Research");
+    assert_eq!(child["description"], "investigate the child");
+    assert_eq!(child["toolCallId"], "collab-c1");
+    assert_eq!(child["status"], "completed");
+    assert!(child.get("parentSubagentId").is_none(), "child = {child}");
+
+    // A spawn emitted by a child nests that child's own children under it.
+    let nested = last_upsert(&updates, "child-2");
+    assert_eq!(nested["parentSubagentId"], "child-1");
+    assert_eq!(nested["toolCallId"], "collab-c2");
+    assert_eq!(nested["description"], "deep dive");
+
+    // The child's own rows travel on the timeline kind, never on the agent's stream.
+    assert!(
+        updates.iter().any(|update| update["kind"] == "timeline"
+            && update["subagentId"] == "child-1"
+            && update["item"]["text"] == "the child found it"),
+        "updates = {updates:?}"
+    );
+    assert!(
+        updates.iter().any(|update| update["kind"] == "timeline"
+            && update["subagentId"] == "child-1"
+            && update["item"]["callId"] == "collab-c2"),
+        "updates = {updates:?}"
+    );
+
+    let list = request(
+        &mut capable,
+        json!({
+            "type": "agent.provider_subagents.list.request",
+            "requestId": "sub-list",
+            "parentAgentId": agent_id
+        }),
+        "agent.provider_subagents.list.response",
+    )
+    .await;
+    let rows = list["payload"]["subagents"].as_array().expect("subagents");
+    assert_eq!(rows.len(), 2, "rows = {rows:?}");
+    assert_eq!(rows[0]["id"], "child-1");
+    assert_eq!(rows[0]["title"], "Research");
+    assert_eq!(rows[0]["description"], "investigate the child");
+    assert_eq!(rows[0]["toolCallId"], "collab-c1");
+    assert_eq!(rows[1]["id"], "child-2");
+    assert_eq!(rows[1]["parentSubagentId"], "child-1");
+
+    let page = request(
+        &mut capable,
+        json!({
+            "type": "agent.provider_subagents.timeline.get.request",
+            "requestId": "sub-timeline",
+            "parentAgentId": agent_id,
+            "subagentId": "child-1"
+        }),
+        "agent.provider_subagents.timeline.get.response",
+    )
+    .await;
+    assert_eq!(page["payload"]["error"], json!(null), "page = {page}");
+    let rows = page["payload"]["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row["item"]["text"] == "the child found it"),
+        "rows = {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row["item"]["callId"] == "collab-c2"),
+        "rows = {rows:?}"
+    );
+
+    assert_no_provider_updates(&mut plain, &agent_id).await;
 }

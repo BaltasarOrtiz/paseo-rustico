@@ -2,8 +2,9 @@
 //!
 //! It reads the same newline-delimited JSON requests on stdin and writes the same responses and
 //! notifications on stdout, deterministically. The prompt decides the behaviour: `!approve` asks
-//! to run a command and waits for the decision, `!fail` ends the turn as failed, `!slow` stays
-//! active until `turn/interrupt`, and anything else answers two text chunks and completes.
+//! to run a command and waits for the decision, `!fail` ends the turn as failed, `!children`
+//! spawns a child, reports its activity and one row of its conversation, `!slow` stays active
+//! until `turn/interrupt`, and anything else answers two text chunks and completes.
 //!
 //! When `FAKE_CODEX_CAPTURE` names a file, every interesting event (argv, `thread/start` and
 //! `turn/start` params, each decision, each interrupt) is appended to it as one JSON line, so a
@@ -329,6 +330,9 @@ fn handle_turn(lines: &mut impl Iterator<Item = String>, request: &Value) {
             } }),
         );
         complete("completed");
+    } else if prompt.starts_with("!children") {
+        spawn_children();
+        complete("completed");
     } else if prompt.starts_with("!image") {
         notify(
             "item/completed",
@@ -342,6 +346,63 @@ fn handle_turn(lines: &mut impl Iterator<Item = String>, request: &Value) {
         report_usage();
         complete("completed");
     }
+}
+
+/// Plays a root spawn, the child's activity, a nested spawn emitted by that child and one row of
+/// the child's own conversation, so the provider-subagent family has something to project.
+fn spawn_children() {
+    notify(
+        "item/completed",
+        &json!({
+            "threadId": THREAD_ID,
+            "item": {
+                "type": "collabAgentToolCall",
+                "id": "collab-c1",
+                "prompt": "investigate the child",
+                "tool": "spawnAgent",
+                "receiverThreadIds": ["child-1"],
+                "agentsStates": { "child-1": { "status": "running" } }
+            }
+        }),
+    );
+    notify(
+        "item/completed",
+        &json!({
+            "threadId": THREAD_ID,
+            "item": {
+                "type": "subAgentActivity",
+                "id": "act-c1",
+                "kind": "started",
+                "agentThreadId": "child-1",
+                "agentPath": "/root/research"
+            }
+        }),
+    );
+    notify(
+        "item/completed",
+        &json!({
+            "threadId": "child-1",
+            "item": {
+                "type": "collabAgentToolCall",
+                "id": "collab-c2",
+                "prompt": "deep dive",
+                "tool": "spawnAgent",
+                "receiverThreadIds": ["child-2"],
+                "agentsStates": { "child-2": { "status": "running" } }
+            }
+        }),
+    );
+    notify(
+        "item/completed",
+        &json!({
+            "threadId": "child-1",
+            "item": { "type": "agentMessage", "id": "msg-c1", "text": "the child found it" }
+        }),
+    );
+    notify(
+        "turn/completed",
+        &json!({ "threadId": "child-1", "turn": { "status": "completed" } }),
+    );
 }
 
 fn say() {

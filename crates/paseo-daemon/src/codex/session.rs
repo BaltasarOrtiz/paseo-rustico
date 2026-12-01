@@ -19,6 +19,10 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use paseo_model::agent::{PersistenceHandle, StoredAgent};
+use paseo_proto::provider_subagents::{
+    ProviderSubagentStatus, ProviderSubagentUpdate, ProviderSubagentUpdatePayload,
+};
+use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::timeline::{
     AgentStreamEvent, AgentUsage, TimelineItem, TodoItem, ToolCall, ToolCallStatus,
 };
@@ -31,6 +35,7 @@ use crate::codex::transport::{
     spawn_app_server, CodexConnection, CodexNotification, CodexTransport, TransportConfig,
     TransportError,
 };
+use crate::provider_subagents::{Event as SubagentEvent, Upsert as SubagentUpsert};
 use crate::providers::CODEX;
 use crate::records::update_agent;
 use crate::state::{AgentNotice, DaemonState};
@@ -195,7 +200,26 @@ pub struct CodexSession {
     events: UnboundedReceiver<CodexNotification>,
     thread_id: Option<String>,
     buffers: Buffers,
+    /// The provider-owned children this session routes by child thread id.
+    children: Children,
     _connection: Option<CodexConnection>,
+}
+
+/// The spawn card one provider-owned child belongs to
+/// (`codex-app-server-agent.ts:6470-6535` keeps the same per-call state).
+#[derive(Debug, Clone, PartialEq)]
+struct ChildRoute {
+    /// The card the client pairs with this child.
+    card: ToolCall,
+    /// The child thread that emitted the spawn, when the spawn itself happened inside a child.
+    parent_subagent_id: Option<String>,
+}
+
+/// The provider-owned children this session has routed, by child thread id.
+#[derive(Default)]
+struct Children {
+    /// One entry per child, created by its spawn or by its first `started` activity.
+    routes: HashMap<String, ChildRoute>,
 }
 
 /// What a turn accumulates while it runs.
@@ -427,6 +451,7 @@ async fn create(
             events,
             thread_id,
             buffers: Buffers::default(),
+            children: Children::default(),
             _connection: Some(connection),
         }),
     }))
@@ -771,6 +796,7 @@ async fn event_loop(
     let transport = session.transport.clone();
     let buffers = &mut session.buffers;
     let events = &mut session.events;
+    let children = &mut session.children;
     let mut flow = TurnFlow {
         transport: &transport,
         state,
@@ -824,10 +850,17 @@ async fn event_loop(
         };
         // Every notification is routed by the thread it names, not only the turn boundaries
         // (codex-app-server-agent.ts:6223-6231); one without a thread belongs to this one.
-        if !for_this_thread(&note.params, thread_id) {
-            continue;
+        if let Some(named) = note.params.get("threadId").and_then(Value::as_str) {
+            if named != thread_id {
+                // A provider-owned child's rows go to the child's own timeline, never to this
+                // turn's (`codex-app-server-agent.ts:6463-6468,7473-7502`).
+                route_child_note(flow.state, flow.agent_id, children, &note);
+                continue;
+            }
         }
-        if let Some(result) = handle_note(&mut flow, buffers, events, &mut pending, note).await {
+        if let Some(result) =
+            handle_note(&mut flow, buffers, events, &mut pending, children, note).await
+        {
             return result;
         }
     }
@@ -839,6 +872,7 @@ async fn handle_note(
     buffers: &mut Buffers,
     events: &mut UnboundedReceiver<CodexNotification>,
     pending: &mut VecDeque<CodexNotification>,
+    children: &mut Children,
     note: CodexNotification,
 ) -> Option<TurnResult> {
     match note.method.as_str() {
@@ -881,7 +915,7 @@ async fn handle_note(
                 flow.usage = Some(parsed);
             }
         }
-        _ => emit_notification(flow.state, flow.agent_id, &note, buffers),
+        _ => emit_notification(flow.state, flow.agent_id, &note, buffers, children),
     }
     None
 }
@@ -1029,6 +1063,7 @@ fn emit_notification(
     agent_id: &str,
     note: &CodexNotification,
     buffers: &mut Buffers,
+    children: &mut Children,
 ) {
     let params = &note.params;
     match note.method.as_str() {
@@ -1050,6 +1085,7 @@ fn emit_notification(
             {
                 buffers.forget_output(item);
             }
+            register_root_item(state, agent_id, children, params);
             if let Some(item) = tool_item(params, true, buffers).or_else(|| subagent_item(params)) {
                 emit(state, agent_id, item);
             }
@@ -1068,11 +1104,14 @@ fn emit_notification(
                     let turn_id = params.get("turnId").and_then(Value::as_str);
                     emit(state, agent_id, compaction_row(turn_id));
                 }
-            } else if let Some(item) = tool_item(params, false, buffers)
-                .or_else(|| subagent_item(params))
-                .or_else(|| image_item(params))
-            {
-                emit(state, agent_id, item);
+            } else {
+                register_root_item(state, agent_id, children, params);
+                if let Some(item) = tool_item(params, false, buffers)
+                    .or_else(|| subagent_item(params))
+                    .or_else(|| image_item(params))
+                {
+                    emit(state, agent_id, item);
+                }
             }
         }
         "item/commandExecution/outputDelta" => {
@@ -1103,6 +1142,12 @@ fn emit_notification(
                 );
             }
         }
+        "codex/event/item_completed" => {
+            // The legacy mirrored channel never renders an ordinary row; it is accepted only to
+            // establish a child route, so a legacy-only announcement still reaches the store
+            // (`codex-app-server-agent.ts:2086-2088,7458-7464`).
+            register_root_item(state, agent_id, children, params);
+        }
         _ => {}
     }
 }
@@ -1119,6 +1164,303 @@ fn subagent_item(params: &Value) -> Option<TimelineItem> {
 fn image_item(params: &Value) -> Option<TimelineItem> {
     let item = params.get("item").map(super::history::normalized)?;
     super::image_output::row(&item)
+}
+
+/// The title upstream gives a child its provider never named
+/// (`codex-app-server-agent.ts:6734`).
+const CODEX_SUBAGENT: &str = "Codex subagent";
+
+/// Registers the children a root item announces, and the card an activity reports.
+fn register_root_item(
+    state: &DaemonState,
+    agent_id: &str,
+    children: &mut Children,
+    params: &Value,
+) {
+    let Some(item) = params.get("item").map(super::history::normalized) else {
+        return;
+    };
+    register_item(state, agent_id, children, &item, None);
+}
+
+/// Folds one item into the routing table, then upserts every child whose card it changed.
+fn register_item(
+    state: &DaemonState,
+    agent_id: &str,
+    children: &mut Children,
+    item: &Value,
+    emitting_child: Option<&str>,
+) {
+    for id in route_item(children, item, emitting_child) {
+        if let Some(route) = children.routes.get(&id) {
+            upsert_child(state, agent_id, &id, route);
+        }
+    }
+}
+
+/// The children one spawn or activity item names, in the order it names them.
+///
+/// A spawn registers `receiverThreadIds`; only a `started` activity registers, because it is the
+/// one signal that names a child when no spawn was observed
+/// (`codex-app-server-agent.ts:2126-2145,6470-6535`).
+fn route_item(children: &mut Children, item: &Value, emitting_child: Option<&str>) -> Vec<String> {
+    let Some(card) = card_of(item) else {
+        return Vec::new();
+    };
+    let spawn = item.get("type").and_then(Value::as_str) == Some("collabAgentToolCall")
+        && item.get("tool").and_then(Value::as_str) == Some("spawnAgent");
+    if spawn {
+        let ids = string_list(item.get("receiverThreadIds"));
+        return route_spawn(children, &card, &ids, emitting_child);
+    }
+    if item.get("type").and_then(Value::as_str) == Some("subAgentActivity") {
+        return route_activity(children, &card, item, emitting_child);
+    }
+    Vec::new()
+}
+
+/// The card one item renders as, when it renders one.
+fn card_of(item: &Value) -> Option<ToolCall> {
+    match super::subagent_cards::row(item)? {
+        TimelineItem::ToolCall(card) => Some(card),
+        _ => None,
+    }
+}
+
+/// The non-empty strings of one JSON array.
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Routes the children a spawn card named; a child another card already owns keeps its route
+/// (`codex-app-server-agent.ts:6510-6527`).
+fn route_spawn(
+    children: &mut Children,
+    card: &ToolCall,
+    ids: &[String],
+    emitting_child: Option<&str>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for id in ids {
+        match children.routes.get_mut(id) {
+            Some(route) if route.card.call_id != card.call_id => continue,
+            Some(route) => route.card = card.clone(),
+            None => {
+                children.routes.insert(
+                    id.clone(),
+                    ChildRoute {
+                        card: card.clone(),
+                        parent_subagent_id: emitting_child.map(str::to_string),
+                    },
+                );
+            }
+        }
+        changed.push(id.clone());
+    }
+    changed
+}
+
+/// Mutates the card of one child an activity reports, or creates it from a `started` activity.
+fn route_activity(
+    children: &mut Children,
+    card: &ToolCall,
+    item: &Value,
+    emitting_child: Option<&str>,
+) -> Vec<String> {
+    let Some(id) = item.get("agentThreadId").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("started");
+    match children.routes.get_mut(id) {
+        Some(route) => {
+            // An activity names its child after its path and settles the card; it never rewrites
+            // the task its spawn carried (`codex-app-server-agent.ts:6576-6590`).
+            if let Some(title) = sub_agent_type(&card.detail) {
+                route.card.detail["subAgentType"] = json!(title);
+            }
+            if kind == "interrupted" {
+                route.card.status = ToolCallStatus::Canceled;
+            } else if !is_terminal(route.card.status) {
+                route.card.status = ToolCallStatus::Running;
+            }
+            vec![id.to_string()]
+        }
+        None if kind == "started" => {
+            children.routes.insert(
+                id.to_string(),
+                ChildRoute {
+                    card: card.clone(),
+                    parent_subagent_id: emitting_child.map(str::to_string),
+                },
+            );
+            vec![id.to_string()]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The card's provider-named type, when it has one.
+fn sub_agent_type(detail: &Value) -> Option<String> {
+    detail
+        .get("subAgentType")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+}
+
+/// Whether a card already settled; no later activity reopens it
+/// (`codex-app-server-agent.ts:6580-6584`).
+fn is_terminal(status: ToolCallStatus) -> bool {
+    status != ToolCallStatus::Running
+}
+
+/// Applies one child's card to the store and announces the result to the sockets.
+fn upsert_child(state: &DaemonState, agent_id: &str, id: &str, route: &ChildRoute) {
+    if let Some(payload) =
+        state
+            .provider_subagents
+            .apply(agent_id, CODEX, SubagentEvent::Upsert(upsert_of(id, route)))
+    {
+        push_subagent(state, payload);
+    }
+}
+
+/// One child's descriptor, as its card reads (`codex-app-server-agent.ts:6711-6741`).
+fn upsert_of(id: &str, route: &ChildRoute) -> SubagentUpsert {
+    let detail = &route.card.detail;
+    SubagentUpsert {
+        id: id.to_string(),
+        title: Some(Some(
+            sub_agent_type(detail).unwrap_or_else(|| CODEX_SUBAGENT.to_string()),
+        )),
+        description: Some(
+            detail
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        ),
+        status: Some(provider_status(route.card.status)),
+        tool_call_id: Some(Some(route.card.call_id.clone())),
+        parent_subagent_id: Some(route.parent_subagent_id.clone()),
+        ..SubagentUpsert::default()
+    }
+}
+
+/// The provider status a card's status maps onto (`codex-app-server-agent.ts:6719-6727`).
+fn provider_status(status: ToolCallStatus) -> ProviderSubagentStatus {
+    match status {
+        ToolCallStatus::Running => ProviderSubagentStatus::Running,
+        ToolCallStatus::Completed => ProviderSubagentStatus::Completed,
+        ToolCallStatus::Failed => ProviderSubagentStatus::Failed,
+        ToolCallStatus::Canceled => ProviderSubagentStatus::Canceled,
+    }
+}
+
+/// Announces one provider-subagent change to every socket that understands it.
+fn push_subagent(state: &DaemonState, payload: ProviderSubagentUpdatePayload) {
+    let update = ProviderSubagentUpdate { payload };
+    let _ = state
+        .push_events
+        .send(SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(
+            Box::new(update),
+        )));
+}
+
+/// Appends one item a provider-owned child emitted to that child's own timeline.
+///
+/// Only the canonical `item/*` channel renders rows (`codex-app-server-agent.ts:7473-7502`);
+/// the legacy mirrored channel stopped at the route in `emit_notification`.
+fn route_child_note(
+    state: &DaemonState,
+    agent_id: &str,
+    children: &mut Children,
+    note: &CodexNotification,
+) {
+    let Some(thread_id) = note.params.get("threadId").and_then(Value::as_str) else {
+        return;
+    };
+    if !children.routes.contains_key(thread_id) {
+        return;
+    }
+    match note.method.as_str() {
+        "turn/completed" => {
+            // A child's own turn is the settled row its descriptor follows
+            // (`codex-app-server-agent.ts:6950-6970`).
+            let status = turn_status(note.params.pointer("/turn/status").and_then(Value::as_str));
+            if let Some(route) = children.routes.get_mut(thread_id) {
+                route.card.status = status;
+            }
+            if let Some(route) = children.routes.get(thread_id) {
+                upsert_child(state, agent_id, thread_id, route);
+            }
+        }
+        "item/started" | "item/completed" => {
+            route_child_item(state, agent_id, children, thread_id, note);
+        }
+        _ => {}
+    }
+}
+
+/// The status a child's own turn settles into.
+fn turn_status(status: Option<&str>) -> ToolCallStatus {
+    match status {
+        Some("failed") => ToolCallStatus::Failed,
+        Some("interrupted") => ToolCallStatus::Canceled,
+        _ => ToolCallStatus::Completed,
+    }
+}
+
+/// Appends one row a routed child emitted, after folding any spawn it carries.
+fn route_child_item(
+    state: &DaemonState,
+    agent_id: &str,
+    children: &mut Children,
+    thread_id: &str,
+    note: &CodexNotification,
+) {
+    let Some(item) = note.params.get("item").map(super::history::normalized) else {
+        return;
+    };
+    // A spawn emitted by a child nests the new children under it.
+    register_item(state, agent_id, children, &item, Some(thread_id));
+    // Every child item also re-announces its descriptor
+    // (`codex-app-server-agent.ts:6806-6819`).
+    if let Some(route) = children.routes.get(thread_id) {
+        upsert_child(state, agent_id, thread_id, route);
+    }
+    let row = match note.method.as_str() {
+        "item/completed" => super::history::item_to_timeline(&item),
+        // A started item shows only a tool call: a child's text arrives complete on
+        // `item/completed` because this daemon does not replay child deltas.
+        "item/started" => super::history::item_to_timeline(&item)
+            .filter(|row| matches!(row, TimelineItem::ToolCall(_))),
+        _ => None,
+    };
+    let Some(row) = row else {
+        return;
+    };
+    if let Some(payload) = state.provider_subagents.apply(
+        agent_id,
+        CODEX,
+        SubagentEvent::Timeline {
+            id: thread_id.to_string(),
+            item: row,
+            timestamp: None,
+        },
+    ) {
+        push_subagent(state, payload);
+    }
 }
 
 /// Which channel reported a compaction.
@@ -1556,6 +1898,7 @@ mod tests {
                 events,
                 thread_id: thread_id.map(str::to_string),
                 buffers: Buffers::default(),
+                children: Children::default(),
                 _connection: None,
             }),
         })
@@ -1598,6 +1941,38 @@ mod tests {
         let turn = expect(server, "turn/start").await;
         server.respond(&turn, json!({}));
         turn
+    }
+
+    #[test]
+    fn the_legacy_channel_only_establishes_a_child_route() {
+        let (state, _scratch) = temp_state(None);
+        let mut events = state.agent_events.subscribe();
+        let mut children = Children::default();
+        let mut buffers = Buffers::default();
+        let note = CodexNotification {
+            method: "codex/event/item_completed".to_string(),
+            params: json!({
+                "threadId": "thread-1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "act-1",
+                    "kind": "started",
+                    "agentThreadId": "child-1",
+                    "agentPath": "/root/research"
+                }
+            }),
+        };
+
+        emit_notification(&state, "agt_codex", &note, &mut buffers, &mut children);
+
+        assert!(children.routes.contains_key("child-1"));
+        let children = state.provider_subagents.list("agt_codex");
+        assert_eq!(children.len(), 1, "children = {children:?}");
+        assert_eq!(children[0].tool_call_id.as_deref(), Some("act-1"));
+        assert!(
+            events.try_recv().is_err(),
+            "the mirrored channel must not render an ordinary row"
+        );
     }
 
     #[test]

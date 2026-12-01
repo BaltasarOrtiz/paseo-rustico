@@ -2792,5 +2792,14 @@ attach with a slot, chunked replay, binary input and output, capture, rename, ki
 plus the environment each create bakes, a hook that finishes and announces `Terminal finished`, the
 directory carrying the activity snapshot, and an archive that answers and leaves no terminal.
 `run-p42-probe.ps1` stayed **14 of 14** and `run-p41-probe.ps1` **17 of 17**. The full suite is
-**1070 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
+**1072 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
 0 warnings.
+
+The independent read-only review reported **0 blockers and 7 advisories**. Four were defects of this
+change and were fixed in one batch: the interrupt test could not fail because the frame reader swallowed
+the announcement (it now scans before its list request and carries a positive control), path resolution
+never normalized dots and dropped the archived exact match, a wildcard IPv6 bind baked an IPv4 URL, and
+the loopback gate of the unauthenticated activity route had no test. The rest are recorded: the filtered
+page copies the projection when a socket hides notifications, the token compare is not constant time
+(upstream's is not either), the capture test cannot distinguish a future ANSI-stripping implementation,
+and the pre-existing remove-update ordering.

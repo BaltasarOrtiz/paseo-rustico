@@ -171,7 +171,12 @@ S11. Tests, RED-first.
        item, then asserts the parent rows, the descriptor list, the child page and the capability gate.
 
 S12. Deliberate divergences, filled with evidence as each unit lands (never silently):
-     1. None yet.
+     1. A base64 provider image is never materialized to a file, because this daemon has no attachments
+        store; S2.4's omitted sentence is what it emits instead of a markdown row
+        (`provider-image-output.ts:306-310`). Recorded in T1.
+     2. The provider-subagent descriptor is boxed inside the `upsert` payload. The wire shape is
+        unchanged (serde flattens the box); the box only keeps `SessionMessage`'s largest variant from
+        growing, which `clippy::large_enum_variant` would otherwise flag on three enums. Recorded in T4.
 
 S13. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), the new probe plus the four existing probes, an
@@ -183,23 +188,23 @@ S13. Closure: full verification at the head of the branch (`fmt --all --check`, 
 
 T1. Provider image outputs: `imageView` and `imageGeneration` become assistant markdown rows, live and from
     history, with the exact encoder. S1, S2, S9, S10, S11.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`02df52ac5`).
     Files: `crates/paseo-daemon/src/codex/history.rs`, `crates/paseo-daemon/src/codex/session.rs`,
     `crates/paseo-daemon/tests/codex_runner.rs`, `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T2. `collabAgentToolCall` becomes a `Sub-agent` tool card with upstream's status resolution. S3, S10, S11.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`3afdeb0c2`, with T3).
     Files: `crates/paseo-daemon/src/codex/session.rs`, `crates/paseo-daemon/src/codex/history.rs`,
     `crates/paseo-daemon/tests/codex_runner.rs`, `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T3. `subAgentActivity` becomes its own tool card with upstream's path naming. S4, S10, S11.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`3afdeb0c2`).
     Files: `crates/paseo-daemon/src/codex/session.rs`, `crates/paseo-daemon/src/codex/history.rs`,
     `crates/paseo-daemon/tests/codex_runner.rs`, `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T4. The descriptor store, the `list` RPC and the `upsert` and `remove` updates, gated on the client
     capability. S5, S6.1, S6.3, S7.1-S7.3, S10, S11.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`1b5a643ff`).
     Files: `crates/paseo-proto/src/provider_subagents.rs`, `crates/paseo-proto/src/session.rs`,
     `crates/paseo-daemon/src/provider_subagents.rs`, `crates/paseo-daemon/src/lib.rs`,
     `crates/paseo-daemon/src/ws.rs`, `crates/paseo-daemon/src/state.rs`,
@@ -325,3 +330,42 @@ the two collab cards and the image row first, then the descriptor store with `li
 child timelines, then the Codex routing that fills the store, then the claims with the probe. Each
 `features` claim lands in the unit that makes it true (S7.5), so no commit advertises a family it does not
 answer.
+
+L6 (T1 delivered, commit @@02df52ac5@@): @@codex/image_output.rs@@ maps @@imageView@@ and @@imageGeneration@@
+onto an assistant row holding a markdown image, with a percent-encoder that matches
+@@encodeURIComponent@@ byte for byte, the Windows drive/UNC/extended-length forms, the parenthesis and
+backslash escaping, the omitted sentence for a base64 payload with no file, and the failed-generation
+tool call. Both producers call it: @@item_to_timeline@@ (history) and the @@item/completed@@ arm of
+@@emit_notification@@ (live). RED, observed before the implementation: 11 of the 13 module tests failed
+against a stub @@row@@ that answered @@None@@; GREEN after the mapping, 13 of 13. RED again at the
+integration level, and the first GREEN attempt exposed two real defects: @@normalized@@ did not rename
+@@ImageView@@, so the history path dropped the row (a sequence gap in the page proved it), and adjacent
+image rows merge into one assistant entry, which is what upstream's standalone-paragraph wrapper is for.
+The integration test therefore asserts both markdown paragraphs as content, not as row count. Suite at
+that commit: lib 409, @@codex_runner@@ 19, clippy 0, fmt clean.
+
+L7 (T2 and T3 delivered together, commit @@3afdeb0c2@@): @@codex/subagent_cards.rs@@ maps
+@@collabAgentToolCall@@ and @@subAgentActivity@@ onto ordinary @@tool_call@@ rows named @@Sub-agent@@ with a
+@@sub_agent@@ detail, upstream's status vocabulary (@@error@@/@@errored@@ failing only @@wait@@ and
+@@closeAgent@@, @@shutdown@@ canceled, @@notFound@@ failed, child statuses deciding the card) and the
+path-derived naming. Both are one module because they are one mapping with one status vocabulary; they
+share the commit rather than being split artificially. RED, observed before the implementation: 12 of
+13 module tests failed against a stub. Suite at that commit: lib 422, @@codex_runner@@ 19, clippy 0,
+fmt clean.
+
+L8 (T4 delivered, commit @@1b5a643ff@@): @@paseo_proto::provider_subagents@@ models the descriptor, the
+@@list@@ pair and the @@update@@ union; @@paseo_daemon::provider_subagents@@ is the in-memory store with
+sticky upserts, an untouched status when the provider says nothing, a first-write @@createdAt@@ and a
+@@remove@@ that reports only when something was there; @@ws@@ answers @@list@@, reads the
+@@provider_subagents@@ hello capability and withholds the update from a socket that never advertised it.
+RED, observed before the implementation: 6 of 6 store tests failed against a stub @@apply@@ that returned
+@@None@@. The wire layer itself had no behavioural RED: its new types were proven by the proto tests and
+by the RPC's integration test. Two clippy findings forced real changes rather than allows in the enum:
+boxing the descriptor inside @@upsert@@ and boxing the message variant, which restored zero warnings on
+three enums that had been fine before. Suite at that commit: lib 429, @@provider_subagents@@ 2, clippy 0,
+fmt clean.
+
+L9 (state): T1 to T4 are committed on @@rust-rewrite@@ and nothing is pushed. The daemon now maps the
+three Codex item kinds onto rows and answers the descriptor family, but @@features.providerSubagents@@ is
+deliberately **not** claimed yet: the store has no producer until T6, and the child pane needs T5. What
+remains is T5 (child timelines), T6 (Codex routing into the store), T7 (claims, docs, probe, review).

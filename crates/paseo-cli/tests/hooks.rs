@@ -201,6 +201,16 @@ fn another_claude_notification_reports_nothing() {
     );
     assert!(success, "a hook must exit 0 even when it posts nothing");
     assert!(!accepted, "an unrelated notification must not post");
+    let (control, _) = sees_connection(
+        "claude",
+        "UserPromptSubmit",
+        None,
+        Duration::from_millis(1000),
+    );
+    assert!(
+        control,
+        "the control must connect, or the absence proves nothing"
+    );
 }
 
 #[test]
@@ -210,6 +220,16 @@ fn an_unknown_agent_or_event_posts_nothing() {
         assert!(success, "{agent}/{event} must exit 0");
         assert!(!accepted, "{agent}/{event} must not post");
     }
+    let (control, _) = sees_connection(
+        "claude",
+        "UserPromptSubmit",
+        None,
+        Duration::from_millis(1000),
+    );
+    assert!(
+        control,
+        "the control must connect, or the absence proves nothing"
+    );
 }
 
 #[test]
@@ -219,7 +239,7 @@ fn a_missing_environment_posts_nothing_and_exits_zero() {
 }
 
 #[test]
-fn an_unreachable_url_exits_zero_within_the_budget() {
+fn an_unreachable_url_exits_zero_without_hanging() {
     let started = Instant::now();
     let output = hook("claude", "Stop", Some("http://127.0.0.1:9/x"), None);
     assert!(output.status.success());
@@ -239,4 +259,85 @@ fn the_help_names_both_positionals() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("<agent>"), "{text}");
     assert!(text.contains("<event>"), "{text}");
+}
+
+#[test]
+fn an_empty_environment_variable_posts_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port = listener.local_addr().expect("address").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let output = Command::new(BIN)
+        .args(["hooks", "claude", "Stop"])
+        .env("PASEO_TERMINAL_ID", "")
+        .env("PASEO_ACTIVITY_TOKEN", "token_test")
+        .env(
+            "PASEO_TERMINAL_ACTIVITY_URL",
+            format!("http://127.0.0.1:{port}/api/terminal-activity"),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the hook");
+    assert!(output.status.success());
+    assert!(
+        !accepts_within(&listener, Duration::from_millis(300)),
+        "an empty variable must not post"
+    );
+}
+
+#[test]
+fn the_hook_needs_no_home() {
+    let (url, server) = one_shot();
+    let output = Command::new(BIN)
+        .args(["hooks", "claude", "Stop"])
+        .env_remove("PASEO_HOME")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env("PASEO_TERMINAL_ID", "term_test")
+        .env("PASEO_ACTIVITY_TOKEN", "token_test")
+        .env("PASEO_TERMINAL_ACTIVITY_URL", url)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the hook");
+    assert!(output.status.success());
+    assert_eq!(
+        request_body(&server.join().expect("server"))["state"],
+        "idle"
+    );
+}
+
+#[test]
+fn the_budget_holds_when_a_listener_accepts_and_never_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port = listener.local_addr().expect("address").port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+    });
+
+    let started = Instant::now();
+    let output = hook(
+        "claude",
+        "Stop",
+        Some(&format!("http://127.0.0.1:{port}/api/terminal-activity")),
+        None,
+    );
+    assert!(output.status.success());
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the budget must bound a silent peer: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Whether a listener accepts a connection within the budget.
+fn accepts_within(listener: &TcpListener, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        if listener.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
 }

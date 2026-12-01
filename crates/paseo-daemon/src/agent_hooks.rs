@@ -197,11 +197,13 @@ fn entry_has_marker(provider: &Provider, entry: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|hooks| {
             hooks.iter().any(|hook| {
-                ["command", "commandWindows"].iter().any(|field| {
-                    hook.get(*field)
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| value.contains(&marker))
-                })
+                ["command", "commandWindows", "command_windows"]
+                    .iter()
+                    .any(|field| {
+                        hook.get(*field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| value.contains(&marker))
+                    })
             })
         })
 }
@@ -223,21 +225,18 @@ fn load_root(path: &Path) -> Result<Value, AgentHookError> {
 
 /// Writes a hook file as two-space JSON with a trailing newline, like upstream.
 fn write_root(path: &Path, root: &Value) -> Result<(), AgentHookError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| AgentHookError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
     let mut text =
         serde_json::to_string_pretty(root).map_err(|source| AgentHookError::Invalid {
             path: path.to_path_buf(),
             source,
         })?;
     text.push('\n');
-    fs::write(path, text).map_err(|source| AgentHookError::Io {
-        path: path.to_path_buf(),
-        source,
+    // The destination belongs to the user: a crash mid-write must never truncate it.
+    paseo_store::atomic::write_file_atomic(path, text.as_bytes()).map_err(|source| {
+        AgentHookError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
     })
 }
 
@@ -265,11 +264,18 @@ fn install_provider(provider: &Provider, dir: &Path) -> Result<bool, AgentHookEr
                 path: path.clone(),
                 event: (*event).to_string(),
             })?;
-        if list.iter().any(|entry| entry_has_marker(provider, entry)) {
-            continue;
+        // Replace our own entry instead of skipping it, so a stale wrapper is healed
+        // (`claude/claude-settings.ts:38-46`).
+        let mut fresh: Vec<Value> = list
+            .iter()
+            .filter(|entry| !entry_has_marker(provider, entry))
+            .cloned()
+            .collect();
+        fresh.push(hook_entry(provider, event));
+        if *list != fresh {
+            *list = fresh;
+            changed = true;
         }
-        list.push(hook_entry(provider, event));
-        changed = true;
     }
     if changed {
         write_root(&path, &root)?;
@@ -397,6 +403,58 @@ mod tests {
             .as_str()
             .expect("windows command")
             .contains("%PASEO_HOOK_CLI%"));
+    }
+
+    #[test]
+    fn the_installed_wrapper_is_the_exact_upstream_text() {
+        let dir = Scratch::new();
+        install_provider(&CLAUDE, &dir.0).expect("install");
+        let claude = read(&dir.0.join("settings.json"));
+        assert_eq!(
+            claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "if [ -n \"$PASEO_TERMINAL_ID\" ]; then \"${PASEO_HOOK_CLI:-paseo}\" hooks claude UserPromptSubmit; fi"
+        );
+        assert_eq!(
+            claude["hooks"]["Notification"][0]["hooks"][0]["timeout"],
+            Value::from(10)
+        );
+
+        install_provider(&CODEX, &dir.0).expect("install");
+        let codex = read(&dir.0.join("hooks.json"));
+        let hook = &codex["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(
+            hook["command"],
+            "if [ -n \"$PASEO_TERMINAL_ID\" ]; then \"${PASEO_HOOK_CLI:-paseo}\" hooks codex PermissionRequest; fi"
+        );
+        assert_eq!(
+            hook["commandWindows"],
+            "if defined PASEO_TERMINAL_ID (if defined PASEO_HOOK_CLI (\"%PASEO_HOOK_CLI%\" hooks codex PermissionRequest) else (paseo hooks codex PermissionRequest)) else (exit /b 0)"
+        );
+    }
+
+    #[test]
+    fn a_stale_wrapper_is_replaced_not_skipped() {
+        let dir = Scratch::new();
+        let path = dir.0.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"paseo hooks claude Stop"}]}]}}"#,
+        )
+        .expect("seed a stale wrapper");
+
+        assert!(install_provider(&CLAUDE, &dir.0).expect("install"));
+        let stop = read(&path)["hooks"]["Stop"]
+            .as_array()
+            .expect("Stop")
+            .clone();
+        assert_eq!(stop.len(), 1, "the stale entry is replaced, not duplicated");
+        assert!(
+            stop[0]["hooks"][0]["command"]
+                .as_str()
+                .expect("command")
+                .contains("PASEO_HOOK_CLI"),
+            "the refreshed wrapper is the current one"
+        );
     }
 
     #[test]

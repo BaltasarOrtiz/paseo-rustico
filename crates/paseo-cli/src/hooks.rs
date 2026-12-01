@@ -4,8 +4,8 @@
 //! failure (`packages/cli/src/commands/hooks.ts:21-116`). It never resolves a Paseo home and never
 //! reports an error, because a hook must not break the agent that spawned it.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{IsTerminal, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// How long a hook may spend reporting before it gives up.
@@ -47,15 +47,16 @@ fn is_claude_notification(agent: &str, event: &str) -> bool {
 
 /// Runs one hook report. Every failure is a silent exit 0.
 pub fn run(agent: &str, event: &str) {
+    // The environment is the gate: without it nothing is read, not even stdin.
+    let Some((terminal_id, token, url)) = target() else {
+        return;
+    };
     let state = if is_claude_notification(agent, event) {
         read_stdin(STDIN_BUDGET).and_then(|input| notification_state(&input))
     } else {
         state_for(agent, event)
     };
     let Some(state) = state else {
-        return;
-    };
-    let Some((terminal_id, token, url)) = target() else {
         return;
     };
     let body = serde_json::json!({
@@ -79,6 +80,9 @@ fn target() -> Option<(String, String, String)> {
 
 /// Reads stdin at most `budget`, because a terminal's stdin may never close.
 fn read_stdin(budget: Duration) -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut input = String::new();
@@ -131,15 +135,30 @@ fn parse_target(url: &str) -> Option<Target> {
     })
 }
 
+/// Resolves a host inside the budget, because a name lookup can block on its own.
+fn resolve(host: &str, port: u16, budget: Duration) -> Option<SocketAddr> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        let address = (host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addresses| addresses.next());
+        let _ = sender.send(address);
+    });
+    receiver.recv_timeout(budget).ok().flatten()
+}
+
 /// Posts the report with a hand-written HTTP/1.1 exchange, ignoring the answer.
 fn post(url: &str, body: &str, budget: Duration) -> Option<()> {
     let target = parse_target(url)?;
     let deadline = Instant::now() + budget;
-    let address = (target.host.as_str(), target.port)
-        .to_socket_addrs()
-        .ok()?
-        .next()?;
     let remaining = deadline.checked_duration_since(Instant::now())?;
+    let address = resolve(&target.host, target.port, remaining)?;
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    if remaining.is_zero() {
+        return None;
+    }
     let mut stream = TcpStream::connect_timeout(&address, remaining).ok()?;
     stream.set_write_timeout(Some(remaining)).ok()?;
     stream.set_read_timeout(Some(remaining)).ok()?;

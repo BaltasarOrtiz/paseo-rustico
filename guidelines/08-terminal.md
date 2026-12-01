@@ -209,7 +209,18 @@ app-facing contract with the PTY inside the daemon process, and the differences 
 - **Replay is the visible screen.** `vt100` exposes no formatted scrollback, so `Restore` and the
   chunked `ReplayBegin/Data/End` carry the current screen and `retainedHistoryLines: 0`. Live output
   keeps flowing independently, and a socket that lags past the event backlog gets a fresh screen.
-- **No activity tracking.** `terminal_attention_required`, the activity buckets and the OSC 633 hook
-  are out of scope; `TerminalInfo.activity` and `isScript` are not sent.
+- **Activity is reported, not inferred.** A per-terminal tracker follows upstream's transitions
+  (`idle`/`working`/`attention` plus `finished`/`needs_input`) and feeds `TerminalInfo.activity`; the only
+  producers are the hook route and a user interrupt (Ctrl-C or Escape clears a working terminal without
+  announcing a finish). OSC 633 is still out of scope, so no title and no `isScript` come from it.
+- **The hook route is local and token-gated.** Each create bakes `PASEO_TERMINAL_ID`,
+  `PASEO_ACTIVITY_TOKEN` and `PASEO_TERMINAL_ACTIVITY_URL` into the shell; `POST /api/terminal-activity`
+  accepts a loopback report for that token only, outside the daemon password, and answers `204`.
+  `terminal_attention_required` then travels on the push feed (tagged with the subscription that named
+  it) and the directory re-emits the activity snapshot.
+- **A workspace's terminals die with it.** The archive teardown kills the workspace's PTYs before the
+  record is archived, so their streams receive `terminal_stream_exit` and every directory subscription
+  re-emits an empty list. It runs for the app's `archive_workspace_request` and for
+  `paseo_worktree_archive_request`.
 - **Ownership.** A resize with `claim` (or no intent) takes the viewport; `update` from another socket
   is ignored. Passive rendering must never claim, as above.

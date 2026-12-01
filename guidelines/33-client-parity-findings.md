@@ -2758,3 +2758,39 @@ output; capture; rename with the title in the directory; kill; `close_items`; an
 daemon left. `run-p42-probe.ps1` stayed **14 of 14** and `run-p41-probe.ps1` **17 of 17**. The full suite
 is **1042 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
 0 warnings.
+
+### P2 closure — activity, attention and the workspace archive
+
+**Commits** `af3a9b12c` .. `08d7b650d`, branch `rust-rewrite`, local only. Feature document:
+`odd/tasks/terminals-p2-closure.md`.
+
+- **The wire grew.** `TerminalInfo.activity` carries `{state, attentionReason?, changedAt}` with an
+  epoch-millisecond `changedAt`; `terminal_attention_required` carries upstream's payload;
+  `archive_workspace_request` / `archive_workspace_response` are now modelled.
+- **Activity has two producers.** A hook report (`POST /api/terminal-activity`, loopback and per-terminal
+  token, `204`/`400`/`403`) and a user interrupt. Every create bakes `PASEO_TERMINAL_ID`,
+  `PASEO_ACTIVITY_TOKEN` and `PASEO_TERMINAL_ACTIVITY_URL` into the shell, and the tracker follows
+  upstream's transitions: a hook `idle` after `running` finishes, `needs-input` becomes
+  `needs_input`, and a second `idle` changes nothing.
+- **Attention and the directory.** `terminal_attention_required` rides the push feed and is tagged with the
+  subscription of a socket that named the event; each activity change re-emits `terminals_changed` so the
+  client repaints its buckets.
+- **Archiving a workspace.** The app archives with `archive_workspace_request`, which this daemon used to
+  drop; it now answers `archivedAt` or the plain-string error, reusing the shared teardown. The teardown
+  kills the workspace's PTYs before archiving the record, so attached streams get `terminal_stream_exit`
+  and the directory empties, while a sibling workspace's terminals survive.
+- **Advisories closed.** `stripAnsi` is documented and pinned as a no-op on a plain screen (as upstream's
+  buffer is), path containment folds case on Windows, workspace resolution takes the longest active
+  containing directory, a hidden timeline row is filtered before paging (#27), and the dead unarchive
+  branch is gone (#23).
+
+#### Probe evidence
+
+`parity-probe-p2-terminals.mjs` with `run-p2-probe.ps1` passed **17 of 17** on port 6883 against the real
+daemon and a real shell: the original thirteen (handshake, empty directory, create, pushed directory, list,
+attach with a slot, chunked replay, binary input and output, capture, rename, kill, `close_items`, cleanup)
+plus the environment each create bakes, a hook that finishes and announces `Terminal finished`, the
+directory carrying the activity snapshot, and an archive that answers and leaves no terminal.
+`run-p42-probe.ps1` stayed **14 of 14** and `run-p41-probe.ps1` **17 of 17**. The full suite is
+**1070 passed / 0 failed**, `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets`
+0 warnings.

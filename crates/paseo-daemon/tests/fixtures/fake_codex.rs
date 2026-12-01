@@ -138,19 +138,32 @@ fn history_items(thread_id: &str) -> Vec<Value> {
         }),
         json!({ "type": "agentMessage", "id": "msg-h1", "text": "first answer" }),
     ];
-    let all = if std::env::var("FAKE_CODEX_HISTORY_IMAGES").as_deref() == Ok("1") {
-        let mut with_images = all;
-        with_images
-            .push(json!({ "type": "ImageView", "id": "img-h1", "path": "/tmp/paseo image.png" }));
-        with_images.push(json!({
+    let mut all = all;
+    if std::env::var("FAKE_CODEX_HISTORY_IMAGES").as_deref() == Ok("1") {
+        all.push(json!({ "type": "ImageView", "id": "img-h1", "path": "/tmp/paseo image.png" }));
+        all.push(json!({
             "type": "ImageGeneration",
             "id": "img-h2",
             "savedPath": "/tmp/generated.png"
         }));
-        with_images
-    } else {
-        all
-    };
+    }
+    if std::env::var("FAKE_CODEX_HISTORY_SUBAGENTS").as_deref() == Ok("1") {
+        all.push(json!({
+            "type": "CollabAgentToolCall",
+            "id": "collab-h1",
+            "prompt": "investigate",
+            "tool": "spawnAgent",
+            "receiverThreadIds": ["child-h1"],
+            "agentsStates": { "child-h1": { "status": "completed" } }
+        }));
+        all.push(json!({
+            "type": "SubAgentActivity",
+            "id": "act-h1",
+            "kind": "started",
+            "agentThreadId": "child-h1",
+            "agentPath": "/root/research"
+        }));
+    }
     if thread_id != "thread-2" {
         return all;
     }
@@ -302,6 +315,18 @@ fn handle_turn(lines: &mut impl Iterator<Item = String>, request: &Value) {
         notify(
             "thread/compacted",
             &json!({ "threadId": THREAD_ID, "turnId": TURN_ID }),
+        );
+        complete("completed");
+    } else if prompt.starts_with("!subagent") {
+        notify(
+            "item/completed",
+            &json!({ "item": {
+                "type": "collabAgentToolCall",
+                "id": "collab-1",
+                "prompt": "investigate",
+                "tool": "spawnAgent",
+                "agentsStates": { "child-1": { "status": "completed" } }
+            } }),
         );
         complete("completed");
     } else if prompt.starts_with("!image") {

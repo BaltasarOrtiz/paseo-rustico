@@ -12,6 +12,7 @@ pub mod permissions;
 pub mod policy;
 pub mod rewind;
 pub mod session;
+pub mod subagent_cards;
 pub mod transport;
 
 pub use session::{

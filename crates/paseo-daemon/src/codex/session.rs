@@ -1050,7 +1050,7 @@ fn emit_notification(
             {
                 buffers.forget_output(item);
             }
-            if let Some(item) = tool_item(params, true, buffers) {
+            if let Some(item) = tool_item(params, true, buffers).or_else(|| subagent_item(params)) {
                 emit(state, agent_id, item);
             }
         }
@@ -1068,8 +1068,9 @@ fn emit_notification(
                     let turn_id = params.get("turnId").and_then(Value::as_str);
                     emit(state, agent_id, compaction_row(turn_id));
                 }
-            } else if let Some(item) =
-                tool_item(params, false, buffers).or_else(|| image_item(params))
+            } else if let Some(item) = tool_item(params, false, buffers)
+                .or_else(|| subagent_item(params))
+                .or_else(|| image_item(params))
             {
                 emit(state, agent_id, item);
             }
@@ -1104,6 +1105,13 @@ fn emit_notification(
         }
         _ => {}
     }
+}
+
+/// The sub-agent card an item carries, at both ends of its lifecycle
+/// (`codex-app-server-agent.ts:7624-7635,7487-7497` render a tool card on started and completed).
+fn subagent_item(params: &Value) -> Option<TimelineItem> {
+    let item = params.get("item").map(super::history::normalized)?;
+    super::subagent_cards::row(&item)
 }
 
 /// The image row an item carries, when it is an image at all

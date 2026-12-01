@@ -387,6 +387,7 @@ pub fn item_to_timeline(item: &Value) -> Option<TimelineItem> {
         "plan" => plan_tool(&item),
         "contextCompaction" => Some(session::compaction_row(None)),
         "imageView" | "imageGeneration" => super::image_output::row(&item),
+        "collabAgentToolCall" | "subAgentActivity" => super::subagent_cards::row(&item),
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => tool(&item),
         _ => None,
     }
@@ -744,11 +745,16 @@ mod tests {
 
     #[test]
     fn unknown_and_unserved_items_are_dropped() {
+        assert_eq!(item_to_timeline(&json!({ "type": "mystery" })), None);
+        // Both collab kinds need an id; without one there is no card to pair.
         assert_eq!(
             item_to_timeline(&json!({ "type": "collabAgentToolCall" })),
             None
         );
-        assert_eq!(item_to_timeline(&json!({ "type": "mystery" })), None);
+        assert_eq!(
+            item_to_timeline(&json!({ "type": "subAgentActivity" })),
+            None
+        );
         assert_eq!(
             item_to_timeline(&json!({ "type": "imageView", "path": "/tmp/a.png" })),
             Some(TimelineItem::AssistantMessage {

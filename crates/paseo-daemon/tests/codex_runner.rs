@@ -72,14 +72,22 @@ async fn start_with_history(config: DaemonConfig, history: Option<&str>) -> Fixt
         Some("images") => {
             std::env::set_var("FAKE_CODEX_HISTORY_IMAGES", "1");
             std::env::remove_var("FAKE_CODEX_HISTORY_MODE");
+            std::env::remove_var("FAKE_CODEX_HISTORY_SUBAGENTS");
+        }
+        Some("subagents") => {
+            std::env::set_var("FAKE_CODEX_HISTORY_SUBAGENTS", "1");
+            std::env::remove_var("FAKE_CODEX_HISTORY_MODE");
+            std::env::remove_var("FAKE_CODEX_HISTORY_IMAGES");
         }
         Some(mode) => {
             std::env::set_var("FAKE_CODEX_HISTORY_MODE", mode);
             std::env::remove_var("FAKE_CODEX_HISTORY_IMAGES");
+            std::env::remove_var("FAKE_CODEX_HISTORY_SUBAGENTS");
         }
         None => {
             std::env::remove_var("FAKE_CODEX_HISTORY_MODE");
             std::env::remove_var("FAKE_CODEX_HISTORY_IMAGES");
+            std::env::remove_var("FAKE_CODEX_HISTORY_SUBAGENTS");
         }
     }
     std::env::remove_var("FAKE_CODEX_EMPTY_FORK");
@@ -984,4 +992,51 @@ async fn a_codex_thread_history_serves_image_rows() {
             && text.contains("\n\n![Image](file:///tmp/generated.png)\n\n"),
         "payload = {payload}"
     );
+}
+
+#[tokio::test]
+async fn a_codex_thread_history_serves_sub_agent_cards() {
+    let fixture = start_with_history(DaemonConfig::default(), Some("subagents")).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let payload = fetch_timeline(&mut ws, &agent_id).await;
+    let cards: Vec<&Value> = payload["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["item"]["name"] == "Sub-agent")
+        .map(|entry| &entry["item"])
+        .collect();
+    assert_eq!(cards.len(), 2, "payload = {payload}");
+    assert_eq!(cards[0]["callId"], "collab-h1");
+    assert_eq!(cards[0]["detail"]["type"], "sub_agent");
+    assert_eq!(cards[0]["detail"]["subAgentType"], "Sub-agent");
+    assert_eq!(cards[0]["detail"]["description"], "investigate");
+    assert_eq!(cards[0]["status"], "completed");
+    assert_eq!(cards[1]["callId"], "act-h1");
+    assert_eq!(cards[1]["detail"]["subAgentType"], "Research");
+    assert_eq!(cards[1]["detail"]["description"], "research");
+}
+
+#[tokio::test]
+async fn a_sub_agent_spawn_completes_into_a_tool_card() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "!subagent").await;
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+
+    let card = events
+        .iter()
+        .find(|event| event["type"] == "timeline" && event["item"]["name"] == "Sub-agent")
+        .unwrap_or_else(|| panic!("no sub-agent card arrived: {events:?}"));
+    assert_eq!(card["item"]["callId"], "collab-1");
+    assert_eq!(card["item"]["detail"]["type"], "sub_agent");
+    assert_eq!(card["item"]["detail"]["description"], "investigate");
+    assert_eq!(card["item"]["status"], "completed");
 }

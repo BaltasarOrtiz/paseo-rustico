@@ -2911,16 +2911,43 @@ Divergences, all deliberate:
    session that owned it.
 5. The legacy mirrored `codex/event/item_completed` channel only establishes a child route and never
    renders a row, matching `codex-app-server-agent.ts:2086-2088`.
+6. Nothing removes a parent's descriptors when the agent is deleted. Upstream has `store.deleteParent`
+   and an "Agent is archived" guard; this daemon has neither, so descriptors live until the process
+   exits. Accepted advisory: the archive and removal paths carry no signal the store can hook without
+   widening this phase.
+7. A child that emits between turns is not observed. Notifications are routed only inside the event
+   loop and `drain_queued` still filters by the root thread. Accepted advisory: the parent path
+   already had that shape, and children make it visible.
 
 #### Probe evidence
 
 `parity-probe-codex-subagents.mjs` with `run-codex-subagents-probe.ps1` passed **9 of 9** on port
-6886 against the real daemon and a real `paseo.exe`: a capable socket sees the spawned `Sub-agent`
-cards, `child-1` upserts with its title, task, card id and completed status, `child-2` nests under it,
+6886 against the real daemon and a real `paseo.exe`: a capable socket sees one `Sub-agent` card per
+child, folded from the spawn and its activity under the spawn's call id, `child-1` upserts with its
+title, task, card id and completed status, `child-2` nests under it,
 the child's own spawn and message arrive as `timeline` updates, `list` answers both children oldest
 first, `timeline.get` answers a projected page with a non-empty epoch, a socket **without** the
 capability hears no provider update while still hearing the turn (positive control first), an
 `!image` turn becomes a `file://` markdown row, and cleanup leaves no daemon and no fake provider.
 `"run-p41-probe.ps1"` stayed **17 of 17**, `run-p42-probe.ps1` **14 of 14**, `run-p2-probe.ps1` **17 of
-17** and `run-hooks-probe.ps1` **10 of 10**. The full suite is **1161 passed / 0 failed** (1104 before),
+17** and `run-hooks-probe.ps1` **10 of 10**. The full suite is **1171 passed / 0 failed** (1104 before),
 `cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets` 0 warnings.
+
+
+The independent read-only review of `3874a4ce3..007252270` reported **3 blockers and 7 advisories**, and
+every blocker reproduced on the repo's own fixture. The first: a `subAgentActivity` whose child was
+already routed was folded into the launch card *and* rendered as a second card (and, replayed from
+history, stayed `running` forever) — the card is now consumed and re-sent under the spawn's call id,
+and a replayed activity folds and settles. The second: the legacy mirrored channel read `params.item`
+where the app-server sends `params.msg.item`, so S8.4 was dead code guarded by a test that fed a shape
+the provider never emits; both the reader and the test are now real. The third: children were never
+rebuilt from history, so a restarted daemon claimed `providerSubagents` with an empty `list` — the
+history read now walks the spawn routes recursively, bounded like upstream, and seeds descriptors and
+child rows without broadcasting. Five advisories were real defects of this change and are fixed in the
+same batch: the `projected_subagent_timeline` capability now gates the child page and answers the
+upgrade row, the two request families report their real `requestId` on a malformed body, same-second
+same-second
+`createdAt` ties keep spawn order, `imageGeneration` writes `{ "prompt": null }` and measures base64
+length before stripping padding, and two misleading test names are gone. Two advisories are recorded
+rather than changed (divergences 6 and 7), plus one residual: two simultaneous *cold* history reads of the
+same agent can both replay a child's rows.

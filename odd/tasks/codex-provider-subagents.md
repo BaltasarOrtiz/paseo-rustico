@@ -177,6 +177,15 @@ S12. Deliberate divergences, filled with evidence as each unit lands (never sile
      2. The provider-subagent descriptor is boxed inside the `upsert` payload. The wire shape is
         unchanged (serde flattens the box); the box only keeps `SessionMessage`'s largest variant from
         growing, which `clippy::large_enum_variant` would otherwise flag on three enums. Recorded in T4.
+     3. The legacy mirrored `codex/event/item_completed` channel never renders a row: it only
+        establishes a child route, matching `codex-app-server-agent.ts:2086-2088`. Recorded in T6.
+     4. Nothing removes a parent's descriptors when the agent is deleted: upstream has
+        `store.deleteParent` and an "Agent is archived" guard on `list`, this daemon has neither, so
+        descriptors live until the process exits. Accepted advisory from the closure review; the
+        archive and removal paths carry no signal the store can hook without widening this phase.
+     5. A child that emits between turns is not observed. Notifications are routed only inside the
+        event loop, and `drain_queued` still filters by the root thread. Accepted advisory: the parent
+        path already had this shape, and children are unambiguous evidence of it.
 
 S13. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), the new probe plus the four existing probes, an
@@ -223,7 +232,7 @@ T6. Codex routing into the store: the spawn upsert with `toolCallId`, the activi
     `crates/paseo-daemon/tests/codex_runner.rs`, `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T7. Feature claims, docs, the probe, full verification and the closure record. S7.5, S11.6-S11.7, S12, S13.
-    Route: delegated (probe) and inline (claims, docs). Status: in progress (`394f01209`).
+    Route: delegated (probe) and inline (claims, docs). Status: done (`394f01209`).
     Files: `crates/paseo-daemon/src/state.rs`, `crates/paseo-daemon/tests/features.rs`,
     `guidelines/06-agents-providers-timeline.md`, `guidelines/33-client-parity-findings.md`,
     `odd/tasks/codex-provider-subagents.md`.
@@ -331,76 +340,107 @@ child timelines, then the Codex routing that fills the store, then the claims wi
 `features` claim lands in the unit that makes it true (S7.5), so no commit advertises a family it does not
 answer.
 
-L6 (T1 delivered, commit @@02df52ac5@@): @@codex/image_output.rs@@ maps @@imageView@@ and @@imageGeneration@@
+L6 (T1 delivered, commit `02df52ac5`): `codex/image_output.rs` maps `imageView` and `imageGeneration`
 onto an assistant row holding a markdown image, with a percent-encoder that matches
-@@encodeURIComponent@@ byte for byte, the Windows drive/UNC/extended-length forms, the parenthesis and
+`encodeURIComponent` byte for byte, the Windows drive/UNC/extended-length forms, the parenthesis and
 backslash escaping, the omitted sentence for a base64 payload with no file, and the failed-generation
-tool call. Both producers call it: @@item_to_timeline@@ (history) and the @@item/completed@@ arm of
-@@emit_notification@@ (live). RED, observed before the implementation: 11 of the 13 module tests failed
-against a stub @@row@@ that answered @@None@@; GREEN after the mapping, 13 of 13. RED again at the
-integration level, and the first GREEN attempt exposed two real defects: @@normalized@@ did not rename
-@@ImageView@@, so the history path dropped the row (a sequence gap in the page proved it), and adjacent
+tool call. Both producers call it: `item_to_timeline` (history) and the `item/completed` arm of
+`emit_notification` (live). RED, observed before the implementation: 11 of the 13 module tests failed
+against a stub `row` that answered `None`; GREEN after the mapping, 13 of 13. RED again at the
+integration level, and the first GREEN attempt exposed two real defects: `normalized` did not rename
+`ImageView`, so the history path dropped the row (a sequence gap in the page proved it), and adjacent
 image rows merge into one assistant entry, which is what upstream's standalone-paragraph wrapper is for.
 The integration test therefore asserts both markdown paragraphs as content, not as row count. Suite at
-that commit: lib 409, @@codex_runner@@ 19, clippy 0, fmt clean.
+that commit: lib 409, `codex_runner` 19, clippy 0, fmt clean.
 
-L7 (T2 and T3 delivered together, commit @@3afdeb0c2@@): @@codex/subagent_cards.rs@@ maps
-@@collabAgentToolCall@@ and @@subAgentActivity@@ onto ordinary @@tool_call@@ rows named @@Sub-agent@@ with a
-@@sub_agent@@ detail, upstream's status vocabulary (@@error@@/@@errored@@ failing only @@wait@@ and
-@@closeAgent@@, @@shutdown@@ canceled, @@notFound@@ failed, child statuses deciding the card) and the
+L7 (T2 and T3 delivered together, commit `3afdeb0c2`): `codex/subagent_cards.rs` maps
+`collabAgentToolCall` and `subAgentActivity` onto ordinary `tool_call` rows named `Sub-agent` with a
+`sub_agent` detail, upstream's status vocabulary (`error`/`errored` failing only `wait` and
+`closeAgent`, `shutdown` canceled, `notFound` failed, child statuses deciding the card) and the
 path-derived naming. Both are one module because they are one mapping with one status vocabulary; they
 share the commit rather than being split artificially. RED, observed before the implementation: 12 of
-13 module tests failed against a stub. Suite at that commit: lib 422, @@codex_runner@@ 19, clippy 0,
+13 module tests failed against a stub. Suite at that commit: lib 422, `codex_runner` 19, clippy 0,
 fmt clean.
 
-L8 (T4 delivered, commit @@1b5a643ff@@): @@paseo_proto::provider_subagents@@ models the descriptor, the
-@@list@@ pair and the @@update@@ union; @@paseo_daemon::provider_subagents@@ is the in-memory store with
-sticky upserts, an untouched status when the provider says nothing, a first-write @@createdAt@@ and a
-@@remove@@ that reports only when something was there; @@ws@@ answers @@list@@, reads the
-@@provider_subagents@@ hello capability and withholds the update from a socket that never advertised it.
-RED, observed before the implementation: 6 of 6 store tests failed against a stub @@apply@@ that returned
-@@None@@. The wire layer itself had no behavioural RED: its new types were proven by the proto tests and
+L8 (T4 delivered, commit `1b5a643ff`): `paseo_proto::provider_subagents` models the descriptor, the
+`list` pair and the `update` union; `paseo_daemon::provider_subagents` is the in-memory store with
+sticky upserts, an untouched status when the provider says nothing, a first-write `createdAt` and a
+`remove` that reports only when something was there; `ws` answers `list`, reads the
+`provider_subagents` hello capability and withholds the update from a socket that never advertised it.
+RED, observed before the implementation: 6 of 6 store tests failed against a stub `apply` that returned
+`None`. The wire layer itself had no behavioural RED: its new types were proven by the proto tests and
 by the RPC's integration test. Two clippy findings forced real changes rather than allows in the enum:
-boxing the descriptor inside @@upsert@@ and boxing the message variant, which restored zero warnings on
-three enums that had been fine before. Suite at that commit: lib 429, @@provider_subagents@@ 2, clippy 0,
+boxing the descriptor inside `upsert` and boxing the message variant, which restored zero warnings on
+three enums that had been fine before. Suite at that commit: lib 429, `provider_subagents` 2, clippy 0,
 fmt clean.
 
-L9 (state): T1 to T4 are committed on @@rust-rewrite@@ and nothing is pushed. The daemon now maps the
-three Codex item kinds onto rows and answers the descriptor family, but @@features.providerSubagents@@ is
+L9 (state): T1 to T4 are committed on `rust-rewrite` and nothing is pushed. The daemon now maps the
+three Codex item kinds onto rows and answers the descriptor family, but `features.providerSubagents` is
 deliberately **not** claimed yet: the store has no producer until T6, and the child pane needs T5. What
 remains is T5 (child timelines), T6 (Codex routing into the store), T7 (claims, docs, probe, review).
 
-L10 (T5 delivered by a bounded writer, commit @@2140071b2@@): each child keeps its own rows, epoch and
-next sequence beside its descriptor, and @@timeline_page@@ projects them with
-@@history::projection::project@@ and pages them with @@Projection::page@@, so the window, the cursors,
-@@hasOlder@@/@@hasNewer@@, @@staleCursor@@ and @@reset@@ come from the same machinery the agent timeline
-already uses. The @@update@@ union gained its @@timeline@@ kind and @@set_subscription@@ covers it, so the
-existing capability gate in @@pushed_to@@ needed no change. RED, observed: twelve compile errors for the
-missing @@Timeline@@ variant and @@timeline_page@@; after the store landed, three assertion failures
+L10 (T5 delivered by a bounded writer, commit `2140071b2`): each child keeps its own rows, epoch and
+next sequence beside its descriptor, and `timeline_page` projects them with
+`history::projection::project` and pages them with `Projection::page`, so the window, the cursors,
+`hasOlder`/`hasNewer`, `staleCursor` and `reset` come from the same machinery the agent timeline
+already uses. The `update` union gained its `timeline` kind and `set_subscription` covers it, so the
+existing capability gate in `pushed_to` needed no change. RED, observed: twelve compile errors for the
+missing `Timeline` variant and `timeline_page`; after the store landed, three assertion failures
 because adjacent assistant rows without ids merge — the fixtures now carry per-row ids, which is what a
-provider's own items have. Suite: proto 188, lib 436, @@provider_subagents@@ 4, @@codex_runner@@ 19,
+provider's own items have. Suite: proto 188, lib 436, `provider_subagents` 4, `codex_runner` 19,
 clippy 0, fmt clean. The writer recorded four divergences, all in the ledger's S12 territory: cursors are
 always serialized rather than omitted on an empty page (both shapes satisfy the optional schema), each
 child mints its own epoch instead of sharing the daemon's, the page defaults live in the store rather
-than in @@ws@@, and the timeline tests seed a real @@DaemonState@@ and drive the real socket because the
+than in `ws`, and the timeline tests seed a real `DaemonState` and drive the real socket because the
 harness keeps its state private.
 
-L11 (T6 delivered by a bounded writer, commit @@26639c1e3@@): @@CodexSession@@ now owns a routing table from
-child thread id to the spawn card and its emitting child, filled from a @@spawnAgent@@
-@@collabAgentToolCall@@ and from a @@started@@ @@subAgentActivity@@; the child's own items append to its
-timeline through @@Event::Timeline@@, and every change goes to @@state.provider_subagents@@ and out on
-@@state.push_events@@. Nesting is implemented: a spawn emitted by a child sets @@parentSubagentId@@ to that
-thread, verified in both the live upsert and the @@list@@ answer. RED, observed: @@no upsert for child-1:
-[]@@ because the per-turn filter dropped every child-thread notification, which is the real defect the
+L11 (T6 delivered by a bounded writer, commit `26639c1e3`): `CodexSession` now owns a routing table from
+child thread id to the spawn card and its emitting child, filled from a `spawnAgent`
+`collabAgentToolCall` and from a `started` `subAgentActivity`; the child's own items append to its
+timeline through `Event::Timeline`, and every change goes to `state.provider_subagents` and out on
+`state.push_events`. Nesting is implemented: a spawn emitted by a child sets `parentSubagentId` to that
+thread, verified in both the live upsert and the `list` answer. RED, observed: `no upsert for child-1:
+[]` because the per-turn filter dropped every child-thread notification, which is the real defect the
 unit fixes. Removal is deliberately not implemented because Codex never emits one; the writer searched the
 whole upstream file and reported the absence rather than inventing a signal. Six divergences recorded, the
 two that matter being that child text is not streamed (only the completed row is appended, so the pane
-never shows duplicated text) and that a child @@turn/completed@@ settles the descriptor while a later
-reopen is not wired. Suite: lib 437, @@codex_runner@@ 20, @@provider_subagents@@ 4, @@terminals@@ 24,
+never shows duplicated text) and that a child `turn/completed` settles the descriptor while a later
+reopen is not wired. Suite: lib 437, `codex_runner` 20, `provider_subagents` 4, `terminals` 24,
 clippy 0, fmt clean.
 
-L12 (S7.5 closed, commit @@394f01209@@): the daemon claims @@providerSubagents@@,
-@@providerSubagentNesting@@ and @@projectedSubagentTimeline@@. Each is backed by the RPCs and data T4, T5
-and T6 delivered, and @@tests/features.rs@@ asserts all three, so the file's rule that a claim must name an
+L12 (S7.5 closed, commit `394f01209`): the daemon claims `providerSubagents`,
+`providerSubagentNesting` and `projectedSubagentTimeline`. Each is backed by the RPCs and data T4, T5
+and T6 delivered, and `tests/features.rs` asserts all three, so the file's rule that a claim must name an
 answered RPC still holds. The claim is the promise this phase exists to keep: before it the whole
 subagent track stayed invisible to the client no matter what the daemon observed.
+
+L13 (T7 closed, commits `394f01209`, `007252270` and `6b049b28f`): the claims, the guidelines and the
+closure. `providerSubagents`, `providerSubagentNesting` and `projectedSubagentTimeline` are claimed
+because T4-T6 answer the RPCs behind them, and `tests/features.rs` pins all three. The new probe
+`parity-probe-codex-subagents.mjs` with `run-codex-subagents-probe.ps1` runs on port 6886 and passes
+**9 of 9** against the real binary, including the absence of the update stream on a socket that never
+advertised the capability, with the same turn's `agent_stream` as the positive control.
+
+The independent review of `3874a4ce3..007252270` reported **3 blockers and 7 advisories**, every blocker
+reproducing on this repo's own fixture. The correction batch `6b049b28f` fixed all three and five
+advisories. Blocker one: a routed `subAgentActivity` was folded into the launch card **and** rendered as a
+second card, and replayed it stayed `@running`@ forever; the card is now consumed and re-sent under the
+spawn's call id, and a replayed activity folds and settles. Blocker two: the legacy mirrored channel read
+`params.item` where the app-server sends `params.msg.item`, so S8.4 was dead code with a test feeding
+an impossible shape. Blocker three: children were never rebuilt from history, so a restarted daemon
+claimed `providerSubagents` with an empty `list`; the history read now walks the spawn routes
+recursively, bounded at 100 child threads like upstream, and seeds descriptors and child rows without
+broadcasting. The advisories fixed: the `projected_subagent_timeline` gate with its upgrade row, real
+`requestId` on a malformed provider-subagent request, spawn order for same-second descriptors, the two
+`imageGeneration` shape deltas, and two misleading test names. Two advisories are recorded as
+divergences 6 and 7 instead of changed.
+
+Observed at closure: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets` 0
+warnings; `cargo test --workspace --no-fail-fast` **1171 passed / 0 failed / 0 ignored** (1104 at the
+baseline, +67); the new probe **9 of 9**; `run-p41-probe.ps1` **17 of 17**, `run-p42-probe.ps1` **14 of
+14**, `run-p2-probe.ps1` **17 of 17**, `run-hooks-probe.ps1` **10 of 10**. One residual is recorded: two
+simultaneous *cold* history reads of the same agent can both replay a child's rows, because the rebuild
+skips only children the store already knows. Nothing is pushed and no PR was opened.
+
+    Risk: item 3 (three new `server_info` claims and a new RPC family that other code gates on), item 6 (new
+    row producers and a new event family no existing test would have caught).

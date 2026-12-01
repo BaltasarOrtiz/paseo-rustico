@@ -386,6 +386,12 @@ impl DaemonState {
         // `observeTerminals` on this flag.
         features.claim("terminalCollection");
         features.claim_if("relayProtectedSecurity", require_protected_security);
+        // Provider-owned children: the descriptor family, the child timeline page and the nesting
+        // marker are all served (\`agent.provider_subagents.*\`), so the client may render its
+        // subagent track and the child pane (\`websocket-server.ts:2271-2281\`).
+        features.claim("providerSubagents");
+        features.claim("providerSubagentNesting");
+        features.claim("projectedSubagentTimeline");
         info.features = Some(features);
         info
     }

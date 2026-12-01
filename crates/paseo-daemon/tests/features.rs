@@ -55,6 +55,18 @@ async fn server_info_claims_only_implemented_rpcs() {
         claimed(features, "diffSubscription"),
         "the modern diff protocol is implemented; features = {features}"
     );
+    // Provider-owned children: the descriptor family, the child timeline page and nesting are all
+    // answered, so the client's subagent track and child pane are backed by real RPCs.
+    for implemented in [
+        "providerSubagents",
+        "providerSubagentNesting",
+        "projectedSubagentTimeline",
+    ] {
+        assert!(
+            claimed(features, implemented),
+            "{implemented} is implemented and must be claimed; features = {features}"
+        );
+    }
     for unimplemented in ["wholeTurnTimeline", "timelineFreshnessCheck"] {
         assert!(
             !claimed(features, unimplemented),

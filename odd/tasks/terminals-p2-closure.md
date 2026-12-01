@@ -217,7 +217,7 @@ T4. Advisory sweep: capture prose, path containment, workspace resolution, stale
     `crates/paseo-daemon/tests/close_items.rs`.
 
 T5. Closure: full verification, the probes, the review and the ledger record. S9, S10, S11.
-    Route: inline. Status: pending. Files: `odd/tasks/terminals-p2-closure.md`,
+    Route: inline. Status: done (`6f59a2f54`, `b40f75fcf`). Files: `odd/tasks/terminals-p2-closure.md`,
     `guidelines/08-terminal.md`, `guidelines/33-client-parity-findings.md`.
 
 ## Log
@@ -502,3 +502,29 @@ order, which left the page empty (left 0, right 1). `stripAnsi` and #23 had no R
 behaviour already matched upstream and being explicit about it is the fix the advisory asked for, while
 #23 removes dead code. GREEN: workspace 1070 passed / 0 failed (was 1066), `terminals` 24, clippy 0,
 fmt clean.
+
+L8 (T5 delivered, commits `6f59a2f54` and `b40f75fcf`, plus the earlier docs commits): closure. The
+independent read-only review ran over `38beecf83..45f4cae24` with its own probes and reported **0 blockers
+and 7 advisories**. Four were defects of this change and were fixed in one batch (`6f59a2f54`): the
+interrupt test could not fail because the frame reader swallowed the announcement (it now scans every frame
+before its list request and asserts a positive control, a directory push, so the silence is proven), path
+resolution never normalized dots and dropped upstream's archived exact match (both now implemented and
+pinned), a wildcard IPv6 bind baked an IPv4 URL (it now maps `::` to `[::1]` as upstream does), and the
+loopback gate of the unauthenticated route had no test (a unit test covers v4, v6, the v4-mapped form and
+two remote peers). Three advisories are recorded rather than changed: the filtered page copies the
+projection only when a socket hides notifications and such a row exists (mitigated; the residual O(n) is
+the price of correct cursors), the token compare is not constant time (upstream's is not either), and the
+capture test cannot distinguish a future ANSI-stripping implementation because the screen text is already
+plain. The pre-existing remove-update ordering in `run_archive` is recorded as an advisory of its own.
+
+Final verification at `b40f75fcf`: `cargo fmt --all --check` clean; `cargo clippy --workspace
+--all-targets` 0 warnings; `cargo test --workspace --no-fail-fast` **1072 passed / 0 failed / 0 ignored**
+(was 1042 at the baseline, +30 for this feature); `run-p2-probe.ps1` **17 of 17** on port 6883 (the
+original thirteen plus the activity environment, the finished announcement, the activity snapshot and the
+archive), `run-p42-probe.ps1` **14 of 14** and `run-p41-probe.ps1` **17 of 17** unchanged. Commits of the
+feature: `af3a9b12c` (T1), `893b4c81f` (T2), `0fe098663` (T3), `08d7b650d` (T4), `45f4cae24`
+(docs), `6f59a2f54` (review fixes), `b40f75fcf` (this record). Nothing is pushed and no PR was opened.
+    Risk: item 1 (an archive destroys workspace records and running processes), item 2 (a loopback route
+    outside the bearer auth, gated by a per-terminal token), item 3 (the wire grows and a new archive
+    contract is served), item 4 (the activity mutex is shared by the socket, the HTTP route and the
+    terminal threads), item 5 (every child now carries three new environment variables).

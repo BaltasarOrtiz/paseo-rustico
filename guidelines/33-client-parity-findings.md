@@ -2803,3 +2803,65 @@ the loopback gate of the unauthenticated activity route had no test. The rest ar
 page copies the projection when a socket hides notifications, the token compare is not constant time
 (upstream's is not either), the capture test cannot distinguish a future ANSI-stripping implementation,
 and the pre-existing remove-update ordering.
+
+### Terminal agent hooks — the loop that makes attention real
+
+**Commits** `c12dde49d` .. `1b852c481`, branch `rust-rewrite`, local only. Feature document:
+`odd/tasks/terminal-agent-hooks.md`.
+
+- **The CLI reports.** `paseo hooks <agent> <event>` is two required positionals, driven only by
+  `PASEO_TERMINAL_ID`, `PASEO_ACTIVITY_TOKEN` and `PASEO_TERMINAL_ACTIVITY_URL`. It maps Claude's
+  `UserPromptSubmit` to `running`, `Stop`/`StopFailure`/`SessionEnd` to `idle`, and `Notification` to
+  `needs-input` only when stdin's `notification_type` is `idle_prompt`; Codex's prompt and tool events
+  are `running`, `PermissionRequest` is `needs-input`, `Stop` is `idle`. The POST is a hand-written
+  HTTP/1.1 exchange with a 500 ms budget, and every failure path exits 0, so a hook never breaks the
+  agent. It never resolves a Paseo home.
+- **The setting is real.** `enableTerminalAgentHooks` is persisted in `config.json`, patchable through
+  `set_daemon_config_request`, and projected in `get_daemon_config_response` and
+  `daemon_config_changed` instead of the previous hardcoded false.
+- **The installer.** Enabled, at boot or on a live change, it appends the env-gated wrapper
+  `if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}" hooks <agent> <event>; fi` under
+  `matcher: ""` with `timeout: 10` to `~/.claude/settings.json` (override `CLAUDE_CONFIG_DIR`) and to
+  `~/.codex/hooks.json` (override `CODEX_HOME`), the latter with the `commandWindows` twin. Installation
+  is marker-based, preserves user entries and is a no-op the second time; disabling removes only the
+  marker entries; shutdown never uninstalls.
+- **The shell finds the CLI.** Each create now bakes `PASEO_HOOK_CLI` with the daemon's own executable,
+  so the wrapper does not depend on `paseo` being on `PATH`.
+
+Divergences, all deliberate:
+
+1. No OpenCode plugin is installed: this daemon cannot launch OpenCode, so the plugin would have no
+   consumer. The CLI still answers an `opencode` pair as the silent no-op upstream gives an unknown
+   provider.
+2. The hook URL must be `http://`; anything else is a silent no-op, because the route is plain HTTP on
+   loopback and no TLS client is added.
+3. The POST is a hand-written HTTP/1.1 exchange instead of `fetch`, with the same body, the same 500 ms
+   budget and the same silence about the answer.
+4. Exit 0 is pinned on every failure path, including a provider or stdin error that upstream leaves
+   unspecified.
+5. Claude receives upstream's POSIX wrapper and no `commandWindows` twin, because Claude's hook schema has
+   none; on Windows that wrapper needs a POSIX shell, which is inherited behavior.
+6. `enableTerminalAgentHooks` is persisted flat at the top level of `config.json`, like `mcp` and
+   `relay`; upstream nests it under `daemon.`. The wire field is unchanged.
+7. Shutdown leaves the hooks on disk until the setting is disabled, matching upstream.
+
+#### Probe evidence
+
+`parity-probe-hooks.mjs` with `run-hooks-probe.ps1` passed **10 of 10** on port 6884 against the real
+daemon and a real `paseo.exe`: the default installs nothing, enabling answers and writes both files, the
+Claude wrapper carries the exact command and the Codex wrapper its Windows twin, a created terminal
+exposes `PASEO_HOOK_CLI` and the activity environment, the installed hook marks it `working`, the next
+hook finishes it and announces `Terminal finished`, and disabling leaves the user's own entry alone.
+`run-p2-probe.ps1` stayed **17 of 17**, `run-p41-probe.ps1` **17 of 17** and `run-p42-probe.ps1`
+**14 of 14**. The full suite is **1099 passed / 0 failed** (1072 before), `cargo fmt --all --check`
+clean and `cargo clippy --workspace --all-targets` 0 warnings.
+
+The independent read-only review reported **1 blocker and 11 advisories**. The blocker — the exact wrapper
+strings were asserted nowhere, so a regression dropping the env gate would install a hook firing in every
+session — is fixed with byte-for-byte assertions plus a probe that runs the installed Windows wrapper.
+Eight change-caused advisories were fixed in the same batch: the user's file is written atomically, the
+Codex marker also accepts the snake_case `command_windows` twin, a stale wrapper is replaced instead of
+skipped, stdin is read only after the environment gate and never from a terminal, name resolution shares
+the 500 ms budget, and four test gaps (budget, empty variable, no home, positive control) are covered.
+Two are recorded: re-serialization sorts the user's JSON keys, and the end-to-end proof is the probe
+rather than an in-repo test.

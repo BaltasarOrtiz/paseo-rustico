@@ -150,10 +150,18 @@ output and every attached client renders that output in its own viewport.
 
 ## 8. Activity tracking
 
-A source-agnostic activity tracker marks a terminal busy from three inputs: output volume,
-agent hooks reported by the running CLI, and explicit user input. Adding a hook provider means
-registering a provider in the agent-hooks registry and emitting the hook's event shape; the
-tracker does not know which agent it is watching.
+A source-agnostic activity tracker marks a terminal busy from two sources: an installed agent hook
+and an explicit user interrupt. `paseo hooks <agent> <event>` is the reporter: it reads
+`PASEO_TERMINAL_ID`, `PASEO_ACTIVITY_TOKEN` and `PASEO_TERMINAL_ACTIVITY_URL` from the shell, maps the
+provider's event to `running`/`idle`/`needs-input`, posts the report with a 500 ms budget, and exits 0
+on every failure. Adding a hook provider means adding its event map in the CLI and its installer
+entry; the tracker does not know which agent it is watching.
+
+Hooks are installed only when `enableTerminalAgentHooks` is on, at boot and on a live change, into
+`~/.claude/settings.json` and `~/.codex/hooks.json` (honouring `CLAUDE_CONFIG_DIR` and `CODEX_HOME`).
+Installing preserves the user's entries and is marker-based, so a second install is a no-op;
+disabling removes only those marker entries. The installed wrapper is env-gated, so it does nothing
+outside a Paseo terminal, and it prefers `PASEO_HOOK_CLI` over a bare `paseo` on `PATH`.
 
 The activity URL is baked into each shell when it starts. If the daemon's listen address
 changes across a restart, older shells report to the old address.

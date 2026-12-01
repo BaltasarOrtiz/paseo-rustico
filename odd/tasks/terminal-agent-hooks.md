@@ -153,6 +153,9 @@ S10. Deliberate divergences, filled with evidence as each unit lands (never sile
         this daemon's `mcp` and `relay` blocks, while upstream nests it under `daemon.`; the wire field
         is the existing top-level `enableTerminalAgentHooks`.
      7. Shutdown does not uninstall, matching upstream, so hooks stay on disk until the setting is disabled.
+     8. A rewritten agent configuration is re-serialized by `serde_json` without `preserve_order`, so its
+        keys are sorted; upstream keeps insertion order. Recorded by the review and not changed: fixing it
+        needs a workspace-wide `serde_json` feature.
 
 S11. Closure: full verification at the head of the branch (`fmt --all --check`, `clippy --workspace
      --all-targets`, `cargo test --workspace --no-fail-fast`), the new hooks probe plus the P2, P4.1 and
@@ -164,22 +167,23 @@ S11. Closure: full verification at the head of the branch (`fmt --all --check`, 
 ## Tasks
 
 T1. The `paseo hooks` subcommand: argument parsing, the provider map, the stdin rule and the POST. S1, S2, S3, S8, S9, S10.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`1c6dbec24`).
     Files: `crates/paseo-cli/src/main.rs`, `crates/paseo-cli/src/hooks.rs`, `crates/paseo-cli/tests/hooks.rs`.
 
 T2. Persist and serve `enableTerminalAgentHooks` instead of the hardcoded false. S5, S8, S9.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`1fc450af2`).
     Files: `crates/paseo-store/src/config.rs`, `crates/paseo-daemon/src/ws.rs`,
     `crates/paseo-daemon/tests/daemon_config.rs`.
 
 T3. Install, reconcile and uninstall the Claude and Codex hooks, and bake `PASEO_HOOK_CLI`. S4, S5, S6, S7, S8, S9, S10.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`1bd813d6a`).
     Files: `crates/paseo-daemon/src/agent_hooks.rs`, `crates/paseo-daemon/src/lib.rs`,
     `crates/paseo-daemon/src/server.rs`, `crates/paseo-daemon/src/ws.rs`,
-    `crates/paseo-daemon/src/terminal/manager.rs`, `crates/paseo-daemon/tests/agent_hooks.rs`.
+    `crates/paseo-daemon/src/terminal/manager.rs`, `crates/paseo-daemon/tests/agent_hooks.rs`,
+    `crates/paseo-daemon/tests/terminals.rs`.
 
 T4. Closure: docs, the hooks probe, full verification, the review and the ledger record. S9, S10, S11.
-    Route: inline. Status: pending.
+    Route: inline. Status: done (`1b852c481`).
     Files: `guidelines/08-terminal.md`, `guidelines/33-client-parity-findings.md`,
     `odd/tasks/terminal-agent-hooks.md`.
 
@@ -426,3 +430,55 @@ daemon-outbound WebSocket with `hub.execute`, and relay is a separate Noise tran
 
 L4 (scope decision): the user chose "Cerrar el loop de attention (Recomendada)" over P7 relay/hub and over
 the Codex subagents. The ledger was opened from that answer, before any source edit.
+
+L5 (T1 delivered, commit `1c6dbec24`): `paseo hooks <agent> <event>` exists as two required positionals
+named `<agent>`/`<event>`, the provider map covers Claude's five events and Codex's five, only Claude's
+`Notification` reads stdin (100 ms, only when stdin is not a terminal), the POST is a hand-written
+HTTP/1.1 exchange with a 500 ms budget, and every failure exits 0 without touching `PaseoHome`. RED,
+observed before the implementation: all 9 integration tests failed because clap answered "unrecognized
+subcommand" and the binary exited non-zero; the first run also proved the `--help` case needs explicit
+`value_name`. GREEN: 5 unit + 9 integration tests, clippy 0, fmt clean.
+
+L6 (T2 delivered, commit `1fc450af2`): `enableTerminalAgentHooks` is a persisted field on
+`DaemonConfig`, a patch field applied by `DaemonConfigPatch::apply`, and the value every config
+projection serves instead of the hardcoded false. RED, observed as a compile error (no such field) and then
+as the projection still answering false; GREEN: store 34 (was 31), `daemon_config` 10 (was 8), clippy 0.
+
+L7 (T3 delivered, commit `1bd813d6a`): `agent_hooks.rs` installs and removes marker-based hooks for
+Claude (`.claude/settings.json`, `CLAUDE_CONFIG_DIR`) and Codex (`.codex/hooks.json`, `CODEX_HOME`),
+reconciles at boot and after a live patch only when the flag moved, and the terminal create bakes
+`PASEO_HOOK_CLI` with the daemon's own executable. RED, observed before the implementation: the boot test
+found no file and the live patch left the user's single entry instead of two; the `PASEO_HOOK_CLI` test
+was first written with an `is_absolute` matcher that matched an unrelated prompt line, so it was hardened to
+exact equality and the RED was observed by reverting the environment line (the variable did not appear).
+GREEN: lib 394 (was 389), `agent_hooks` 3, `terminals` 24, `daemon_config` 10, clippy 0, fmt clean.
+
+L8 (T4 delivered, commits `1b852c481` and this docs commit): closure. Full verification at
+`1b852c481`: `cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets` 0 warnings,
+`cargo test --workspace --no-fail-fast` **1104 passed / 0 failed / 0 ignored** (1072 at the baseline,
++32). The new probe `parity-probe-hooks.mjs` with `run-hooks-probe.ps1` passed **10 of 10** on port 6884:
+default installs nothing, enabling writes both files, the Claude wrapper is the exact upstream text, the
+Codex wrapper carries the exact Windows twin, a created terminal exposes `PASEO_HOOK_CLI` and the activity
+environment, the *installed Codex wrapper itself* runs under `cmd /c` and marks the terminal `working`,
+the Claude hook then finishes it and announces `Terminal finished`, and disabling leaves the user's entry
+alone. `run-p2-probe.ps1` stayed **17 of 17**, `run-p41-probe.ps1` **17 of 17**, `run-p42-probe.ps1`
+**14 of 14**.
+
+The independent read-only review of `d3eaa8c67..1bd813d6a` reported **1 blocker and 11 advisories**.
+The blocker was real: the exact wrapper strings were never asserted, so a regression that dropped the env
+gate would install a hook firing in every session and the suite would stay green; it is now asserted
+byte-for-byte per provider, and the probe executes the installed Windows wrapper. Eight advisories were
+defects of this change and were fixed in the same batch (`1b852c481`): the user's file is now written
+atomically through `paseo_store::atomic::write_file_atomic`; the Codex marker also accepts the snake_case
+`command_windows` twin; a stale wrapper is replaced instead of skipped; stdin is read only after the
+environment gate and never from a terminal; name resolution shares the 500 ms budget; the budget is pinned
+by a silent-peer test; the empty-variable and no-home cases are tested; and the absence tests carry a
+positive control. Two are recorded rather than changed: the re-serialization sorts the user's JSON keys
+(S10.8), and there is no in-repo end-to-end test for S9.5 because the probe covers the same ground with the
+real binary and real environment (S9.6).
+
+Final feature commits: `c12dde49d` (ledger), `1c6dbec24` (T1), `1fc450af2` (T2), `1bd813d6a` (T3),
+`1b852c481` (review fixes), plus this `docs` commit. Nothing is pushed and no PR was opened.
+    Risk: item 1 (hooks are written into and removed from the user's own agent configuration), item 3 (a
+    persisted setting and a new CLI contract), item 5 (writes outside the Paseo home and a new child
+    environment variable).

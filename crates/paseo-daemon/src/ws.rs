@@ -1546,6 +1546,22 @@ fn provider_subagent_list(
     ))
 }
 
+/// One page of one provider-owned child's own conversation.
+///
+/// A child this daemon never saw is answered rather than dropped: the pane needs the failure to
+/// settle, and upstream answers the same way (`session.ts:9168-9184`).
+fn provider_subagent_timeline(
+    state: &DaemonState,
+    request: &paseo_proto::provider_subagents::ProviderSubagentTimelineRequest,
+) -> SessionMessage {
+    use paseo_proto::provider_subagents::ProviderSubagentTimelineResponse;
+    SessionMessage::Known(KnownMessage::ProviderSubagentTimelineResponse(Box::new(
+        ProviderSubagentTimelineResponse {
+            payload: state.provider_subagents.timeline_page(request),
+        },
+    )))
+}
+
 /// The registered projects, archived ones left out as upstream does though the registry keeps them.
 async fn project_list_response(
     state: &DaemonState,
@@ -1669,6 +1685,9 @@ async fn dispatch(
         }
         SessionMessage::Known(KnownMessage::ProviderSubagentListRequest(request)) => {
             Some(provider_subagent_list(state, request))
+        }
+        SessionMessage::Known(KnownMessage::ProviderSubagentTimelineRequest(request)) => {
+            Some(provider_subagent_timeline(state, request))
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
             Some(agents_response(state, request, subscription_id, subscriptions.owned).await)
@@ -3410,6 +3429,46 @@ mod tests {
         assert!(
             pushed_to(&unsupported, update()).is_empty(),
             "a client that did not advertise the capability hears nothing"
+        );
+    }
+
+    #[test]
+    fn a_timeline_update_is_addressed_like_the_rest_of_its_family() {
+        let update = SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(
+            serde_json::from_value(json!({
+                "payload": {
+                    "kind": "timeline",
+                    "parentAgentId": "agt_1",
+                    "subagentId": "child-1",
+                    "provider": "codex",
+                    "item": { "type": "assistant_message", "text": "hi" },
+                    "timestamp": "2026-01-02T03:04:05Z",
+                    "seq": 2,
+                    "epoch": "e1"
+                }
+            }))
+            .expect("an update"),
+        ));
+
+        let mut capable = SocketState {
+            owned: true,
+            provider_subagents: true,
+            ..SocketState::default()
+        };
+        capable.event_subscriptions.insert(
+            "owned:1".to_string(),
+            std::iter::once("agent.provider_subagents.update".to_string()).collect(),
+        );
+        let delivered = pushed_to(&capable, update.clone());
+        assert_eq!(delivered.len(), 1, "a subscribed capable socket hears it");
+        let value = serde_json::to_value(&delivered[0]).expect("a serializable event");
+        assert_eq!(value["payload"]["subscriptionId"], json!("owned:1"));
+        assert_eq!(value["payload"]["seq"], json!(2));
+        assert_eq!(value["payload"]["epoch"], json!("e1"));
+
+        assert!(
+            pushed_to(&SocketState::default(), update).is_empty(),
+            "a socket that never advertised the capability hears nothing"
         );
     }
 

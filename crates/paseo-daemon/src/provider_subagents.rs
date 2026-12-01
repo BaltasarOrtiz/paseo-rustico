@@ -2,15 +2,27 @@
 //!
 //! Upstream keeps them in memory, one descriptor per (parent agent, child id), and folds partial
 //! upserts into the stored value: an omitted field preserves what is there and an explicit null
-//! clears it (`provider-subagents/store.ts:69-132`). Nothing is persisted; the provider rebuilds
-//! them.
+//! clears it (`provider-subagents/store.ts:69-132`). Each child also keeps a timeline of its own,
+//! in the same store and with the same lifetime as the descriptor (`store.ts:78-90`). Nothing is
+//! persisted; the provider rebuilds them.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use paseo_proto::provider_subagents::{
-    ProviderSubagentDescriptor, ProviderSubagentStatus, ProviderSubagentUpdatePayload,
+    ProviderSubagentDescriptor, ProviderSubagentStatus, ProviderSubagentTimelinePayload,
+    ProviderSubagentTimelineRequest, ProviderSubagentTimelineRow, ProviderSubagentUpdatePayload,
 };
+use paseo_proto::timeline::{
+    TimelineCursor, TimelineDirection, TimelineEntry, TimelineItem, TimelineWindow,
+};
+
+use crate::history::projection::{project, PageRequest};
+use crate::history::SourceRow;
+
+/// How many rows a tail or before read serves when the request names no limit
+/// (`session.ts:9126`); an after read serves everything past its cursor.
+const DEFAULT_LIMIT: u64 = 200;
 
 /// One change a provider reports about its children
 /// (`provider-subagents/store.ts:26-45`).
@@ -18,6 +30,16 @@ use paseo_proto::provider_subagents::{
 pub enum Event {
     /// A child appeared, or one of its fields changed.
     Upsert(Upsert),
+    /// A child emitted one row of its own conversation
+    /// (`provider-subagents/store.ts:47-52`).
+    Timeline {
+        /// The child's provider id.
+        id: String,
+        /// The row.
+        item: TimelineItem,
+        /// When it happened. Defaults to now.
+        timestamp: Option<String>,
+    },
     /// A child is gone.
     Remove {
         /// The child's provider id.
@@ -51,10 +73,36 @@ pub struct Upsert {
     pub timestamp: Option<String>,
 }
 
-/// The descriptors, keyed by parent agent and child id.
+/// One child's own conversation, which upstream keeps beside its descriptor
+/// (`agent-timeline-store.ts:18-25`).
+struct ChildTimeline {
+    /// The provider that owns the child, which every projection names.
+    provider: String,
+    /// Identifies this load of the conversation. A cursor from another one is stale.
+    epoch: String,
+    /// The sequence the next row takes, 1-based like an agent's source rows.
+    next_seq: u64,
+    /// The rows, in the order the provider emitted them.
+    rows: Vec<SourceRow>,
+}
+
+impl ChildTimeline {
+    /// An empty conversation with a fresh epoch.
+    fn new(provider: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            epoch: uuid::Uuid::new_v4().to_string(),
+            next_seq: 1,
+            rows: Vec::new(),
+        }
+    }
+}
+
+/// The descriptors, keyed by parent agent and child id, and their conversations.
 #[derive(Default)]
 pub struct ProviderSubagents {
     inner: Mutex<HashMap<String, ProviderSubagentDescriptor>>,
+    timelines: Mutex<HashMap<String, ChildTimeline>>,
 }
 
 impl ProviderSubagents {
@@ -65,10 +113,19 @@ impl ProviderSubagents {
         provider: &str,
         event: Event,
     ) -> Option<ProviderSubagentUpdatePayload> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match event {
             Event::Remove { id } => {
-                inner.remove(&key(parent_agent_id, &id))?;
+                let removed = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key(parent_agent_id, &id));
+                // The conversation goes with the descriptor (`store.ts:85-90`).
+                self.timelines
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key(parent_agent_id, &id));
+                removed?;
                 Some(ProviderSubagentUpdatePayload::Remove {
                     subscription_id: None,
                     parent_agent_id: parent_agent_id.to_string(),
@@ -76,13 +133,172 @@ impl ProviderSubagents {
                 })
             }
             Event::Upsert(upsert) => {
-                let descriptor = fold(&inner, parent_agent_id, provider, upsert);
-                inner.insert(key(parent_agent_id, &descriptor.id), descriptor.clone());
+                let descriptor = {
+                    let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    let descriptor = fold(&inner, parent_agent_id, provider, upsert);
+                    inner.insert(key(parent_agent_id, &descriptor.id), descriptor.clone());
+                    descriptor
+                };
+                self.ensure_timeline(&key(parent_agent_id, &descriptor.id), provider);
                 Some(ProviderSubagentUpdatePayload::Upsert {
                     subscription_id: None,
                     subagent: Box::new(descriptor),
                 })
             }
+            Event::Timeline {
+                id,
+                item,
+                timestamp,
+            } => {
+                let timestamp = timestamp.unwrap_or_else(crate::state::now_rfc3339);
+                let (epoch, seq) = {
+                    let mut timelines = self
+                        .timelines
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let child = timelines
+                        .entry(key(parent_agent_id, &id))
+                        .or_insert_with(|| ChildTimeline::new(provider));
+                    let seq = child.next_seq;
+                    child.next_seq += 1;
+                    child.rows.push(SourceRow {
+                        seq,
+                        timestamp: timestamp.clone(),
+                        item: item.clone(),
+                    });
+                    (child.epoch.clone(), seq)
+                };
+                Some(ProviderSubagentUpdatePayload::Timeline {
+                    subscription_id: None,
+                    parent_agent_id: parent_agent_id.to_string(),
+                    subagent_id: id,
+                    provider: provider.to_string(),
+                    item,
+                    timestamp,
+                    seq,
+                    epoch,
+                })
+            }
+        }
+    }
+
+    /// Gives one child a conversation of its own, the way upstream initializes it on the first
+    /// event it sees (`provider-subagents/store.ts:78-83`).
+    fn ensure_timeline(&self, key: &str, provider: &str) {
+        self.timelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.to_string())
+            .or_insert_with(|| ChildTimeline::new(provider));
+    }
+
+    /// The stored descriptor of one child, when this daemon has seen it.
+    fn descriptor(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+    ) -> Option<ProviderSubagentDescriptor> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(parent_agent_id, subagent_id))
+            .cloned()
+    }
+
+    /// Answers one `timeline.get` with a page of one child's own conversation.
+    ///
+    /// The page is the same projected one an agent timeline serves, so the window, the cursors and
+    /// the stale-cursor reset mean exactly what they mean there (`agent-timeline-store.ts:113-151`).
+    #[must_use]
+    pub fn timeline_page(
+        &self,
+        request: &ProviderSubagentTimelineRequest,
+    ) -> ProviderSubagentTimelinePayload {
+        let direction = request.direction.unwrap_or(if request.cursor.is_some() {
+            TimelineDirection::After
+        } else {
+            TimelineDirection::Tail
+        });
+        let Some(descriptor) = self.descriptor(&request.parent_agent_id, &request.subagent_id)
+        else {
+            return not_found(request, direction);
+        };
+        let limit = request.limit.map_or_else(
+            || {
+                if direction == TimelineDirection::After {
+                    0
+                } else {
+                    DEFAULT_LIMIT
+                }
+            },
+            u64::from,
+        );
+        let (projection, epoch) = {
+            let mut timelines = self
+                .timelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let child = timelines
+                .entry(key(&request.parent_agent_id, &request.subagent_id))
+                .or_insert_with(|| ChildTimeline::new(&descriptor.provider));
+            (project(&child.provider, &child.rows), child.epoch.clone())
+        };
+
+        let stale_cursor = request
+            .cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.epoch != epoch);
+        // A cursor older than the oldest row still held cannot be continued from.
+        let gap = !stale_cursor
+            && direction == TimelineDirection::After
+            && request
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.seq + 1 < projection.min_seq);
+        let reset = stale_cursor || gap;
+        let page = projection.page(&PageRequest {
+            // A reset serves the newest page, whatever was asked for.
+            direction: if reset {
+                TimelineDirection::Tail
+            } else {
+                direction
+            },
+            cursor_seq: request
+                .cursor
+                .as_ref()
+                .filter(|_| !reset)
+                .map(|cursor| cursor.seq),
+            limit,
+            whole_turns: false,
+        });
+        let cursor_at = |seq: Option<u64>| {
+            seq.map(|seq| TimelineCursor {
+                epoch: epoch.clone(),
+                seq,
+            })
+        };
+        ProviderSubagentTimelinePayload {
+            request_id: request.request_id.clone(),
+            parent_agent_id: request.parent_agent_id.clone(),
+            subagent_id: request.subagent_id.clone(),
+            provider: Some(descriptor.provider),
+            direction,
+            epoch: epoch.clone(),
+            projection: Some("projected".to_string()),
+            start_cursor: cursor_at(page.start_seq),
+            end_cursor: cursor_at(page.end_seq),
+            reset,
+            stale_cursor,
+            gap,
+            window: TimelineWindow {
+                min_seq: projection.min_seq,
+                max_seq: projection.max_seq,
+                next_seq: projection.next_seq,
+            },
+            has_older: page.has_older,
+            has_newer: page.has_newer,
+            rows: page.entries.into_iter().map(row).collect(),
+            error: None,
         }
     }
 
@@ -153,6 +369,51 @@ fn sticky(next: Option<Option<String>>, previous: Option<String>) -> Option<Stri
     next.unwrap_or(previous)
 }
 
+/// The answer upstream gives for a child this daemon never saw (`session.ts:9168-9184`).
+fn not_found(
+    request: &ProviderSubagentTimelineRequest,
+    direction: TimelineDirection,
+) -> ProviderSubagentTimelinePayload {
+    ProviderSubagentTimelinePayload {
+        request_id: request.request_id.clone(),
+        parent_agent_id: request.parent_agent_id.clone(),
+        subagent_id: request.subagent_id.clone(),
+        provider: None,
+        direction,
+        epoch: String::new(),
+        projection: None,
+        start_cursor: None,
+        end_cursor: None,
+        reset: false,
+        stale_cursor: false,
+        gap: false,
+        window: TimelineWindow {
+            min_seq: 0,
+            max_seq: 0,
+            next_seq: 0,
+        },
+        has_older: false,
+        has_newer: false,
+        rows: Vec::new(),
+        error: Some("Provider subagent not found".to_string()),
+    }
+}
+
+/// One projected entry as the subagent pane reads it.
+///
+/// The row names the entry's own sequences and nothing else: `provider` and the collapse markers
+/// belong to the agent family, not this one (`messages.ts:5378-5392`).
+fn row(entry: TimelineEntry) -> ProviderSubagentTimelineRow {
+    ProviderSubagentTimelineRow {
+        item: entry.item,
+        timestamp: entry.timestamp,
+        seq: entry.seq_end,
+        seq_start: Some(entry.seq_start),
+        seq_end: Some(entry.seq_end),
+        source_seq_ranges: Some(entry.source_seq_ranges),
+    }
+}
+
 /// The stored key of one child.
 fn key(parent_agent_id: &str, id: &str) -> String {
     format!("{parent_agent_id}\u{0}{id}")
@@ -161,6 +422,7 @@ fn key(parent_agent_id: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paseo_proto::timeline::{TimelineCursor, TimelineDirection, TimelineItem, TimelineWindow};
 
     fn upsert(id: &str) -> Upsert {
         Upsert {
@@ -304,6 +566,239 @@ mod tests {
                 }
             ),
             None
+        );
+    }
+
+    /// One assistant row. Its own message id keeps the projection from merging neighbours, the
+    /// way a provider's own item ids do.
+    fn said(text: &str, message_id: &str) -> TimelineItem {
+        TimelineItem::AssistantMessage {
+            text: text.to_string(),
+            message_id: Some(message_id.to_string()),
+        }
+    }
+
+    #[derive(Debug)]
+    struct Emitted {
+        provider: String,
+        timestamp: String,
+        seq: u64,
+        epoch: String,
+    }
+
+    fn emitted(update: Option<ProviderSubagentUpdatePayload>) -> Emitted {
+        match update {
+            Some(ProviderSubagentUpdatePayload::Timeline {
+                provider,
+                timestamp,
+                seq,
+                epoch,
+                ..
+            }) => Emitted {
+                provider,
+                timestamp,
+                seq,
+                epoch,
+            },
+            other => panic!("expected a timeline update, got {other:?}"),
+        }
+    }
+
+    fn append(store: &ProviderSubagents, text: &str, at: &str) -> Emitted {
+        let message_id = format!("m-{text}");
+        emitted(store.apply(
+            "agt_1",
+            "codex",
+            Event::Timeline {
+                id: "child-1".into(),
+                item: said(text, &message_id),
+                timestamp: Some(at.to_string()),
+            },
+        ))
+    }
+
+    /// A store holding one child with three rows, at sequences 1 to 3.
+    fn seeded() -> ProviderSubagents {
+        let store = ProviderSubagents::default();
+        store.apply("agt_1", "codex", Event::Upsert(upsert("child-1")));
+        for text in ["one", "two", "three"] {
+            append(&store, text, "2026-01-02T03:04:05Z");
+        }
+        store
+    }
+
+    fn page(
+        direction: Option<TimelineDirection>,
+        cursor: Option<TimelineCursor>,
+        limit: Option<u32>,
+    ) -> ProviderSubagentTimelineRequest {
+        ProviderSubagentTimelineRequest {
+            parent_agent_id: "agt_1".into(),
+            subagent_id: "child-1".into(),
+            request_id: "r".into(),
+            direction,
+            cursor,
+            limit,
+        }
+    }
+
+    fn texts(payload: &ProviderSubagentTimelinePayload) -> Vec<String> {
+        payload
+            .rows
+            .iter()
+            .map(|row| match &row.item {
+                TimelineItem::AssistantMessage { text, .. } => text.clone(),
+                other => panic!("expected an assistant row, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn seqs(payload: &ProviderSubagentTimelinePayload) -> Vec<u64> {
+        payload.rows.iter().map(|row| row.seq).collect()
+    }
+
+    #[test]
+    fn two_rows_of_one_child_are_sequenced_in_one_epoch() {
+        let store = ProviderSubagents::default();
+        store.apply("agt_1", "codex", Event::Upsert(upsert("child-1")));
+
+        let first = append(&store, "one", "2026-01-02T03:04:05Z");
+        let second = append(&store, "two", "2026-01-02T03:04:06Z");
+
+        assert_eq!((first.seq, second.seq), (1, 2));
+        assert_eq!(first.epoch, second.epoch);
+        assert_eq!(
+            (first.provider.as_str(), second.provider.as_str()),
+            ("codex", "codex")
+        );
+        assert_eq!(second.timestamp, "2026-01-02T03:04:06Z");
+    }
+
+    #[test]
+    fn the_tail_serves_every_row_oldest_first() {
+        let store = seeded();
+        let payload = store.timeline_page(&page(Some(TimelineDirection::Tail), None, Some(0)));
+
+        assert_eq!(texts(&payload), vec!["one", "two", "three"]);
+        assert_eq!(seqs(&payload), vec![1, 2, 3]);
+        assert_eq!(payload.rows.len(), 3, "distinct rows stay distinct");
+        assert!(!payload.has_older);
+        assert!(!payload.has_newer);
+        assert_eq!(
+            payload.window,
+            TimelineWindow {
+                min_seq: 1,
+                max_seq: 3,
+                next_seq: 4
+            }
+        );
+        assert_eq!(payload.provider.as_deref(), Some("codex"));
+        assert_eq!(payload.projection.as_deref(), Some("projected"));
+        assert_eq!(payload.error, None);
+        let epoch = payload.epoch;
+        assert_eq!(
+            payload.start_cursor,
+            Some(TimelineCursor {
+                epoch: epoch.clone(),
+                seq: 1
+            })
+        );
+        assert_eq!(payload.end_cursor, Some(TimelineCursor { epoch, seq: 3 }));
+        assert_eq!(payload.rows[0].seq_start, Some(1));
+        assert_eq!(payload.rows[0].seq_end, Some(1));
+    }
+
+    #[test]
+    fn before_and_after_read_from_their_cursor() {
+        let store = seeded();
+        let epoch = store
+            .timeline_page(&page(Some(TimelineDirection::Tail), None, Some(0)))
+            .epoch;
+
+        let before = store.timeline_page(&page(
+            Some(TimelineDirection::Before),
+            Some(TimelineCursor {
+                epoch: epoch.clone(),
+                seq: 3,
+            }),
+            Some(1),
+        ));
+        assert_eq!(seqs(&before), vec![2]);
+        assert!(before.has_older, "rows 1 exists before the page");
+        assert!(before.has_newer, "row 3 exists after the page");
+
+        let after = store.timeline_page(&page(
+            Some(TimelineDirection::After),
+            Some(TimelineCursor { epoch, seq: 1 }),
+            Some(0),
+        ));
+        assert_eq!(seqs(&after), vec![2, 3]);
+        assert!(after.has_older, "row 1 exists before the page");
+        assert!(!after.has_newer);
+    }
+
+    #[test]
+    fn an_unknown_child_answers_an_error_and_no_rows() {
+        let payload = ProviderSubagents::default().timeline_page(&page(
+            Some(TimelineDirection::Tail),
+            None,
+            None,
+        ));
+
+        assert_eq!(payload.rows, Vec::new());
+        assert_eq!(
+            payload.error.as_deref(),
+            Some("Provider subagent not found")
+        );
+        assert_eq!(payload.provider, None);
+        assert_eq!(payload.epoch, "");
+        assert_eq!(
+            payload.window,
+            TimelineWindow {
+                min_seq: 0,
+                max_seq: 0,
+                next_seq: 0
+            }
+        );
+        assert!(!payload.reset);
+        assert!(!payload.stale_cursor);
+        assert!(!payload.gap);
+    }
+
+    #[test]
+    fn a_cursor_from_another_epoch_resets_to_the_tail() {
+        let store = seeded();
+        let payload = store.timeline_page(&page(
+            Some(TimelineDirection::After),
+            Some(TimelineCursor {
+                epoch: "another-load".into(),
+                seq: 1,
+            }),
+            Some(0),
+        ));
+
+        assert!(payload.stale_cursor);
+        assert!(payload.reset);
+        assert_eq!(seqs(&payload), vec![1, 2, 3]);
+        assert!(!payload.has_older);
+    }
+
+    #[test]
+    fn removing_a_child_drops_its_rows() {
+        let store = seeded();
+        store.apply(
+            "agt_1",
+            "codex",
+            Event::Remove {
+                id: "child-1".into(),
+            },
+        );
+
+        let payload = store.timeline_page(&page(Some(TimelineDirection::Tail), None, None));
+        assert_eq!(payload.rows, Vec::new());
+        assert_eq!(
+            payload.error.as_deref(),
+            Some("Provider subagent not found")
         );
     }
 }

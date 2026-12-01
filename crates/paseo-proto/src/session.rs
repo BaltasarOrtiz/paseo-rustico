@@ -76,7 +76,8 @@ use crate::project::{
     ProjectListRequest, ProjectListResponse,
 };
 use crate::provider_subagents::{
-    ProviderSubagentListRequest, ProviderSubagentListResponse, ProviderSubagentUpdate,
+    ProviderSubagentListRequest, ProviderSubagentListResponse, ProviderSubagentTimelineRequest,
+    ProviderSubagentTimelineResponse, ProviderSubagentUpdate,
 };
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
@@ -138,6 +139,12 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::ProviderSubagentListRequest`].
     #[serde(rename = "agent.provider_subagents.list.response")]
     ProviderSubagentListResponse(ProviderSubagentListResponse),
+    /// Read one provider-owned child's own conversation.
+    #[serde(rename = "agent.provider_subagents.timeline.get.request")]
+    ProviderSubagentTimelineRequest(ProviderSubagentTimelineRequest),
+    /// The answer to [`KnownMessage::ProviderSubagentTimelineRequest`].
+    #[serde(rename = "agent.provider_subagents.timeline.get.response")]
+    ProviderSubagentTimelineResponse(Box<ProviderSubagentTimelineResponse>),
     /// A provider-owned child appeared, changed or disappeared.
     #[serde(rename = "agent.provider_subagents.update")]
     ProviderSubagentUpdate(Box<ProviderSubagentUpdate>),
@@ -602,6 +609,8 @@ impl KnownMessage {
         "project.list.response",
         "agent.provider_subagents.list.request",
         "agent.provider_subagents.list.response",
+        "agent.provider_subagents.timeline.get.request",
+        "agent.provider_subagents.timeline.get.response",
         "agent.provider_subagents.update",
         "ping",
         "pong",
@@ -955,6 +964,12 @@ impl SessionMessage {
                 }
                 KnownMessage::ProviderSubagentListResponse(_) => {
                     "agent.provider_subagents.list.response"
+                }
+                KnownMessage::ProviderSubagentTimelineRequest(_) => {
+                    "agent.provider_subagents.timeline.get.request"
+                }
+                KnownMessage::ProviderSubagentTimelineResponse(_) => {
+                    "agent.provider_subagents.timeline.get.response"
                 }
                 KnownMessage::ProviderSubagentUpdate(_) => "agent.provider_subagents.update",
                 KnownMessage::Ping(_) => "ping",

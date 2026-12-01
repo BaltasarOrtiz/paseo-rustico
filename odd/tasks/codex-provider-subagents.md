@@ -218,12 +218,12 @@ T5. Child timelines: `timeline.get` with the projected page and the `timeline` u
 
 T6. Codex routing into the store: the spawn upsert with `toolCallId`, the activity-driven description rewrite,
     the child item stream and nesting. S8, S11.
-    Route: inline. Status: pending.
+    Route: delegated. Status: done (`26639c1e3`).
     Files: `crates/paseo-daemon/src/codex/session.rs`, `crates/paseo-daemon/src/provider_subagents.rs`,
     `crates/paseo-daemon/tests/codex_runner.rs`, `crates/paseo-daemon/tests/fixtures/fake_codex.rs`.
 
 T7. Feature claims, docs, the probe, full verification and the closure record. S7.5, S11.6-S11.7, S12, S13.
-    Route: inline. Status: pending.
+    Route: delegated (probe) and inline (claims, docs). Status: in progress (`394f01209`).
     Files: `crates/paseo-daemon/src/state.rs`, `crates/paseo-daemon/tests/features.rs`,
     `guidelines/06-agents-providers-timeline.md`, `guidelines/33-client-parity-findings.md`,
     `odd/tasks/codex-provider-subagents.md`.
@@ -384,3 +384,23 @@ always serialized rather than omitted on an empty page (both shapes satisfy the 
 child mints its own epoch instead of sharing the daemon's, the page defaults live in the store rather
 than in @@ws@@, and the timeline tests seed a real @@DaemonState@@ and drive the real socket because the
 harness keeps its state private.
+
+L11 (T6 delivered by a bounded writer, commit @@26639c1e3@@): @@CodexSession@@ now owns a routing table from
+child thread id to the spawn card and its emitting child, filled from a @@spawnAgent@@
+@@collabAgentToolCall@@ and from a @@started@@ @@subAgentActivity@@; the child's own items append to its
+timeline through @@Event::Timeline@@, and every change goes to @@state.provider_subagents@@ and out on
+@@state.push_events@@. Nesting is implemented: a spawn emitted by a child sets @@parentSubagentId@@ to that
+thread, verified in both the live upsert and the @@list@@ answer. RED, observed: @@no upsert for child-1:
+[]@@ because the per-turn filter dropped every child-thread notification, which is the real defect the
+unit fixes. Removal is deliberately not implemented because Codex never emits one; the writer searched the
+whole upstream file and reported the absence rather than inventing a signal. Six divergences recorded, the
+two that matter being that child text is not streamed (only the completed row is appended, so the pane
+never shows duplicated text) and that a child @@turn/completed@@ settles the descriptor while a later
+reopen is not wired. Suite: lib 437, @@codex_runner@@ 20, @@provider_subagents@@ 4, @@terminals@@ 24,
+clippy 0, fmt clean.
+
+L12 (S7.5 closed, commit @@394f01209@@): the daemon claims @@providerSubagents@@,
+@@providerSubagentNesting@@ and @@projectedSubagentTimeline@@. Each is backed by the RPCs and data T4, T5
+and T6 delivered, and @@tests/features.rs@@ asserts all three, so the file's rule that a claim must name an
+answered RPC still holds. The claim is the promise this phase exists to keep: before it the whole
+subagent track stayed invisible to the client no matter what the daemon observed.

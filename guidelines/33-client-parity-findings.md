@@ -2865,3 +2865,62 @@ skipped, stdin is read only after the environment gate and never from a terminal
 the 500 ms budget, and four test gaps (budget, empty variable, no home, positive control) are covered.
 Two are recorded: re-serialization sorts the user's JSON keys, and the end-to-end proof is the probe
 rather than an in-repo test.
+
+### Codex provider subagents and images — what the daemon already knew
+
+**Commits** `3874a4ce3` .. `394f01209`, branch `rust-rewrite`, local only. Feature document:
+`odd/tasks/codex-provider-subagents.md`.
+
+The daemon used to drop three Codex thread items on the floor: `imageView`, `collabAgentToolCall` and
+`subAgentActivity`. All three are now rows, and Codex's own children finally reach the client's
+subagent track.
+
+- **Images are markdown, not a row kind.** `imageView` and `imageGeneration` become an
+  `assistant_message` whose text is `\n\n![Image](<source>)\n\n`, with the source turned into a
+  `file:` URI and percent-encoded exactly as `encodeURIComponent` does (`provider-image-output.ts:238-276`).
+  Windows drive paths, UNC shares and the extended-length prefix are all handled, and every backslash and
+  closing parenthesis is escaped. A base64 payload with no file becomes the provider's own sentence:
+  `Image output was omitted because it was not available as a file path or URL.`. Adjacent image rows
+  merge into one assistant entry, which is exactly why upstream wraps each in blank lines.
+- **Sub-agent cards are tool calls.** `collabAgentToolCall` and `subAgentActivity` become a
+  `tool_call` named `Sub-agent` with `detail.type: "sub_agent"`, carrying `subAgentType`,
+  `description`, `log` and `actions` (`tool-call-mapper.ts:1064-1134`). The status follows
+  upstream's vocabulary: `error`/`errored` fails a card only for `wait` and `closeAgent`,
+  `shutdown` is canceled, `notFound` is failed, and a spawn's child statuses decide the card.
+- **Children get a family of their own.** `agent.provider_subagents.list.request`,
+  `.timeline.get.request` and the `.update` stream carry descriptors
+  (`id`, `parentAgentId`, `parentSubagentId`, `provider`, `title`, `description`, `status`,
+  `createdAt`, `updatedAt`, `toolCallId`, `cwd`, `subtitle`), the child's projected timeline page,
+  and `upsert`/`timeline`/`remove` updates. The store lives in memory with sticky upserts: an omitted
+  field keeps its value, an explicit null clears it, a finished child never reverts to running, and
+  `createdAt` is the first upsert.
+- **The gate is a capability, the promise is a claim.** The update stream reaches only a socket whose
+  hello advertised `provider_subagents`; `features.providerSubagents`,
+  `providerSubagentNesting` and `projectedSubagentTimeline` are claimed because the RPCs behind them
+  are answered, which is the rule `tests/features.rs` enforces.
+
+Divergences, all deliberate:
+
+1. A base64 provider image is never materialized to a file: this daemon has no attachments store, so the
+   omitted sentence is what it emits.
+2. Child text is not streamed. A child's row is appended whole when its item completes, so the pane never
+   shows duplicated text.
+3. A child `turn/completed` settles the descriptor, and a settled card is never reopened by a later child
+   turn.
+4. Provider-subagent removal has no Codex signal, so nothing removes a descriptor; it goes away with the
+   session that owned it.
+5. The legacy mirrored `codex/event/item_completed` channel only establishes a child route and never
+   renders a row, matching `codex-app-server-agent.ts:2086-2088`.
+
+#### Probe evidence
+
+`parity-probe-codex-subagents.mjs` with `run-codex-subagents-probe.ps1` passed **9 of 9** on port
+6886 against the real daemon and a real `paseo.exe`: a capable socket sees the spawned `Sub-agent`
+cards, `child-1` upserts with its title, task, card id and completed status, `child-2` nests under it,
+the child's own spawn and message arrive as `timeline` updates, `list` answers both children oldest
+first, `timeline.get` answers a projected page with a non-empty epoch, a socket **without** the
+capability hears no provider update while still hearing the turn (positive control first), an
+`!image` turn becomes a `file://` markdown row, and cleanup leaves no daemon and no fake provider.
+`"run-p41-probe.ps1"` stayed **17 of 17**, `run-p42-probe.ps1` **14 of 14**, `run-p2-probe.ps1` **17 of
+17** and `run-hooks-probe.ps1` **10 of 10**. The full suite is **1161 passed / 0 failed** (1104 before),
+`cargo fmt --all --check` clean and `cargo clippy --workspace --all-targets` 0 warnings.

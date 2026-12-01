@@ -316,3 +316,24 @@ always goes through the binary.
 4. A permission decision must match an advertised option id **and** its behaviour.
 5. Provider options persisted per agent, resolved over provider defaults at every launch.
 6. Rewind capability is per provider and must be advertised before the UI offers it.
+
+## 10. Provider-owned children
+
+A provider can run children of its own without asking the daemon to create Paseo agents. Codex reports
+them as items on its child threads, and the daemon projects them onto a separate family instead of
+inventing agent rows:
+
+- `collabAgentToolCall` and `subAgentActivity` become ordinary `tool_call` rows named `Sub-agent`
+  with a `sub_agent` detail, so the parent's timeline shows the card
+  (`packages/server/src/server/agent/providers/codex/tool-call-mapper.ts:1064-1134`).
+- The child itself is a descriptor on `agent.provider_subagents.list.request`, with its own projected
+  timeline page on `agent.provider_subagents.timeline.get.request` and a live `update` stream
+  (`packages/protocol/src/messages.ts:5279-5425`).
+- The store is in memory and never persisted: descriptors fold partial upserts (an omitted field keeps
+  its value, an explicit null clears it), a finished child never reverts to running, and `createdAt` is
+  the first upsert's timestamp (`provider-subagents/store.ts:69-132`).
+- The update stream is opt-in. A socket that did not advertise `provider_subagents` in its hello never
+  receives it, and `server_info` claims `providerSubagents`, `providerSubagentNesting` and
+  `projectedSubagentTimeline` only because the RPCs behind them are answered.
+- Upstream never removes a Codex child, so nothing removes a descriptor either; it disappears with the
+  session that owned it. Child text is not streamed: the row is appended whole when the item completes.

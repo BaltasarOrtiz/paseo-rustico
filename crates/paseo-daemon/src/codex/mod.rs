@@ -7,6 +7,7 @@
 //! already serves.
 
 pub mod history;
+pub mod image_output;
 pub mod permissions;
 pub mod policy;
 pub mod rewind;

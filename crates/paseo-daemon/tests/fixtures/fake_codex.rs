@@ -138,6 +138,19 @@ fn history_items(thread_id: &str) -> Vec<Value> {
         }),
         json!({ "type": "agentMessage", "id": "msg-h1", "text": "first answer" }),
     ];
+    let all = if std::env::var("FAKE_CODEX_HISTORY_IMAGES").as_deref() == Ok("1") {
+        let mut with_images = all;
+        with_images
+            .push(json!({ "type": "ImageView", "id": "img-h1", "path": "/tmp/paseo image.png" }));
+        with_images.push(json!({
+            "type": "ImageGeneration",
+            "id": "img-h2",
+            "savedPath": "/tmp/generated.png"
+        }));
+        with_images
+    } else {
+        all
+    };
     if thread_id != "thread-2" {
         return all;
     }
@@ -289,6 +302,12 @@ fn handle_turn(lines: &mut impl Iterator<Item = String>, request: &Value) {
         notify(
             "thread/compacted",
             &json!({ "threadId": THREAD_ID, "turnId": TURN_ID }),
+        );
+        complete("completed");
+    } else if prompt.starts_with("!image") {
+        notify(
+            "item/completed",
+            &json!({ "item": { "type": "ImageView", "id": "img-1", "path": "/tmp/paseo image.png" } }),
         );
         complete("completed");
     } else if prompt.starts_with("!slow") {

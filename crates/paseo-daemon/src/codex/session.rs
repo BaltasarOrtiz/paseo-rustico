@@ -1068,7 +1068,9 @@ fn emit_notification(
                     let turn_id = params.get("turnId").and_then(Value::as_str);
                     emit(state, agent_id, compaction_row(turn_id));
                 }
-            } else if let Some(item) = tool_item(params, false, buffers) {
+            } else if let Some(item) =
+                tool_item(params, false, buffers).or_else(|| image_item(params))
+            {
                 emit(state, agent_id, item);
             }
         }
@@ -1102,6 +1104,13 @@ fn emit_notification(
         }
         _ => {}
     }
+}
+
+/// The image row an item carries, when it is an image at all
+/// (`codex-app-server-agent.ts:2191-2196` renders images only once the item completes).
+fn image_item(params: &Value) -> Option<TimelineItem> {
+    let item = params.get("item").map(super::history::normalized)?;
+    super::image_output::row(&item)
 }
 
 /// Which channel reported a compaction.

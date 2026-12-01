@@ -386,6 +386,7 @@ pub fn item_to_timeline(item: &Value) -> Option<TimelineItem> {
         "reasoning" => reasoning(&item),
         "plan" => plan_tool(&item),
         "contextCompaction" => Some(session::compaction_row(None)),
+        "imageView" | "imageGeneration" => super::image_output::row(&item),
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => tool(&item),
         _ => None,
     }
@@ -409,6 +410,8 @@ pub(crate) fn normalized(item: &Value) -> Value {
         "CollabAgentToolCall" => "collabAgentToolCall",
         "SubAgentActivity" => "subAgentActivity",
         "ContextCompaction" => "contextCompaction",
+        "ImageView" => "imageView",
+        "ImageGeneration" => "imageGeneration",
         other => other,
     };
     if mapped == raw {
@@ -741,12 +744,18 @@ mod tests {
 
     #[test]
     fn unknown_and_unserved_items_are_dropped() {
-        assert_eq!(item_to_timeline(&json!({ "type": "imageView" })), None);
         assert_eq!(
             item_to_timeline(&json!({ "type": "collabAgentToolCall" })),
             None
         );
         assert_eq!(item_to_timeline(&json!({ "type": "mystery" })), None);
+        assert_eq!(
+            item_to_timeline(&json!({ "type": "imageView", "path": "/tmp/a.png" })),
+            Some(TimelineItem::AssistantMessage {
+                text: "\n\n![Image](file:///tmp/a.png)\n\n".to_string(),
+                message_id: None,
+            })
+        );
         assert_eq!(
             assistant_text(&json!({ "type": "agentMessage", "text": "x" })),
             Some("x".to_string())

@@ -69,8 +69,18 @@ async fn start(config: DaemonConfig) -> Fixture {
 async fn start_with_history(config: DaemonConfig, history: Option<&str>) -> Fixture {
     let serialized = CAPTURE.lock().await;
     match history {
-        Some(mode) => std::env::set_var("FAKE_CODEX_HISTORY_MODE", mode),
-        None => std::env::remove_var("FAKE_CODEX_HISTORY_MODE"),
+        Some("images") => {
+            std::env::set_var("FAKE_CODEX_HISTORY_IMAGES", "1");
+            std::env::remove_var("FAKE_CODEX_HISTORY_MODE");
+        }
+        Some(mode) => {
+            std::env::set_var("FAKE_CODEX_HISTORY_MODE", mode);
+            std::env::remove_var("FAKE_CODEX_HISTORY_IMAGES");
+        }
+        None => {
+            std::env::remove_var("FAKE_CODEX_HISTORY_MODE");
+            std::env::remove_var("FAKE_CODEX_HISTORY_IMAGES");
+        }
     }
     std::env::remove_var("FAKE_CODEX_EMPTY_FORK");
     std::env::remove_var("FAKE_CODEX_HOLD_HISTORY");
@@ -930,4 +940,48 @@ fn wait_for_hold(gate: &std::path::Path) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[tokio::test]
+async fn an_image_item_completes_into_a_markdown_row() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "!image").await;
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+
+    let image = events
+        .iter()
+        .find(|event| event["type"] == "timeline" && event["item"]["type"] == "assistant_message")
+        .unwrap_or_else(|| panic!("no image row arrived: {events:?}"));
+    assert_eq!(
+        image["item"]["text"], "\n\n![Image](file:///tmp/paseo%20image.png)\n\n",
+        "events = {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_codex_thread_history_serves_image_rows() {
+    let fixture = start_with_history(DaemonConfig::default(), Some("images")).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "a prompt").await;
+    collect_until_settled(&mut ws, &agent_id).await;
+
+    let payload = fetch_timeline(&mut ws, &agent_id).await;
+    // Both rows are standalone markdown paragraphs, and adjacent ones merge into one text
+    // (`provider-image-output.ts:282-285`), so the page is asserted by content, not by row count.
+    let text = payload["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["item"]["text"].as_str())
+        .collect::<String>();
+    assert!(
+        text.contains("\n\n![Image](file:///tmp/paseo%20image.png)\n\n")
+            && text.contains("\n\n![Image](file:///tmp/generated.png)\n\n"),
+        "payload = {payload}"
+    );
 }

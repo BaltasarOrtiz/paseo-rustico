@@ -231,6 +231,8 @@ pub struct DaemonState {
     pub password: Option<String>,
     /// Unspent download tokens. A token is the only credential the download route takes.
     pub downloads: crate::transfer::DownloadTokens,
+    /// The provider-owned children this daemon has observed, in memory only.
+    pub provider_subagents: crate::provider_subagents::ProviderSubagents,
     /// The capability token `/mcp/agents` accepts for this run. It reaches nothing but the
     /// per-turn injected MCP config file, so it is private: no projection, log line or debug dump
     /// may ever carry it. Read it with [`Self::mcp_token`].
@@ -330,6 +332,7 @@ impl DaemonState {
             terminals: crate::terminal::TerminalManager::at(terminal_scripts),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
+            provider_subagents: crate::provider_subagents::ProviderSubagents::default(),
             mcp_token: uuid::Uuid::new_v4().to_string(),
         })
     }

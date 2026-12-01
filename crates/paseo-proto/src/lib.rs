@@ -33,6 +33,7 @@ pub mod limits;
 pub mod page;
 pub mod permissions;
 pub mod project;
+pub mod provider_subagents;
 pub mod providers;
 pub mod rpc;
 pub mod session;

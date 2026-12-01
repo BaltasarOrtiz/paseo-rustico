@@ -78,6 +78,9 @@ const STREAM_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The capability a client advertises when it understands `notification` timeline rows.
 const TIMELINE_NOTIFICATIONS: &str = "timeline_notifications";
+
+/// The capability a client advertises when it understands the provider-subagent stream.
+const PROVIDER_SUBAGENTS: &str = "provider_subagents";
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -169,6 +172,12 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         .capabilities
         .as_ref()
         .is_some_and(|capabilities| capabilities.is_enabled(TIMELINE_NOTIFICATIONS));
+    // The provider-subagent family reaches only a client that says it understands it
+    // (`client-capabilities.ts:27-29`, `session.ts:2200-2230`).
+    let provider_subagents = hello
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.is_enabled(PROVIDER_SUBAGENTS));
     // A client that decodes begin/data/end gets a chunked replay; an older one gets one Restore frame
     // (`terminal-restore.ts:24-34`).
     let chunked_replay = hello
@@ -178,6 +187,7 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
     let subscriptions = SocketState {
         owned,
         notifications,
+        provider_subagents,
         chunked_replay,
         socket_key: format!("socket:{}", uuid::Uuid::new_v4()),
         ..SocketState::default()
@@ -916,6 +926,16 @@ async fn serve_messages(
 /// Who hears a broadcast. A legacy socket hears it as sent; an owned one only through a subscription that
 /// named it, tagged with that subscription's id.
 fn pushed_to(subscriptions: &SocketState, message: SessionMessage) -> Vec<SessionMessage> {
+    // The provider-subagent family is opt-in: a client that did not advertise it would read the
+    // update as an unknown message (`session.ts:2200-2230`).
+    if !subscriptions.provider_subagents
+        && matches!(
+            &message,
+            SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(_))
+        )
+    {
+        return Vec::new();
+    }
     if !subscriptions.owned {
         return vec![message];
     }
@@ -952,6 +972,9 @@ fn tagged(message: &SessionMessage, id: &str) -> SessionMessage {
         }
         SessionMessage::Known(KnownMessage::AgentPermissionRequest(found)) => {
             found.payload.subscription_id = id;
+        }
+        SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(update)) => {
+            update.payload.set_subscription(id);
         }
         SessionMessage::Known(KnownMessage::AgentPermissionResolved(found)) => {
             found.payload.subscription_id = id;
@@ -1026,12 +1049,18 @@ fn terminal_subscription_key(cwd: Option<&str>, workspace_id: Option<&str>) -> S
 }
 
 /// What one socket asked to be pushed.
+///
+/// The flags are client capabilities the hello advertised, each independently negotiated, so a state
+/// enum would have to enumerate their combinations.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct SocketState {
     /// Whether the client's hello asked for owned subscriptions, for the life of the socket.
     owned: bool,
     /// Whether the client accepts `notification` timeline rows (`timeline_notifications`).
     notifications: bool,
+    /// Whether the client accepts the provider-subagent stream (`provider_subagents`).
+    provider_subagents: bool,
     /// Set by subscribing `fetch_agents_request`s: the latest one on a legacy socket, all of them on an
     /// owned one, where each holds its own scope.
     directories: Vec<AgentSubscription>,
@@ -1497,6 +1526,26 @@ async fn handle_text(
     }
 }
 
+/// The provider-owned children of one agent, oldest first.
+fn provider_subagent_list(
+    state: &DaemonState,
+    request: &paseo_proto::provider_subagents::ProviderSubagentListRequest,
+) -> SessionMessage {
+    use paseo_proto::provider_subagents::{
+        ProviderSubagentListPayload, ProviderSubagentListResponse,
+    };
+    SessionMessage::Known(KnownMessage::ProviderSubagentListResponse(
+        ProviderSubagentListResponse {
+            payload: ProviderSubagentListPayload {
+                request_id: request.request_id.clone(),
+                parent_agent_id: request.parent_agent_id.clone(),
+                subagents: state.provider_subagents.list(&request.parent_agent_id),
+                error: None,
+            },
+        },
+    ))
+}
+
 /// The registered projects, archived ones left out as upstream does though the registry keeps them.
 async fn project_list_response(
     state: &DaemonState,
@@ -1617,6 +1666,9 @@ async fn dispatch(
     match message {
         SessionMessage::Known(KnownMessage::ProjectListRequest(request)) => {
             Some(project_list_response(state, request).await)
+        }
+        SessionMessage::Known(KnownMessage::ProviderSubagentListRequest(request)) => {
+            Some(provider_subagent_list(state, request))
         }
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
             Some(agents_response(state, request, subscription_id, subscriptions.owned).await)
@@ -3322,6 +3374,43 @@ mod tests {
             "exactly one announcement reaches a socket"
         );
         cleanup(&dir);
+    }
+
+    #[test]
+    fn the_provider_subagent_stream_reaches_only_a_capable_socket() {
+        let update = || {
+            SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(
+                serde_json::from_value(json!({
+                    "payload": {
+                        "kind": "remove",
+                        "parentAgentId": "agt_1",
+                        "subagentId": "child-1"
+                    }
+                }))
+                .expect("an update"),
+            ))
+        };
+
+        let mut capable = SocketState {
+            owned: true,
+            provider_subagents: true,
+            ..SocketState::default()
+        };
+        capable.event_subscriptions.insert(
+            "owned:1".to_string(),
+            std::iter::once("agent.provider_subagents.update".to_string()).collect(),
+        );
+        let delivered = pushed_to(&capable, update());
+        assert_eq!(delivered.len(), 1, "a subscribed capable socket hears it");
+        let value = serde_json::to_value(&delivered[0]).expect("a serializable event");
+        assert_eq!(value["payload"]["subscriptionId"], json!("owned:1"));
+        assert_eq!(value["payload"]["subagentId"], json!("child-1"));
+
+        let unsupported = SocketState::default();
+        assert!(
+            pushed_to(&unsupported, update()).is_empty(),
+            "a client that did not advertise the capability hears nothing"
+        );
     }
 
     #[test]

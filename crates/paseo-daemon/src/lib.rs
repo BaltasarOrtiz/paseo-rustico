@@ -31,6 +31,7 @@ pub mod modern_diff;
 pub mod patch;
 pub mod permissions;
 pub mod project_icon;
+pub mod provider_subagents;
 pub mod providers;
 pub mod records;
 pub mod removal;

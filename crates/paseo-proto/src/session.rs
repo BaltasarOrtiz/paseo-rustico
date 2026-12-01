@@ -75,6 +75,9 @@ use crate::project::{
     ProjectIconGetRequest, ProjectIconGetResponse, ProjectIconSetRequest, ProjectIconSetResponse,
     ProjectListRequest, ProjectListResponse,
 };
+use crate::provider_subagents::{
+    ProviderSubagentListRequest, ProviderSubagentListResponse, ProviderSubagentUpdate,
+};
 use crate::providers::{GetProvidersSnapshotRequest, GetProvidersSnapshotResponse};
 use crate::rpc::RpcErrorEnvelope;
 use crate::status::{ServerInfo, StatusMessage, StatusPayload};
@@ -129,6 +132,15 @@ pub enum KnownMessage {
     /// The answer to [`KnownMessage::ProjectListRequest`].
     #[serde(rename = "project.list.response")]
     ProjectListResponse(ProjectListResponse),
+    /// List a provider's own children of one agent.
+    #[serde(rename = "agent.provider_subagents.list.request")]
+    ProviderSubagentListRequest(ProviderSubagentListRequest),
+    /// The answer to [`KnownMessage::ProviderSubagentListRequest`].
+    #[serde(rename = "agent.provider_subagents.list.response")]
+    ProviderSubagentListResponse(ProviderSubagentListResponse),
+    /// A provider-owned child appeared, changed or disappeared.
+    #[serde(rename = "agent.provider_subagents.update")]
+    ProviderSubagentUpdate(Box<ProviderSubagentUpdate>),
     /// A session-level latency probe.
     #[serde(rename = "ping")]
     Ping(PingMessage),
@@ -588,6 +600,9 @@ impl KnownMessage {
         "rpc_error",
         "project.list.request",
         "project.list.response",
+        "agent.provider_subagents.list.request",
+        "agent.provider_subagents.list.response",
+        "agent.provider_subagents.update",
         "ping",
         "pong",
         "fetch_agents_request",
@@ -926,6 +941,8 @@ impl SessionMessage {
 
     /// The `type` discriminator, whatever the message is.
     #[must_use]
+    // One line per modeled type; the catalog is long by nature.
+    #[allow(clippy::too_many_lines)]
     pub fn message_type(&self) -> &str {
         match self {
             Self::Known(known) => match known {
@@ -933,6 +950,13 @@ impl SessionMessage {
                 KnownMessage::RpcError(_) => "rpc_error",
                 KnownMessage::ProjectListRequest(_) => "project.list.request",
                 KnownMessage::ProjectListResponse(_) => "project.list.response",
+                KnownMessage::ProviderSubagentListRequest(_) => {
+                    "agent.provider_subagents.list.request"
+                }
+                KnownMessage::ProviderSubagentListResponse(_) => {
+                    "agent.provider_subagents.list.response"
+                }
+                KnownMessage::ProviderSubagentUpdate(_) => "agent.provider_subagents.update",
                 KnownMessage::Ping(_) => "ping",
                 KnownMessage::Pong(_) => "pong",
                 KnownMessage::FetchAgentsRequest(_) => "fetch_agents_request",

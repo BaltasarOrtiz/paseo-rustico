@@ -222,6 +222,16 @@ struct Children {
     routes: HashMap<String, ChildRoute>,
 }
 
+/// What routing one item did.
+#[derive(Default)]
+struct Routed {
+    /// The children whose card the item changed.
+    changed: Vec<String>,
+    /// Whether the item was folded into an existing card instead of producing one of its own
+    /// (`codex-app-server-agent.ts:6548-6589`).
+    consumed: bool,
+}
+
 /// What a turn accumulates while it runs.
 #[derive(Default)]
 struct Buffers {
@@ -1085,8 +1095,11 @@ fn emit_notification(
             {
                 buffers.forget_output(item);
             }
-            register_root_item(state, agent_id, children, params);
-            if let Some(item) = tool_item(params, true, buffers).or_else(|| subagent_item(params)) {
+            if let Some(updated) = register_root_item(state, agent_id, children, params) {
+                emit(state, agent_id, updated);
+            } else if let Some(item) =
+                tool_item(params, true, buffers).or_else(|| subagent_item(params))
+            {
                 emit(state, agent_id, item);
             }
         }
@@ -1104,14 +1117,13 @@ fn emit_notification(
                     let turn_id = params.get("turnId").and_then(Value::as_str);
                     emit(state, agent_id, compaction_row(turn_id));
                 }
-            } else {
-                register_root_item(state, agent_id, children, params);
-                if let Some(item) = tool_item(params, false, buffers)
-                    .or_else(|| subagent_item(params))
-                    .or_else(|| image_item(params))
-                {
-                    emit(state, agent_id, item);
-                }
+            } else if let Some(updated) = register_root_item(state, agent_id, children, params) {
+                emit(state, agent_id, updated);
+            } else if let Some(item) = tool_item(params, false, buffers)
+                .or_else(|| subagent_item(params))
+                .or_else(|| image_item(params))
+            {
+                emit(state, agent_id, item);
             }
         }
         "item/commandExecution/outputDelta" => {
@@ -1142,11 +1154,12 @@ fn emit_notification(
                 );
             }
         }
-        "codex/event/item_completed" => {
+        "codex/event/item_completed" | "codex/event/item_started" => {
             // The legacy mirrored channel never renders an ordinary row; it is accepted only to
             // establish a child route, so a legacy-only announcement still reaches the store
-            // (`codex-app-server-agent.ts:2086-2088,7458-7464`).
-            register_root_item(state, agent_id, children, params);
+            // (`codex-app-server-agent.ts:2086-2088,7458-7464`). Its item travels inside
+            // `msg.item`, not at the top level.
+            let _ = register_root_item(state, agent_id, children, params);
         }
         _ => {}
     }
@@ -1170,32 +1183,55 @@ fn image_item(params: &Value) -> Option<TimelineItem> {
 /// (`codex-app-server-agent.ts:6734`).
 const CODEX_SUBAGENT: &str = "Codex subagent";
 
-/// Registers the children a root item announces, and the card an activity reports.
+/// The item a notification carries.
+///
+/// The canonical channels put it at `item`; the legacy mirrored `codex/event` channel wraps it as
+/// `msg.item` (`codex-app-server-agent.ts:3198-3238`).
+fn notification_item(params: &Value) -> Option<Value> {
+    let item = params
+        .get("msg")
+        .and_then(|msg| msg.get("item"))
+        .or_else(|| params.get("item"))?;
+    Some(super::history::normalized(item))
+}
+
+/// Registers the children a root item announces.
+///
+/// Returns the card to re-send when the item was consumed by one that already exists; a caller
+/// that gets `None` renders the item itself (`codex-app-server-agent.ts:6548-6589`).
 fn register_root_item(
     state: &DaemonState,
     agent_id: &str,
     children: &mut Children,
     params: &Value,
-) {
-    let Some(item) = params.get("item").map(super::history::normalized) else {
-        return;
-    };
-    register_item(state, agent_id, children, &item, None);
+) -> Option<TimelineItem> {
+    let item = notification_item(params)?;
+    register_item(state, agent_id, children, &item, None)
 }
 
 /// Folds one item into the routing table, then upserts every child whose card it changed.
+///
+/// An item the routing already knew is consumed: it renders no card of its own, and the card it
+/// changed is returned so the client replaces that row instead of gaining another
+/// (`codex-app-server-agent.ts:6548-6618`).
 fn register_item(
     state: &DaemonState,
     agent_id: &str,
     children: &mut Children,
     item: &Value,
     emitting_child: Option<&str>,
-) {
-    for id in route_item(children, item, emitting_child) {
-        if let Some(route) = children.routes.get(&id) {
-            upsert_child(state, agent_id, &id, route);
+) -> Option<TimelineItem> {
+    let routed = route_item(children, item, emitting_child);
+    let mut updated = None;
+    for id in &routed.changed {
+        if let Some(route) = children.routes.get(id) {
+            upsert_child(state, agent_id, id, route);
+            if routed.consumed {
+                updated = Some(TimelineItem::ToolCall(route.card.clone()));
+            }
         }
     }
+    updated
 }
 
 /// The children one spawn or activity item names, in the order it names them.
@@ -1203,20 +1239,23 @@ fn register_item(
 /// A spawn registers `receiverThreadIds`; only a `started` activity registers, because it is the
 /// one signal that names a child when no spawn was observed
 /// (`codex-app-server-agent.ts:2126-2145,6470-6535`).
-fn route_item(children: &mut Children, item: &Value, emitting_child: Option<&str>) -> Vec<String> {
+fn route_item(children: &mut Children, item: &Value, emitting_child: Option<&str>) -> Routed {
     let Some(card) = card_of(item) else {
-        return Vec::new();
+        return Routed::default();
     };
     let spawn = item.get("type").and_then(Value::as_str) == Some("collabAgentToolCall")
         && item.get("tool").and_then(Value::as_str) == Some("spawnAgent");
     if spawn {
         let ids = string_list(item.get("receiverThreadIds"));
-        return route_spawn(children, &card, &ids, emitting_child);
+        return Routed {
+            changed: route_spawn(children, &card, &ids, emitting_child),
+            consumed: false,
+        };
     }
     if item.get("type").and_then(Value::as_str) == Some("subAgentActivity") {
         return route_activity(children, &card, item, emitting_child);
     }
-    Vec::new()
+    Routed::default()
 }
 
 /// The card one item renders as, when it renders one.
@@ -1269,14 +1308,17 @@ fn route_spawn(
 }
 
 /// Mutates the card of one child an activity reports, or creates it from a `started` activity.
+///
+/// An activity a spawn already announced is consumed: it folds into that card and renders no row
+/// of its own (`codex-app-server-agent.ts:6548-6589`).
 fn route_activity(
     children: &mut Children,
     card: &ToolCall,
     item: &Value,
     emitting_child: Option<&str>,
-) -> Vec<String> {
+) -> Routed {
     let Some(id) = item.get("agentThreadId").and_then(Value::as_str) else {
-        return Vec::new();
+        return Routed::default();
     };
     let kind = item
         .get("kind")
@@ -1286,15 +1328,21 @@ fn route_activity(
         Some(route) => {
             // An activity names its child after its path and settles the card; it never rewrites
             // the task its spawn carried (`codex-app-server-agent.ts:6576-6590`).
-            if let Some(title) = sub_agent_type(&card.detail) {
-                route.card.detail["subAgentType"] = json!(title);
+            if let (Some(detail), Some(title)) = (
+                route.card.detail.as_object_mut(),
+                sub_agent_type(&card.detail),
+            ) {
+                detail.insert("subAgentType".to_string(), json!(title));
             }
             if kind == "interrupted" {
                 route.card.status = ToolCallStatus::Canceled;
             } else if !is_terminal(route.card.status) {
                 route.card.status = ToolCallStatus::Running;
             }
-            vec![id.to_string()]
+            Routed {
+                changed: vec![id.to_string()],
+                consumed: true,
+            }
         }
         None if kind == "started" => {
             children.routes.insert(
@@ -1304,9 +1352,12 @@ fn route_activity(
                     parent_subagent_id: emitting_child.map(str::to_string),
                 },
             );
-            vec![id.to_string()]
+            Routed {
+                changed: vec![id.to_string()],
+                consumed: false,
+            }
         }
-        None => Vec::new(),
+        None => Routed::default(),
     }
 }
 
@@ -1355,6 +1406,22 @@ fn upsert_of(id: &str, route: &ChildRoute) -> SubagentUpsert {
         parent_subagent_id: Some(route.parent_subagent_id.clone()),
         ..SubagentUpsert::default()
     }
+}
+
+/// The descriptor a history load rebuilds for one child its thread already announced
+/// (`codex-app-server-agent.ts:4496-4570`).
+pub(super) fn history_upsert(
+    id: &str,
+    card: &ToolCall,
+    parent_subagent_id: Option<String>,
+) -> SubagentUpsert {
+    upsert_of(
+        id,
+        &ChildRoute {
+            card: card.clone(),
+            parent_subagent_id,
+        },
+    )
 }
 
 /// The provider status a card's status maps onto (`codex-app-server-agent.ts:6719-6727`).
@@ -1433,7 +1500,7 @@ fn route_child_item(
         return;
     };
     // A spawn emitted by a child nests the new children under it.
-    register_item(state, agent_id, children, &item, Some(thread_id));
+    let _ = register_item(state, agent_id, children, &item, Some(thread_id));
     // Every child item also re-announces its descriptor
     // (`codex-app-server-agent.ts:6806-6819`).
     if let Some(route) = children.routes.get(thread_id) {
@@ -1949,30 +2016,64 @@ mod tests {
         let mut events = state.agent_events.subscribe();
         let mut children = Children::default();
         let mut buffers = Buffers::default();
+        // The real shape: the mirrored channel wraps its item inside `msg`
+        // (`codex-app-server-agent.ts:3198-3238`).
         let note = CodexNotification {
             method: "codex/event/item_completed".to_string(),
             params: json!({
                 "threadId": "thread-1",
-                "item": {
-                    "type": "subAgentActivity",
-                    "id": "act-1",
-                    "kind": "started",
-                    "agentThreadId": "child-1",
-                    "agentPath": "/root/research"
+                "msg": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "subAgentActivity",
+                        "id": "act-1",
+                        "kind": "started",
+                        "agentThreadId": "child-1",
+                        "agentPath": "/root/research"
+                    }
                 }
             }),
         };
 
         emit_notification(&state, "agt_codex", &note, &mut buffers, &mut children);
 
+        // The route is the positive control: a legacy-only announcement still reaches the store.
         assert!(children.routes.contains_key("child-1"));
-        let children = state.provider_subagents.list("agt_codex");
-        assert_eq!(children.len(), 1, "children = {children:?}");
-        assert_eq!(children[0].tool_call_id.as_deref(), Some("act-1"));
+        let listed = state.provider_subagents.list("agt_codex");
+        assert_eq!(listed.len(), 1, "children = {listed:?}");
+        assert_eq!(listed[0].tool_call_id.as_deref(), Some("act-1"));
+        assert_eq!(listed[0].title.as_deref(), Some("Research"));
         assert!(
             events.try_recv().is_err(),
             "the mirrored channel must not render an ordinary row"
         );
+
+        // The same activity on the canonical channel does render one, so the silence above is the
+        // channel's and not the activity's.
+        let canonical = CodexNotification {
+            method: "item/completed".to_string(),
+            params: json!({
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "act-2",
+                    "kind": "started",
+                    "agentThreadId": "child-2",
+                    "agentPath": "/root/review"
+                }
+            }),
+        };
+        emit_notification(&state, "agt_codex", &canonical, &mut buffers, &mut children);
+        match events.try_recv() {
+            Ok(AgentNotice {
+                event:
+                    AgentStreamEvent::Timeline {
+                        item: TimelineItem::ToolCall(card),
+                        ..
+                    },
+                ..
+            }) => assert_eq!(card.call_id, "act-2"),
+            other => panic!("expected one sub-agent row, got {other:?}"),
+        }
     }
 
     #[test]

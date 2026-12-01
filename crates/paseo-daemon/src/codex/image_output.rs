@@ -68,8 +68,11 @@ fn generation_row(item: &Value) -> Option<TimelineItem> {
 /// (`codex-app-server-agent.ts:2156-2161`, `tool-call-mapper.ts:1186-1219`).
 fn failed_generation(item: &Value) -> Option<TimelineItem> {
     let call_id = source_of(item, &["id"])?;
-    let input = source_of(item, &["revisedPrompt", "revised_prompt"])
-        .map_or_else(|| json!({}), |prompt| json!({ "prompt": prompt }));
+    // The prompt key is always written, even when the provider named none
+    // (`codex-app-server-agent.ts:2162-2166`).
+    let input = json!({
+        "prompt": source_of(item, &["revisedPrompt", "revised_prompt"]),
+    });
     Some(TimelineItem::ToolCall(ToolCall {
         call_id,
         name: GENERATION_TOOL.to_string(),
@@ -148,10 +151,19 @@ fn is_data_image(source: &str) -> bool {
 
 /// Whether this string is a base64 payload rather than a URL
 /// (`codex-app-server-agent.ts:2141-2147`).
+///
+/// The length is measured before the padding comes off: upstream tests its whole trimmed string
+/// against `^[A-Za-z0-9+/]+={0,2}$` and checks `length > 64` on that same string.
 fn looks_like_base64(value: &str) -> bool {
-    let trimmed = value.trim_end_matches('=');
+    let trimmed = value.trim();
+    let body = trimmed
+        .strip_suffix("==")
+        .or_else(|| trimmed.strip_suffix('='))
+        .unwrap_or(trimmed);
     trimmed.len() > 64
-        && trimmed
+        && !body.is_empty()
+        && !body.contains('=')
+        && body
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
 }
@@ -349,6 +361,37 @@ mod tests {
                 error: Some(json!({ "message": GENERATION_FAILED })),
             })
         );
+    }
+
+    #[test]
+    fn a_failed_generation_without_a_prompt_still_carries_the_key() {
+        let row = row(&json!({
+            "type": "imageGeneration",
+            "status": "failed",
+            "id": "ig-2"
+        }))
+        .expect("a failed generation is a row");
+        let TimelineItem::ToolCall(call) = row else {
+            panic!("a failed generation is a tool call");
+        };
+        // Upstream writes the prompt field even when the provider named none
+        // (`codex-app-server-agent.ts:2162-2166`).
+        assert_eq!(
+            call.detail,
+            json!({ "type": "unknown", "input": { "prompt": null }, "output": null })
+        );
+    }
+
+    #[test]
+    fn base64_length_counts_the_padding_before_it_is_stripped() {
+        let padded = format!("{}==", "A".repeat(64));
+        assert!(
+            looks_like_base64(&padded),
+            "a payload longer than 64 bytes with padding is still data"
+        );
+        assert!(!looks_like_base64(&"A".repeat(64)));
+        assert!(looks_like_base64(&"A".repeat(65)));
+        assert!(!looks_like_base64("https://x.test/a.png"));
     }
 
     #[test]

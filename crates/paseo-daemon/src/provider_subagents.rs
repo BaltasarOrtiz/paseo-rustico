@@ -7,6 +7,7 @@
 //! persisted; the provider rebuilds them.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use paseo_proto::provider_subagents::{
@@ -103,6 +104,10 @@ impl ChildTimeline {
 pub struct ProviderSubagents {
     inner: Mutex<HashMap<String, ProviderSubagentDescriptor>>,
     timelines: Mutex<HashMap<String, ChildTimeline>>,
+    /// The order each child was first seen in, so a same-second `createdAt` keeps spawn order.
+    order: Mutex<HashMap<String, u64>>,
+    /// The next value `order` hands out.
+    next_order: AtomicU64,
 }
 
 impl ProviderSubagents {
@@ -115,16 +120,22 @@ impl ProviderSubagents {
     ) -> Option<ProviderSubagentUpdatePayload> {
         match event {
             Event::Remove { id } => {
+                let stored = key(parent_agent_id, &id);
                 let removed = self
                     .inner
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key(parent_agent_id, &id));
-                // The conversation goes with the descriptor (`store.ts:85-90`).
+                    .remove(&stored);
+                // The conversation and the creation order go with the descriptor
+                // (`store.ts:85-90`).
                 self.timelines
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key(parent_agent_id, &id));
+                    .remove(&stored);
+                self.order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&stored);
                 removed?;
                 Some(ProviderSubagentUpdatePayload::Remove {
                     subscription_id: None,
@@ -133,13 +144,15 @@ impl ProviderSubagents {
                 })
             }
             Event::Upsert(upsert) => {
+                let stored = key(parent_agent_id, &upsert.id);
                 let descriptor = {
                     let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     let descriptor = fold(&inner, parent_agent_id, provider, upsert);
-                    inner.insert(key(parent_agent_id, &descriptor.id), descriptor.clone());
+                    inner.insert(stored.clone(), descriptor.clone());
                     descriptor
                 };
-                self.ensure_timeline(&key(parent_agent_id, &descriptor.id), provider);
+                self.remember_order(&stored);
+                self.ensure_timeline(&stored, provider);
                 Some(ProviderSubagentUpdatePayload::Upsert {
                     subscription_id: None,
                     subagent: Box::new(descriptor),
@@ -180,6 +193,15 @@ impl ProviderSubagents {
                 })
             }
         }
+    }
+
+    /// Remembers the position a child was first seen at, so two children created in the same
+    /// second still list in spawn order.
+    fn remember_order(&self, key: &str) {
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        order
+            .entry(key.to_string())
+            .or_insert_with(|| self.next_order.fetch_add(1, Ordering::Relaxed));
     }
 
     /// Gives one child a conversation of its own, the way upstream initializes it on the first
@@ -303,9 +325,13 @@ impl ProviderSubagents {
     }
 
     /// The children of one agent, oldest first.
+    ///
+    /// `createdAt` is a whole second, so two children created together fall back to the order
+    /// they were first seen in and only then to their ids.
     #[must_use]
     pub fn list(&self, parent_agent_id: &str) -> Vec<ProviderSubagentDescriptor> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         let mut rows: Vec<ProviderSubagentDescriptor> = inner
             .values()
             .filter(|row| row.parent_agent_id == parent_agent_id)
@@ -314,6 +340,13 @@ impl ProviderSubagents {
         rows.sort_by(|left, right| {
             left.created_at
                 .cmp(&right.created_at)
+                .then_with(|| {
+                    seen_at(&order, parent_agent_id, &left.id).cmp(&seen_at(
+                        &order,
+                        parent_agent_id,
+                        &right.id,
+                    ))
+                })
                 .then_with(|| left.id.cmp(&right.id))
         });
         rows
@@ -417,6 +450,14 @@ fn row(entry: TimelineEntry) -> ProviderSubagentTimelineRow {
 /// The stored key of one child.
 fn key(parent_agent_id: &str, id: &str) -> String {
     format!("{parent_agent_id}\u{0}{id}")
+}
+
+/// The position one child was first seen at, for a child the order map somehow misses.
+fn seen_at(order: &HashMap<String, u64>, parent_agent_id: &str, id: &str) -> u64 {
+    order
+        .get(&key(parent_agent_id, id))
+        .copied()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -540,6 +581,24 @@ mod tests {
         store.apply("agt_2", "codex", Event::Upsert(upsert("other")));
         let ids: Vec<String> = store.list("agt_1").into_iter().map(|row| row.id).collect();
         assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn a_same_second_upsert_keeps_the_order_it_was_first_seen_in() {
+        let store = ProviderSubagents::default();
+        // Both carry the same rounded timestamp, so only the spawn order can break the tie.
+        for id in ["child-z", "child-a"] {
+            store.apply(
+                "agt_1",
+                "codex",
+                Event::Upsert(Upsert {
+                    timestamp: Some("2026-01-02T03:04:05Z".into()),
+                    ..upsert(id)
+                }),
+            );
+        }
+        let ids: Vec<String> = store.list("agt_1").into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec!["child-z".to_string(), "child-a".to_string()]);
     }
 
     #[test]

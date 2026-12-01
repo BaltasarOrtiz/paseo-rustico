@@ -81,6 +81,14 @@ const TIMELINE_NOTIFICATIONS: &str = "timeline_notifications";
 
 /// The capability a client advertises when it understands the provider-subagent stream.
 const PROVIDER_SUBAGENTS: &str = "provider_subagents";
+
+/// The capability a client advertises when it understands the projected child timeline
+/// (`client-capabilities.ts:32-33`).
+const PROJECTED_SUBAGENT_TIMELINE: &str = "projected_subagent_timeline";
+
+/// What an older client is told instead of a child's conversation
+/// (`session.ts:9135-9160`).
+const UPGRADE_TEXT: &str = "Please upgrade the Paseo app to view this subagent conversation.";
 use paseo_proto::workspaces::{
     FetchWorkspacesRequest, FetchWorkspacesResponse, WorkspaceDescriptor,
 };
@@ -178,6 +186,12 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         .capabilities
         .as_ref()
         .is_some_and(|capabilities| capabilities.is_enabled(PROVIDER_SUBAGENTS));
+    // The projected child rows are a second, later capability: a client that understands the
+    // family but not the projection gets one upgrade row instead (`session.ts:9135-9160`).
+    let projected_subagent_timeline = hello
+        .capabilities
+        .as_ref()
+        .is_some_and(|capabilities| capabilities.is_enabled(PROJECTED_SUBAGENT_TIMELINE));
     // A client that decodes begin/data/end gets a chunked replay; an older one gets one Restore frame
     // (`terminal-restore.ts:24-34`).
     let chunked_replay = hello
@@ -188,6 +202,7 @@ pub async fn handle(mut socket: WebSocket, state: Arc<DaemonState>) {
         owned,
         notifications,
         provider_subagents,
+        projected_subagent_timeline,
         chunked_replay,
         socket_key: format!("socket:{}", uuid::Uuid::new_v4()),
         ..SocketState::default()
@@ -1061,6 +1076,8 @@ struct SocketState {
     notifications: bool,
     /// Whether the client accepts the provider-subagent stream (`provider_subagents`).
     provider_subagents: bool,
+    /// Whether the client accepts projected child rows (`projected_subagent_timeline`).
+    projected_subagent_timeline: bool,
     /// Set by subscribing `fetch_agents_request`s: the latest one on a legacy socket, all of them on an
     /// owned one, where each holds its own scope.
     directories: Vec<AgentSubscription>,
@@ -1549,17 +1566,48 @@ fn provider_subagent_list(
 /// One page of one provider-owned child's own conversation.
 ///
 /// A child this daemon never saw is answered rather than dropped: the pane needs the failure to
-/// settle, and upstream answers the same way (`session.ts:9168-9184`).
+/// settle, and upstream answers the same way (`session.ts:9168-9184`). A client that never
+/// advertised the projected timeline gets one row telling it to upgrade (`session.ts:9135-9160`).
 fn provider_subagent_timeline(
     state: &DaemonState,
     request: &paseo_proto::provider_subagents::ProviderSubagentTimelineRequest,
+    projected: bool,
 ) -> SessionMessage {
     use paseo_proto::provider_subagents::ProviderSubagentTimelineResponse;
+    let payload = state.provider_subagents.timeline_page(request);
+    let payload = if projected || payload.error.is_some() {
+        payload
+    } else {
+        upgrade_row(payload)
+    };
     SessionMessage::Known(KnownMessage::ProviderSubagentTimelineResponse(Box::new(
-        ProviderSubagentTimelineResponse {
-            payload: state.provider_subagents.timeline_page(request),
-        },
+        ProviderSubagentTimelineResponse { payload },
     )))
+}
+
+/// The single row an older client gets instead of the projection
+/// (`session.ts:9135-9160`).
+fn upgrade_row(
+    payload: paseo_proto::provider_subagents::ProviderSubagentTimelinePayload,
+) -> paseo_proto::provider_subagents::ProviderSubagentTimelinePayload {
+    use paseo_proto::provider_subagents::ProviderSubagentTimelineRow;
+    let seq = payload.window.max_seq;
+    paseo_proto::provider_subagents::ProviderSubagentTimelinePayload {
+        rows: vec![ProviderSubagentTimelineRow {
+            item: TimelineItem::AssistantMessage {
+                text: UPGRADE_TEXT.to_string(),
+                message_id: None,
+            },
+            timestamp: crate::state::now_rfc3339(),
+            seq,
+            seq_start: None,
+            seq_end: None,
+            source_seq_ranges: None,
+        }],
+        has_older: false,
+        has_newer: false,
+        ..payload
+    }
 }
 
 /// The registered projects, archived ones left out as upstream does though the registry keeps them.
@@ -1686,9 +1734,9 @@ async fn dispatch(
         SessionMessage::Known(KnownMessage::ProviderSubagentListRequest(request)) => {
             Some(provider_subagent_list(state, request))
         }
-        SessionMessage::Known(KnownMessage::ProviderSubagentTimelineRequest(request)) => {
-            Some(provider_subagent_timeline(state, request))
-        }
+        SessionMessage::Known(KnownMessage::ProviderSubagentTimelineRequest(request)) => Some(
+            provider_subagent_timeline(state, request, subscriptions.projected_subagent_timeline),
+        ),
         SessionMessage::Known(KnownMessage::FetchAgentsRequest(request)) => {
             Some(agents_response(state, request, subscription_id, subscriptions.owned).await)
         }

@@ -5,6 +5,7 @@
 //! app-server for the thread's items, maps them onto the timeline rows this daemon already serves,
 //! and keeps the result until the agent runs another turn or rewinds.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use paseo_proto::timeline::{TimelineItem, ToolCall, ToolCallStatus};
 use serde_json::{json, Value};
 
 use crate::history::{extends, projection::project, SourceRow, TimelineSnapshot};
+use crate::provider_subagents::Event as SubagentEvent;
 use crate::providers::CODEX;
 use crate::state::{CachedCodexHistory, DaemonState};
 
@@ -28,6 +30,9 @@ const HISTORY_MAX_PAGES: usize = 64;
 /// How long a failed read is remembered: watchers poll once a second, so a wedged child costs one
 /// read per window instead of one per watcher per tick.
 const HISTORY_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// How many child threads one load follows, matching upstream's cap
+/// (`codex-app-server-agent.ts:4507`).
+const HISTORY_MAX_CHILDREN: usize = 100;
 
 /// One item of a thread, with the turn it belongs to and the timestamps history rows fall back to.
 pub(crate) struct HistoryItem {
@@ -183,19 +188,281 @@ async fn read_rows(
     let session = session::acquire(state, agent)
         .await
         .map_err(|error| error.to_string())?;
-    let items = read_items(&session.transport(), &thread_id).await?;
-    Ok(items
-        .iter()
-        .zip(1_u64..)
-        .filter_map(|(item, seq)| {
-            let timeline = history_row(item)?;
-            Some(SourceRow {
-                seq,
-                timestamp: timestamp_for(&item.item, item, &timeline),
-                item: timeline,
-            })
+    let transport = session.transport();
+    let items = read_items(&transport, &thread_id).await?;
+    rebuild_children(state, agent, &transport, &items).await;
+    Ok(history_rows(&items))
+}
+
+/// The rows of one thread, with a replayed sub-agent activity folded into the card its spawn
+/// already produced (`codex-app-server-agent.ts:2360-2400`).
+fn history_rows(items: &[HistoryItem]) -> Vec<SourceRow> {
+    let mut rows: Vec<SourceRow> = Vec::new();
+    let mut cards: HashMap<String, usize> = HashMap::new();
+    // The sequence advances for every item, including one that becomes no row, as it always has.
+    for (seq, entry) in (1_u64..).zip(items) {
+        let Some(mut timeline) = history_row(entry) else {
+            continue;
+        };
+        if fold_activity(&mut rows, &cards, &entry.item, &timeline) {
+            continue;
+        }
+        settle_rendered_activity(&mut timeline, &entry.item);
+        let index = rows.len();
+        for child in spawned_children(&entry.item) {
+            cards.insert(child, index);
+        }
+        rows.push(SourceRow {
+            seq,
+            timestamp: timestamp_for(&entry.item, entry, &timeline),
+            item: timeline,
+        });
+    }
+    rows
+}
+
+/// Folds one replayed activity into the card its child already produced, settling it.
+///
+/// The card keeps the task its spawn carried; the activity only names it after its path and
+/// settles it, matching `settleHistoricalSubAgentActivity`
+/// (`codex-app-server-agent.ts:2090-2125,2360-2400`).
+fn fold_activity(
+    rows: &mut [SourceRow],
+    cards: &HashMap<String, usize>,
+    raw: &Value,
+    activity: &TimelineItem,
+) -> bool {
+    let item = normalized(raw);
+    if item.get("type").and_then(Value::as_str) != Some("subAgentActivity") {
+        return false;
+    }
+    let Some(child) = text_at(&item, "agentThreadId") else {
+        return false;
+    };
+    let Some(index) = cards.get(&child).copied() else {
+        return false;
+    };
+    let TimelineItem::ToolCall(activity) = activity else {
+        return false;
+    };
+    let Some(TimelineItem::ToolCall(card)) = rows.get_mut(index).map(|row| &mut row.item) else {
+        return false;
+    };
+    if let (Some(detail), Some(title)) = (card.detail.as_object_mut(), sub_agent_type_of(activity))
+    {
+        detail.insert("subAgentType".to_string(), json!(title));
+    }
+    card.status = activity_status(&item);
+    card.error = None;
+    true
+}
+
+/// Settles the row an activity renders when no card already exists for its child.
+///
+/// A stored history holds completed parent items, so only an explicit interruption stays
+/// non-completed when it is replayed (`codex-app-server-agent.ts:2090-2101`).
+fn settle_rendered_activity(row: &mut TimelineItem, raw: &Value) {
+    let item = normalized(raw);
+    if item.get("type").and_then(Value::as_str) != Some("subAgentActivity") {
+        return;
+    }
+    if let TimelineItem::ToolCall(card) = row {
+        card.status = activity_status(&item);
+        card.error = None;
+    }
+}
+
+/// The children one replayed item announces, in the order it names them.
+fn spawned_children(raw: &Value) -> Vec<String> {
+    let item = normalized(raw);
+    match item.get("type").and_then(Value::as_str) {
+        Some("collabAgentToolCall")
+            if item.get("tool").and_then(Value::as_str) == Some("spawnAgent") =>
+        {
+            strings(item.get("receiverThreadIds"))
+        }
+        Some("subAgentActivity") if item.get("kind").and_then(Value::as_str) == Some("started") => {
+            text_at(&item, "agentThreadId").into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The non-empty strings of one JSON array.
+fn strings(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
         })
-        .collect())
+        .unwrap_or_default()
+}
+
+/// The card a replayed item renders as, when it renders one.
+fn card_of(item: &Value) -> Option<ToolCall> {
+    match super::subagent_cards::row(item)? {
+        TimelineItem::ToolCall(card) => Some(card),
+        _ => None,
+    }
+}
+
+/// The provider's name for a child, when its card carries one.
+fn sub_agent_type_of(card: &ToolCall) -> Option<&str> {
+    card.detail
+        .get("subAgentType")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+}
+
+/// Where a replayed activity settles its card.
+fn activity_status(item: &Value) -> ToolCallStatus {
+    if item.get("kind").and_then(Value::as_str) == Some("interrupted") {
+        ToolCallStatus::Canceled
+    } else {
+        ToolCallStatus::Completed
+    }
+}
+
+/// One child a thread announces, and the card that describes it.
+struct ChildRoute {
+    /// The child's provider thread id.
+    id: String,
+    /// The spawn or activity card it is paired with.
+    card: ToolCall,
+    /// The child that emitted the spawn, when it happened inside a sub-agent.
+    parent_subagent_id: Option<String>,
+}
+
+/// Rebuilds the store's children from the thread's own items, the way a load does
+/// (`codex-app-server-agent.ts:4496-4570`).
+///
+/// Nothing is broadcast from here: a history read is a load, not a live change, and the parent
+/// already rebuilt its own rows. A child the store already knows is skipped, because a live turn
+/// keeps it current and replaying it would append its rows a second time.
+async fn rebuild_children(
+    state: &Arc<DaemonState>,
+    agent: &StoredAgent,
+    transport: &CodexTransport,
+    items: &[HistoryItem],
+) {
+    let known: HashSet<String> = state
+        .provider_subagents
+        .list(&agent.id)
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    let mut queue: VecDeque<ChildRoute> = child_routes(items, None).into();
+    let mut visited: HashSet<String> = HashSet::new();
+    while let Some(route) = queue.pop_front() {
+        if visited.len() >= HISTORY_MAX_CHILDREN {
+            break;
+        }
+        if known.contains(&route.id) || !visited.insert(route.id.clone()) {
+            continue;
+        }
+        let _ = state.provider_subagents.apply(
+            &agent.id,
+            CODEX,
+            SubagentEvent::Upsert(session::history_upsert(
+                &route.id,
+                &route.card,
+                route.parent_subagent_id.clone(),
+            )),
+        );
+        let Ok(items) = read_items(transport, &route.id).await else {
+            // A child that cannot be read keeps its descriptor; its rows are what is missing.
+            continue;
+        };
+        for row in history_rows(&items) {
+            let _ = state.provider_subagents.apply(
+                &agent.id,
+                CODEX,
+                SubagentEvent::Timeline {
+                    id: route.id.clone(),
+                    item: row.item,
+                    timestamp: Some(row.timestamp),
+                },
+            );
+        }
+        queue.extend(child_routes(&items, Some(route.id.as_str())));
+    }
+}
+
+/// The children one thread's items announce, in the order they name them.
+fn child_routes(items: &[HistoryItem], parent: Option<&str>) -> Vec<ChildRoute> {
+    let mut routes: Vec<ChildRoute> = Vec::new();
+    for entry in items {
+        let item = normalized(&entry.item);
+        let Some(card) = card_of(&item) else {
+            continue;
+        };
+        match item.get("type").and_then(Value::as_str) {
+            Some("collabAgentToolCall")
+                if item.get("tool").and_then(Value::as_str) == Some("spawnAgent") =>
+            {
+                for id in strings(item.get("receiverThreadIds")) {
+                    route_spawn(&mut routes, id, &card, parent);
+                }
+            }
+            Some("subAgentActivity") => {
+                if let Some(id) = text_at(&item, "agentThreadId") {
+                    route_activity(&mut routes, &id, &item, &card, parent);
+                }
+            }
+            _ => {}
+        }
+    }
+    routes
+}
+
+/// Registers the children a spawn names; a child another card already owns keeps its card.
+fn route_spawn(routes: &mut Vec<ChildRoute>, id: String, card: &ToolCall, parent: Option<&str>) {
+    if let Some(route) = routes.iter_mut().find(|route| route.id == id) {
+        if route.card.call_id == card.call_id {
+            route.card = card.clone();
+        }
+        return;
+    }
+    routes.push(ChildRoute {
+        id,
+        card: card.clone(),
+        parent_subagent_id: parent.map(str::to_string),
+    });
+}
+
+/// Folds an activity into the child's card, or creates one when the activity is the first signal.
+fn route_activity(
+    routes: &mut Vec<ChildRoute>,
+    id: &str,
+    item: &Value,
+    card: &ToolCall,
+    parent: Option<&str>,
+) {
+    if let Some(route) = routes.iter_mut().find(|route| route.id == id) {
+        if let (Some(detail), Some(title)) =
+            (route.card.detail.as_object_mut(), sub_agent_type_of(card))
+        {
+            detail.insert("subAgentType".to_string(), json!(title));
+        }
+        route.card.status = activity_status(item);
+        route.card.error = None;
+        return;
+    }
+    if item.get("kind").and_then(Value::as_str) != Some("started") {
+        return;
+    }
+    let mut card = card.clone();
+    card.status = activity_status(item);
+    card.error = None;
+    routes.push(ChildRoute {
+        id: id.to_string(),
+        card,
+        parent_subagent_id: parent.map(str::to_string),
+    });
 }
 
 /// The thread an agent persists, when its handle belongs to Codex.
@@ -743,8 +1010,103 @@ mod tests {
         );
     }
 
+    /// One thread's items, without a turn around them.
+    fn history_of(items: Vec<Value>) -> Vec<HistoryItem> {
+        items
+            .into_iter()
+            .map(|item| HistoryItem {
+                item,
+                turn_id: None,
+                started_at: None,
+                completed_at: None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn unknown_and_unserved_items_are_dropped() {
+    fn a_replayed_activity_folds_into_its_spawn_card() {
+        let items = history_of(vec![
+            json!({
+                "type": "CollabAgentToolCall",
+                "id": "collab-h1",
+                "prompt": "investigate",
+                "tool": "spawnAgent",
+                "receiverThreadIds": ["child-h1"],
+                "agentsStates": { "child-h1": { "status": "running" } }
+            }),
+            json!({
+                "type": "SubAgentActivity",
+                "id": "act-h1",
+                "kind": "started",
+                "agentThreadId": "child-h1",
+                "agentPath": "/root/research"
+            }),
+        ]);
+
+        let rows = history_rows(&items);
+
+        assert_eq!(rows.len(), 1, "rows = {rows:?}");
+        let TimelineItem::ToolCall(card) = &rows[0].item else {
+            panic!("a sub-agent card");
+        };
+        assert_eq!(card.call_id, "collab-h1");
+        assert_eq!(card.status, ToolCallStatus::Completed);
+        assert_eq!(card.detail["subAgentType"], json!("Research"));
+        assert_eq!(card.detail["description"], json!("investigate"));
+    }
+
+    #[test]
+    fn an_interrupted_activity_settles_the_card_canceled() {
+        let items = history_of(vec![
+            json!({
+                "type": "collabAgentToolCall",
+                "id": "collab-h2",
+                "prompt": "investigate",
+                "tool": "spawnAgent",
+                "receiverThreadIds": ["child-h2"]
+            }),
+            json!({
+                "type": "subAgentActivity",
+                "id": "act-h2",
+                "kind": "interrupted",
+                "agentThreadId": "child-h2",
+                "agentPath": "/root/review"
+            }),
+        ]);
+
+        let rows = history_rows(&items);
+
+        assert_eq!(rows.len(), 1, "rows = {rows:?}");
+        let TimelineItem::ToolCall(card) = &rows[0].item else {
+            panic!("a sub-agent card");
+        };
+        assert_eq!(card.status, ToolCallStatus::Canceled);
+        assert_eq!(card.detail["subAgentType"], json!("Review"));
+    }
+
+    #[test]
+    fn a_replayed_activity_without_a_spawn_renders_one_settled_card() {
+        let items = history_of(vec![json!({
+            "type": "SubAgentActivity",
+            "id": "act-9",
+            "kind": "started",
+            "agentThreadId": "child-9",
+            "agentPath": "/root/solo"
+        })]);
+
+        let rows = history_rows(&items);
+
+        assert_eq!(rows.len(), 1, "rows = {rows:?}");
+        let TimelineItem::ToolCall(card) = &rows[0].item else {
+            panic!("a sub-agent card");
+        };
+        assert_eq!(card.call_id, "act-9");
+        assert_eq!(card.status, ToolCallStatus::Completed);
+        assert_eq!(card.detail["subAgentType"], json!("Solo"));
+    }
+
+    #[test]
+    fn unknown_items_drop_while_served_kinds_keep_their_rows() {
         assert_eq!(item_to_timeline(&json!({ "type": "mystery" })), None);
         // Both collab kinds need an id; without one there is no card to pair.
         assert_eq!(

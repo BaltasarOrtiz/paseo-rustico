@@ -1106,15 +1106,14 @@ async fn a_codex_thread_history_serves_sub_agent_cards() {
         .filter(|entry| entry["item"]["name"] == "Sub-agent")
         .map(|entry| &entry["item"])
         .collect();
-    assert_eq!(cards.len(), 2, "payload = {payload}");
+    // One card per child: the replayed activity folds into the card its spawn produced
+    // (`codex-app-server-agent.ts:2360-2400`).
+    assert_eq!(cards.len(), 1, "payload = {payload}");
     assert_eq!(cards[0]["callId"], "collab-h1");
     assert_eq!(cards[0]["detail"]["type"], "sub_agent");
-    assert_eq!(cards[0]["detail"]["subAgentType"], "Sub-agent");
+    assert_eq!(cards[0]["detail"]["subAgentType"], "Research");
     assert_eq!(cards[0]["detail"]["description"], "investigate");
     assert_eq!(cards[0]["status"], "completed");
-    assert_eq!(cards[1]["callId"], "act-h1");
-    assert_eq!(cards[1]["detail"]["subAgentType"], "Research");
-    assert_eq!(cards[1]["detail"]["description"], "research");
 }
 
 #[tokio::test]
@@ -1137,10 +1136,44 @@ async fn a_sub_agent_spawn_completes_into_a_tool_card() {
 }
 
 #[tokio::test]
+async fn a_routed_activity_folds_into_its_spawn_card() {
+    let fixture = start(DaemonConfig::default()).await;
+    let mut ws = connect(&fixture).await;
+    let agent_id = create_codex(&mut ws, &fixture, &json!({})).await;
+    subscribe(&mut ws, &agent_id).await;
+    send_prompt(&mut ws, &agent_id, "!children").await;
+    let events = collect_until_settled(&mut ws, &agent_id).await;
+
+    // A child a spawn already announced has one card: its first activity updates that card under
+    // the spawn's call id instead of rendering a second one
+    // (`codex-app-server-agent.ts:6548-6618`).
+    let cards: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "timeline" && event["item"]["name"] == "Sub-agent")
+        .collect();
+    assert!(
+        cards
+            .iter()
+            .all(|card| card["item"]["callId"] == "collab-c1"),
+        "events = {events:?}"
+    );
+    assert!(
+        cards
+            .iter()
+            .any(|card| card["item"]["detail"]["subAgentType"] == "Research"),
+        "the activity renames the card it folds into: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_codex_child_reaches_the_provider_subagent_family() {
     let fixture = start(DaemonConfig::default()).await;
     let mut capable = fixture.harness.connect().await;
-    handshake_with(&mut capable, json!({ "provider_subagents": true })).await;
+    handshake_with(
+        &mut capable,
+        json!({ "provider_subagents": true, "projected_subagent_timeline": true }),
+    )
+    .await;
     let mut plain = fixture.harness.connect().await;
     handshake(&mut plain).await;
 
@@ -1227,4 +1260,62 @@ async fn a_codex_child_reaches_the_provider_subagent_family() {
     );
 
     assert_no_provider_updates(&mut plain, &agent_id).await;
+}
+
+#[tokio::test]
+async fn a_reloaded_agent_rebuilds_its_children_from_history() {
+    // A fresh daemon starts with an empty provider-subagent store, exactly as a resumed agent
+    // does: only the thread's own items can rebuild the children
+    // (`codex-app-server-agent.ts:4496-4570`).
+    let fixture = start_with_history(DaemonConfig::default(), Some("subagents")).await;
+    let mut capable = fixture.harness.connect().await;
+    handshake_with(
+        &mut capable,
+        json!({ "provider_subagents": true, "projected_subagent_timeline": true }),
+    )
+    .await;
+    let agent_id = create_codex(&mut capable, &fixture, &json!({})).await;
+    subscribe(&mut capable, &agent_id).await;
+    send_prompt(&mut capable, &agent_id, "a prompt").await;
+    collect_until_settled(&mut capable, &agent_id).await;
+
+    // Reading the agent's history is the load a resume performs.
+    let _ = fetch_timeline(&mut capable, &agent_id).await;
+
+    let list = request(
+        &mut capable,
+        json!({
+            "type": "agent.provider_subagents.list.request",
+            "requestId": "sub-list",
+            "parentAgentId": agent_id
+        }),
+        "agent.provider_subagents.list.response",
+    )
+    .await;
+    let rows = list["payload"]["subagents"].as_array().expect("subagents");
+    assert_eq!(rows.len(), 1, "rows = {rows:?}");
+    assert_eq!(rows[0]["id"], "child-h1");
+    assert_eq!(rows[0]["title"], "Research");
+    assert_eq!(rows[0]["description"], "investigate");
+    assert_eq!(rows[0]["toolCallId"], "collab-h1");
+    assert_eq!(rows[0]["status"], "completed");
+
+    let page = request(
+        &mut capable,
+        json!({
+            "type": "agent.provider_subagents.timeline.get.request",
+            "requestId": "sub-timeline",
+            "parentAgentId": agent_id,
+            "subagentId": "child-h1"
+        }),
+        "agent.provider_subagents.timeline.get.response",
+    )
+    .await;
+    assert_eq!(page["payload"]["error"], json!(null), "page = {page}");
+    let rows = page["payload"]["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row["item"]["text"] == "the child from history"),
+        "rows = {rows:?}"
+    );
 }

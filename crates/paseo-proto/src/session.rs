@@ -929,6 +929,8 @@ fn later_request_id(message: &KnownMessage) -> Option<&str> {
         KnownMessage::CloseItemsRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::ProjectIconSetRequest(request) => Some(request.request_id.as_str()),
         KnownMessage::ProjectIconGetRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ProviderSubagentListRequest(request) => Some(request.request_id.as_str()),
+        KnownMessage::ProviderSubagentTimelineRequest(request) => Some(request.request_id.as_str()),
         _ => None,
     }
 }
@@ -1241,6 +1243,37 @@ mod tests {
             SessionMessage::Known(KnownMessage::ProjectListRequest(_))
         ));
         assert_eq!(message.request_id(), Some("r1"));
+    }
+
+    #[test]
+    fn provider_subagent_requests_carry_their_request_id() {
+        let list = SessionMessage::from_value(serde_json::json!({
+            "type": "agent.provider_subagents.list.request",
+            "requestId": "ps-list",
+            "parentAgentId": "agt_1"
+        }))
+        .unwrap();
+        assert_eq!(list.request_id(), Some("ps-list"));
+
+        let timeline = SessionMessage::from_value(serde_json::json!({
+            "type": "agent.provider_subagents.timeline.get.request",
+            "requestId": "ps-timeline",
+            "parentAgentId": "agt_1",
+            "subagentId": "child-1"
+        }))
+        .unwrap();
+        assert_eq!(timeline.request_id(), Some("ps-timeline"));
+
+        // A request whose body does not match its model still names the request that failed, so
+        // the error answer reaches the caller instead of an empty id.
+        let malformed = SessionMessage::from_value(serde_json::json!({
+            "type": "agent.provider_subagents.list.request",
+            "requestId": "ps-bad",
+            "parentAgentId": 7
+        }))
+        .unwrap();
+        assert!(malformed.is_malformed_known());
+        assert_eq!(malformed.request_id(), Some("ps-bad"));
     }
 
     #[test]

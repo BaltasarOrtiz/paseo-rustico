@@ -17,6 +17,9 @@ use serde_json::{json, Value};
 /// The thread this fake serves.
 const THREAD_ID: &str = "thread-1";
 
+/// The child thread the subagent fixtures spawn.
+const CHILD_THREAD_ID: &str = "child-h1";
+
 /// The turn this fake runs.
 const TURN_ID: &str = "turn-1";
 
@@ -123,6 +126,17 @@ fn params_of(message: &Value) -> Value {
 
 /// The items of one thread this fake reports, in order. A forked thread holds the first two.
 fn history_items(thread_id: &str) -> Vec<Value> {
+    // A spawned child has a thread of its own, so a loaded agent can replay it
+    // (`codex-app-server-agent.ts:4496-4570`).
+    if std::env::var("FAKE_CODEX_HISTORY_SUBAGENTS").as_deref() == Ok("1")
+        && thread_id == CHILD_THREAD_ID
+    {
+        return vec![json!({
+            "type": "agentMessage",
+            "id": "msg-ch1",
+            "text": "the child from history"
+        })];
+    }
     let all = vec![
         json!({
             "type": "userMessage",
@@ -154,14 +168,14 @@ fn history_items(thread_id: &str) -> Vec<Value> {
             "id": "collab-h1",
             "prompt": "investigate",
             "tool": "spawnAgent",
-            "receiverThreadIds": ["child-h1"],
-            "agentsStates": { "child-h1": { "status": "completed" } }
+            "receiverThreadIds": [CHILD_THREAD_ID],
+            "agentsStates": { (CHILD_THREAD_ID): { "status": "completed" } }
         }));
         all.push(json!({
             "type": "SubAgentActivity",
             "id": "act-h1",
             "kind": "started",
-            "agentThreadId": "child-h1",
+            "agentThreadId": CHILD_THREAD_ID,
             "agentPath": "/root/research"
         }));
     }

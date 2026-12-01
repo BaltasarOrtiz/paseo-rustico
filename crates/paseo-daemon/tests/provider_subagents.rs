@@ -138,7 +138,11 @@ async fn a_timeline_request_answers_the_rows_of_one_child() {
         .await
         .expect("ws connect");
     let mut ws = Ws { socket };
-    handshake_with(&mut ws, json!({ "provider_subagents": true })).await;
+    handshake_with(
+        &mut ws,
+        json!({ "provider_subagents": true, "projected_subagent_timeline": true }),
+    )
+    .await;
 
     let answer = request(
         &mut ws,
@@ -176,6 +180,45 @@ async fn a_timeline_request_answers_the_rows_of_one_child() {
     let epoch = payload["epoch"].as_str().expect("an epoch");
     assert_eq!(payload["startCursor"], json!({ "epoch": epoch, "seq": 1 }));
     assert_eq!(payload["endCursor"], json!({ "epoch": epoch, "seq": 2 }));
+}
+
+#[tokio::test]
+async fn a_socket_without_the_projected_capability_gets_the_upgrade_row() {
+    let daemon = seeded_daemon().await;
+    let (socket, _) = tokio_tungstenite::connect_async(daemon.url.as_str())
+        .await
+        .expect("ws connect");
+    let mut ws = Ws { socket };
+    // The client understands the provider-subagent family but not the projected child rows.
+    handshake_with(&mut ws, json!({ "provider_subagents": true })).await;
+
+    let answer = request(
+        &mut ws,
+        json!({
+            "type": "agent.provider_subagents.timeline.get.request",
+            "requestId": "timeline-old",
+            "parentAgentId": "agt_1",
+            "subagentId": "child-1",
+            "direction": "tail"
+        }),
+        "agent.provider_subagents.timeline.get.response",
+    )
+    .await;
+    daemon.stop().await;
+
+    let payload = &answer["payload"];
+    assert_eq!(payload["error"], json!(null));
+    assert_eq!(payload["hasOlder"], json!(false));
+    assert_eq!(payload["hasNewer"], json!(false));
+    let rows = payload["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "rows = {rows:?}");
+    assert_eq!(rows[0]["item"]["type"], json!("assistant_message"));
+    assert_eq!(
+        rows[0]["item"]["text"],
+        json!("Please upgrade the Paseo app to view this subagent conversation.")
+    );
+    // The row sits at the end of the conversation it refused to project.
+    assert_eq!(rows[0]["seq"], json!(2));
 }
 
 #[tokio::test]

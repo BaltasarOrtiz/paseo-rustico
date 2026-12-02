@@ -28,6 +28,11 @@ pub fn row_key(id: &str) -> String {
     format!("paseo_row_{id}")
 }
 
+/// Key of the expanded body of one reasoning row.
+pub fn reasoning_body_key(id: &str) -> String {
+    format!("paseo_reasoning_body_{id}")
+}
+
 /// Builds the scrollable projected timeline for the selected agent.
 pub fn timeline(state: &ShellState, kit: &Kit) -> El {
     let mut column = col()
@@ -47,7 +52,7 @@ pub fn timeline(state: &ShellState, kit: &Kit) -> El {
     let Some(state_timeline) = state.app.timelines.get(agent_id) else {
         return scroll(column.child(placeholder("Loading timeline…", kit)));
     };
-    scroll(body_children(column, state_timeline, kit))
+    scroll(body_children(column, state_timeline, kit, state))
 }
 
 fn scroll(column: El) -> El {
@@ -75,7 +80,12 @@ fn permission_banner(kit: &Kit) -> El {
         )
 }
 
-fn body_children(body: El, state_timeline: &AgentTimelineState, kit: &Kit) -> El {
+fn body_children(
+    body: El,
+    state_timeline: &AgentTimelineState,
+    kit: &Kit,
+    shell: &ShellState,
+) -> El {
     let mut body = body;
     if let Some(error) = &state_timeline.error {
         body = body.child(
@@ -110,7 +120,7 @@ fn body_children(body: El, state_timeline: &AgentTimelineState, kit: &Kit) -> El
         );
     }
     for row_model in &state_timeline.tail {
-        body = body.child(tail_row(row_model, kit, state_timeline));
+        body = body.child(tail_row(row_model, kit, shell));
     }
     if let Some(head) = &state_timeline.head {
         body = body.child(head_row(head, kit));
@@ -125,14 +135,20 @@ fn placeholder(label: &str, kit: &Kit) -> El {
         .color(kit.c.text_faint)
 }
 
-fn tail_row(row_model: &TimelineRow, kit: &Kit, _state: &AgentTimelineState) -> El {
+fn tail_row(row_model: &TimelineRow, kit: &Kit, shell: &ShellState) -> El {
     let key = row_key(&row_model.id);
     match &row_model.kind {
         TimelineRowKind::UserMessage { text: body, .. } => user_message(body, kit).key(key),
         TimelineRowKind::AssistantMessage { text: body, .. } => {
             Markdown::new(body.clone()).build(kit).key(key).w_full()
         }
-        TimelineRowKind::Reasoning { text: body } => reasoning_block(body, key, kit),
+        TimelineRowKind::Reasoning { text: body } => reasoning_block(
+            body,
+            &row_model.id,
+            key,
+            kit,
+            shell.reasoning_open.contains(&row_model.id),
+        ),
         TimelineRowKind::ToolCall {
             name,
             status,
@@ -166,13 +182,14 @@ fn user_message(body: &str, kit: &Kit) -> El {
     )
 }
 
-fn reasoning_block(body: &str, key: String, kit: &Kit) -> El {
+fn reasoning_block(body: &str, id: &str, key: String, kit: &Kit, open: bool) -> El {
     let block_key = key.clone();
-    Collapsible::new("Reasoning", false)
+    Collapsible::new("Reasoning", open)
         .ghost()
         .on_toggle(move |state: &mut ShellState| state.toggle_reasoning(&block_key))
         .child(
             text(body.to_string())
+                .key(reasoning_body_key(id))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),

@@ -8,7 +8,7 @@ use super::shell::{ShellState, app_spec, view};
 use super::theme;
 use super::timeline::{
     LOAD_OLDER_KEY, PERMISSION_BANNER_KEY, TIMELINE_COLUMN_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY,
-    row_key,
+    reasoning_body_key, row_key,
 };
 use super::{
     CONNECTION_PILL_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY,
@@ -289,6 +289,27 @@ fn demo_timeline_renders_committed_rows_and_pagination() {
         "compaction divider is rendered"
     );
     assert!(rt.find(LOAD_OLDER_KEY).is_some(), "older rows are offered");
+}
+
+#[test]
+fn reasoning_rows_render_their_body_only_when_expanded() {
+    let mut rt = runtime(build_demo_scene());
+    let body = reasoning_body_key("reasoning:seq:11");
+    assert!(
+        rt.find(&body).is_none(),
+        "closed reasoning blocks hide the body"
+    );
+
+    rt.update_if(|state, _tx| {
+        state.reasoning_open.insert("reasoning:seq:11".to_string());
+        true
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        rt.find(&body).is_some(),
+        "expanded reasoning blocks show the body"
+    );
 }
 
 #[test]

@@ -13,6 +13,7 @@ use paseo_proto::timeline::{AgentStreamEvent, TimelineCursor, TimelineDirection}
 use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdatePayload};
 
 use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
+use crate::explorer::state::ExplorerState;
 use crate::terminal::state::TerminalState;
 
 pub use self::timeline::{
@@ -269,6 +270,8 @@ pub struct AppState {
     pub last_error: Option<String>,
     /// Terminal directory, sessions and the active attachment.
     pub terminal: TerminalState,
+    /// File explorer listings, expansion, pagination and selection.
+    pub explorer: ExplorerState,
 }
 
 impl AppState {
@@ -361,9 +364,11 @@ impl AppState {
                 self.terminal.apply(event);
                 Vec::new()
             }
-            // Consumed by the explorer and files domain state from ledger T4 and T5 on.
-            DaemonEvent::Explorer(_)
-            | DaemonEvent::FileSubscribed(_)
+            DaemonEvent::Explorer(answer) => {
+                self.explorer.apply(*answer);
+                Vec::new()
+            }
+            DaemonEvent::FileSubscribed(_)
             | DaemonEvent::FileChanged { .. }
             | DaemonEvent::FileUnsubscribed { .. }
             | DaemonEvent::DiffSubscribed { .. }

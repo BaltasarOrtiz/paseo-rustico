@@ -173,7 +173,7 @@ T1. Explorer and file-version wire: typed requests, answers and pushes, subscrip
 T2. Diff wire and binary frame decode: subscribe/unsubscribe, slot map, LEB128 revision, Begin/Bodies/End assembly, too-large and omitted. S2, S5, S8, S9. Route: inline. Status: done (`6c4c00596`).
     Files: `crates/paseo-ui/src/data/diff.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
-T3. Git wire: checkout status and check details, error surfacing. S2, S6, S8, S9. Route: inline. Status: pending.
+T3. Git wire: checkout status and check details, error surfacing. S2, S6, S8, S9. Route: inline. Status: done (`4ff3c0519`).
     Files: `crates/paseo-ui/src/data/git.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
 T4. Explorer domain state: listing cache, lazy expansion, client pagination, hidden toggle, generation refresh, selection. S3, S9. Route: inline. Status: pending.
@@ -339,3 +339,8 @@ L6 (T2 done `6c4c00596`): added `data::diff` with `Revision` (entries, bodies, t
     passed; the new loopback creates a real git repository, commits a file, modifies it and asserts the
     worktree revision with its hunks. Discovery recorded in S2: the daemon generates the diff subscription
     id itself, so the answer is not correlated by the client's request id.
+
+L7 (T3 done `4ff3c0519`): added `data::git` with the checkout status and pull-request read requests and the
+    two events that carry their payloads verbatim, plus `handle_git` as the dispatcher. RED observed: 152
+    passed / 4 failed against the stubs. GREEN observed: 156 unit + 7 loopback; the new loopback initialises
+    a real repository, commits a file, dirties the tree and asserts the reported branch and dirt.

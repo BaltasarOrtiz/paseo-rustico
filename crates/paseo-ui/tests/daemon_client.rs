@@ -515,6 +515,7 @@ async fn explorer_lists_a_directory_and_reads_a_file_over_the_socket() {
     .await;
 
     assert!(client.send(ClientCommand::ReadDirectory {
+        request_id: "explorer-loopback-list".to_string(),
         cwd: cwd.clone(),
         path: None,
     }));
@@ -540,6 +541,7 @@ async fn explorer_lists_a_directory_and_reads_a_file_over_the_socket() {
     );
 
     assert!(client.send(ClientCommand::ReadFile {
+        request_id: "explorer-loopback-read".to_string(),
         cwd: cwd.clone(),
         path: "notes.txt".into(),
         max_bytes: None,

@@ -233,6 +233,8 @@ pub enum ClientCommand {
     },
     /// List one directory of the selected workspace.
     ReadDirectory {
+        /// Correlation id the caller chose, echoed by the answer.
+        request_id: String,
         /// Workspace root.
         cwd: String,
         /// Directory relative to `cwd`; the root when absent.
@@ -240,6 +242,8 @@ pub enum ClientCommand {
     },
     /// Read one file inline.
     ReadFile {
+        /// Correlation id the caller chose, echoed by the answer.
+        request_id: String,
         /// Workspace root.
         cwd: String,
         /// File relative to `cwd`.
@@ -1075,21 +1079,17 @@ async fn handle_files(
     command: ClientCommand,
 ) -> Result<(), String> {
     let message = match command {
-        ClientCommand::ReadDirectory { cwd, path } => crate::data::explorer::list_request(
-            ctx.next_request_id("explorer"),
-            &cwd,
-            path.as_deref(),
-        ),
+        ClientCommand::ReadDirectory {
+            request_id,
+            cwd,
+            path,
+        } => crate::data::explorer::list_request(request_id, &cwd, path.as_deref()),
         ClientCommand::ReadFile {
+            request_id,
             cwd,
             path,
             max_bytes,
-        } => crate::data::explorer::read_request(
-            ctx.next_request_id("explorer-file"),
-            &cwd,
-            &path,
-            max_bytes,
-        ),
+        } => crate::data::explorer::read_request(request_id, &cwd, &path, max_bytes),
         ClientCommand::SubscribeFile { cwd, path } => {
             crate::data::files::subscribe_request(ctx.next_request_id("file-sub"), &cwd, &path)
         }

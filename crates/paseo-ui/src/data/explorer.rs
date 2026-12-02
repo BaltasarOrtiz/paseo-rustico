@@ -27,6 +27,8 @@ pub enum ExplorerOutcome {
 /// three, and by the request id it also echoes.
 #[derive(Debug, Clone)]
 pub struct ExplorerAnswer {
+    /// The request this answers, so a stale answer can be dropped.
+    pub request_id: String,
     /// The workspace the answer belongs to.
     pub cwd: String,
     /// The path answered, relative to `cwd`.
@@ -78,6 +80,7 @@ pub fn answer(payload: FileExplorerPayload) -> DaemonEvent {
         (None, None, None) => Err("the answer carried neither a directory nor a file".to_string()),
     };
     DaemonEvent::Explorer(Box::new(ExplorerAnswer {
+        request_id: payload.request_id,
         cwd: payload.cwd,
         path: payload.path,
         mode: payload.mode,

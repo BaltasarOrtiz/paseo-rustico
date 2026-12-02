@@ -841,8 +841,9 @@ async fn serve_messages(
         pushes: state.push_events.subscribe(),
         terminals: state.terminals.subscribe(),
     };
-    // Answers computed off this task come back here, so a slow provider read never stops the loop.
-    let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel::<SessionMessage>();
+    // Answers computed off this task come back here, so a slow provider read or worktree archive
+    // never stops the loop.
+    let (deferred_tx, mut deferred_rx) = tokio::sync::mpsc::unbounded_channel::<DeferredReply>();
     let mut stream_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
     stream_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut diff_ticker = tokio::time::interval(STREAM_POLL_INTERVAL);
@@ -874,7 +875,7 @@ async fn serve_messages(
                 }
             }
             Some(reply) = deferred_rx.recv() => {
-                if !send(socket, &reply.into()).await {
+                if !deliver_deferred(socket, reply).await {
                     break;
                 }
             }
@@ -1405,6 +1406,99 @@ async fn stream_updates(
     messages
 }
 
+/// Broadcasts queued behind a deferred reply so they reach other sockets right after the asking
+/// socket sends its answer and notices, and still fire if the asking socket disconnects first.
+struct BroadcastOnDrop {
+    state: Arc<DaemonState>,
+    messages: Vec<SessionMessage>,
+}
+
+impl BroadcastOnDrop {
+    fn flush(&mut self) {
+        for message in self.messages.drain(..) {
+            let _ = self.state.push_events.send(message);
+        }
+    }
+}
+
+impl Drop for BroadcastOnDrop {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Frames computed off the socket's read loop, delivered in order before any follow-up broadcasts
+/// are published.
+struct DeferredReply {
+    messages: Vec<SessionMessage>,
+    after_send: Option<BroadcastOnDrop>,
+}
+
+impl DeferredReply {
+    fn single(message: SessionMessage) -> Self {
+        Self {
+            messages: vec![message],
+            after_send: None,
+        }
+    }
+
+    fn from_archive(state: Arc<DaemonState>, archived: worktrees::ArchiveAnswered) -> Self {
+        let mut messages = Vec::with_capacity(1 + archived.notices.len());
+        messages.push(archived.answer);
+        messages.extend(archived.notices);
+        let after_send = (!archived.broadcasts.is_empty()).then_some(BroadcastOnDrop {
+            state,
+            messages: archived.broadcasts,
+        });
+        Self {
+            messages,
+            after_send,
+        }
+    }
+}
+
+/// Sends a deferred reply's frames in order, then publishes any follow-up broadcasts even if the
+/// asking socket failed mid-write.
+async fn deliver_deferred(socket: &mut WebSocket, mut reply: DeferredReply) -> bool {
+    let ok = send_all(socket, reply.messages).await;
+    if let Some(mut after) = reply.after_send.take() {
+        after.flush();
+    }
+    ok
+}
+
+/// Hands a worktree or workspace archive to a background task so git and filesystem teardown never
+/// stall this socket's frame loop or liveness pings.
+fn spawn_archive(
+    state: &Arc<DaemonState>,
+    message: &SessionMessage,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
+) -> bool {
+    match message {
+        SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveRequest(request)) => {
+            let state = Arc::clone(state);
+            let request = request.clone();
+            let deferred = deferred.clone();
+            tokio::spawn(async move {
+                let archived = worktrees::archive(&state, &request).await;
+                let _ = deferred.send(DeferredReply::from_archive(state, archived));
+            });
+            true
+        }
+        SessionMessage::Known(KnownMessage::ArchiveWorkspaceRequest(request)) => {
+            let state = Arc::clone(state);
+            let request = request.clone();
+            let deferred = deferred.clone();
+            tokio::spawn(async move {
+                let archived = worktrees::archive_workspace(&state, &request).await;
+                let _ = deferred.send(DeferredReply::from_archive(state, archived));
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Answers a timeline fetch, or hands it to a task when the provider read can be slow.
 ///
 /// A Codex read may wait for the app-server, so it runs off the socket's task and answers through
@@ -1413,7 +1507,7 @@ async fn fetch_timeline(
     state: &Arc<DaemonState>,
     request: &FetchAgentTimelineRequest,
     notifications: bool,
-    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
 ) -> Option<SessionMessage> {
     let is_codex = {
         let agents = state.agents.read().await;
@@ -1429,7 +1523,7 @@ async fn fetch_timeline(
     let deferred = deferred.clone();
     tokio::spawn(async move {
         let answer = timeline_response(&state, &request, notifications).await;
-        let _ = deferred.send(answer);
+        let _ = deferred.send(DeferredReply::single(answer));
     });
     None
 }
@@ -1440,7 +1534,7 @@ async fn handle_incoming(
     state: &Arc<DaemonState>,
     subscription_id: &str,
     subscriptions: &mut SocketState,
-    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
     message: Message,
 ) -> bool {
     match message {
@@ -1467,7 +1561,7 @@ async fn handle_text(
     state: &Arc<DaemonState>,
     subscription_id: &str,
     subscriptions: &mut SocketState,
-    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
     text: &str,
 ) -> bool {
     let frame = match InboundFrame::from_json(text) {
@@ -1722,7 +1816,7 @@ async fn dispatch(
     message: &SessionMessage,
     subscription_id: &str,
     subscriptions: &mut SocketState,
-    deferred: &tokio::sync::mpsc::UnboundedSender<SessionMessage>,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
 ) -> Option<SessionMessage> {
     if let Some(reply) = terminal_reply(state, message, subscription_id, subscriptions).await {
         return reply;
@@ -1820,7 +1914,7 @@ async fn dispatch(
             Some(checkout::diff(state, request).await)
         }
         SessionMessage::Known(KnownMessage::Ping(ping)) => Some(pong_response(ping)),
-        other => dispatch_streams(state, other, subscription_id, subscriptions).await,
+        other => dispatch_streams(state, other, subscription_id, subscriptions, deferred).await,
     }
 }
 
@@ -1830,6 +1924,7 @@ async fn dispatch_streams(
     message: &SessionMessage,
     subscription_id: &str,
     subscriptions: &mut SocketState,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
 ) -> Option<SessionMessage> {
     match message {
         SessionMessage::Known(KnownMessage::SubscribeCheckoutDiffRequest(request)) => {
@@ -1871,7 +1966,7 @@ async fn dispatch_streams(
             subscriptions.uploads.begin(&state.home, request);
             None
         }
-        other => dispatch_reads(state, other, subscriptions).await,
+        other => dispatch_reads(state, other, subscriptions, deferred).await,
     }
 }
 
@@ -1880,6 +1975,7 @@ async fn dispatch_reads(
     state: &Arc<DaemonState>,
     message: &SessionMessage,
     subscriptions: &mut SocketState,
+    deferred: &tokio::sync::mpsc::UnboundedSender<DeferredReply>,
 ) -> Option<SessionMessage> {
     if let Some(served) = explorer::serve(state, message).await {
         return match served {
@@ -1905,6 +2001,9 @@ async fn dispatch_reads(
     }
     if let Some(answer) = close_items::serve(state, message).await {
         return Some(answer);
+    }
+    if spawn_archive(state, message, deferred) {
+        return None;
     }
     if let Some(answered) = worktrees::serve(state, message).await {
         subscriptions.notices.extend(answered.notices);

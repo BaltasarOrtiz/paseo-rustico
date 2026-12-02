@@ -7,9 +7,16 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use common::git_repo::{register_workspace, Repo};
 use common::{handshake, Harness, Ws};
+use paseo_daemon::provider_subagents::{Event as SubagentEvent, Upsert as SubagentUpsert};
+use paseo_daemon::DaemonState;
+use paseo_model::agent::StoredAgent;
+use paseo_model::workspace::Workspace;
+use paseo_store::{DaemonConfig, PaseoHome};
 use serde_json::{json, Value};
 
 async fn daemon_over(cwd: &Path) -> (Harness, Ws) {
@@ -719,4 +726,341 @@ async fn an_archive_with_an_unreadable_registry_changes_nothing() {
     assert_eq!(std::fs::read_to_string(&registry).unwrap(), "not json");
     assert!(path.exists(), "the directory stays");
     assert!(repo.root().exists());
+}
+
+// ------------------------------------------------ archive ordering & off-loop (S10)
+
+/// A real daemon whose `DaemonState` the test can inspect and gate via its locks.
+struct SeededDaemon {
+    url: String,
+    state: Arc<DaemonState>,
+    task: tokio::task::JoinHandle<()>,
+    root: PathBuf,
+}
+
+impl SeededDaemon {
+    async fn connect(&self) -> Ws {
+        let (socket, _) = tokio_tungstenite::connect_async(self.url.as_str())
+            .await
+            .expect("ws connect");
+        let mut ws = Ws { socket };
+        handshake(&mut ws).await;
+        ws
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Starts a real WebSocket daemon with registries and agent files loaded from `home`.
+async fn start_seeded(home: PaseoHome) -> SeededDaemon {
+    let root = home.root().to_path_buf();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("bound addr");
+    let state = DaemonState::new(
+        home.clone(),
+        DaemonConfig::default(),
+        addr.to_string(),
+        None,
+        None,
+        None,
+    );
+    if let Ok(raw) = std::fs::read_to_string(home.workspaces_path()) {
+        let workspaces: Vec<Workspace> = serde_json::from_str(&raw).expect("workspaces json");
+        *state.workspaces.write().await = workspaces;
+    }
+    if let Ok(entries) = std::fs::read_dir(home.agents_path()) {
+        let mut agents = Vec::new();
+        for entry in entries.flatten() {
+            let file = entry.path();
+            if file.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                let raw = std::fs::read_to_string(&file).expect("agent json");
+                let agent: StoredAgent = serde_json::from_str(&raw).expect("stored agent");
+                agents.push(agent);
+            }
+        }
+        *state.agents.write().await = agents;
+    }
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            if let Err(error) = paseo_daemon::server::serve(listener, state).await {
+                eprintln!("seeded worktree test daemon stopped: {error:#}");
+            }
+        }
+    });
+    SeededDaemon {
+        url: format!("ws://{addr}/ws"),
+        state,
+        task,
+        root,
+    }
+}
+
+#[tokio::test]
+async fn an_archive_archives_its_agents_before_broadcasting_remove() {
+    let (_repo, path, home) = repo_with_record("wt-archive-agent-order", "wks_order");
+    seed_agent(&home, &path, "wks_order", "agt_order");
+    let daemon = start_seeded(home).await;
+    daemon.state.provider_subagents.apply(
+        "agt_order",
+        "codex",
+        SubagentEvent::Upsert(SubagentUpsert {
+            id: "child-order".into(),
+            ..SubagentUpsert::default()
+        }),
+    );
+
+    let mut asker = daemon.connect().await;
+    let mut other = daemon.connect().await;
+
+    let agent_gate = daemon.state.agent_write.lock().await;
+    asker
+        .send(json!({
+            "type": "session",
+            "message": {
+                "type": "paseo_worktree_archive_request",
+                "requestId": "a-order",
+                "worktreePath": path.to_string_lossy(),
+                "scope": "workspace"
+            }
+        }))
+        .await;
+
+    if let Some(early) = other.try_next_json(Duration::from_millis(200)).await {
+        let fetched = ask(
+            &mut other,
+            json!({
+                "type": "fetch_agent_request",
+                "requestId": "f-early",
+                "agentId": "agt_order"
+            }),
+            "fetch_agent_response",
+        )
+        .await;
+        drop(agent_gate);
+        daemon.stop().await;
+        panic!("other socket observed {early} before agents finished archiving; agent = {fetched}");
+    }
+
+    drop(agent_gate);
+
+    let remove = other.next_json().await;
+    assert_eq!(
+        remove["message"]["type"], "workspace_update",
+        "got {remove}"
+    );
+    assert_eq!(remove["message"]["payload"]["kind"], "remove");
+    assert_eq!(remove["message"]["payload"]["id"], "wks_order");
+
+    let fetched = ask(
+        &mut other,
+        json!({
+            "type": "fetch_agent_request",
+            "requestId": "f-after",
+            "agentId": "agt_order"
+        }),
+        "fetch_agent_response",
+    )
+    .await;
+    assert!(
+        fetched["agent"]["archivedAt"].as_str().is_some(),
+        "agent must already be archived when Remove arrives: {fetched}"
+    );
+    let listed = ask(
+        &mut other,
+        json!({ "type": "fetch_agents_request", "requestId": "l-after" }),
+        "fetch_agents_response",
+    )
+    .await;
+    let entries = listed["entries"].as_array().expect("entries");
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["agent"]["id"] == "agt_order"),
+        "archived agent must not remain in active directory: {listed}"
+    );
+    assert!(
+        daemon.state.provider_subagents.list("agt_order").is_empty(),
+        "provider subagents must already be forgotten when Remove arrives"
+    );
+
+    let answer = asker.next_json().await;
+    assert_eq!(
+        answer["message"]["type"], "paseo_worktree_archive_response",
+        "got {answer}"
+    );
+    assert_eq!(answer["message"]["payload"]["success"], true);
+    assert_eq!(
+        answer["message"]["payload"]["removedAgents"],
+        json!(["agt_order"])
+    );
+    assert!(!path.exists(), "directory is gone when response arrives");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_in_flight_does_not_block_ping_and_removes_directory_before_answering() {
+    let (_repo, path, home) = repo_with_record("wt-archive-offloop", "wks_offloop");
+    let daemon = start_seeded(home).await;
+    let mut ws = daemon.connect().await;
+
+    let gate = daemon.state.worktree_write.lock().await;
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "paseo_worktree_archive_request",
+            "requestId": "a-offloop",
+            "worktreePath": path.to_string_lossy(),
+            "scope": "workspace"
+        }
+    }))
+    .await;
+
+    ws.send(json!({ "type": "ping" })).await;
+    let pong = ws
+        .try_next_json(Duration::from_millis(500))
+        .await
+        .expect("socket must answer ping while worktree archive is in flight");
+    assert_eq!(pong["type"], "pong", "got {pong}");
+
+    ws.send(json!({
+        "type": "session",
+        "message": { "type": "daemon.get_status.request", "requestId": "st-offloop" }
+    }))
+    .await;
+    let status = ws
+        .try_next_json(Duration::from_millis(500))
+        .await
+        .expect("socket must answer status request while worktree archive is in flight");
+    assert_eq!(
+        status["message"]["type"], "daemon.get_status.response",
+        "got {status}"
+    );
+    assert!(path.exists(), "archive is still gated on worktree_write");
+
+    drop(gate);
+
+    let answer = ws.next_json().await;
+    assert_eq!(
+        answer["message"]["type"], "paseo_worktree_archive_response",
+        "got {answer}"
+    );
+    assert_eq!(answer["message"]["payload"]["requestId"], "a-offloop");
+    assert_eq!(answer["message"]["payload"]["success"], true);
+    assert!(
+        !path.exists(),
+        "directory must be gone before archive answers"
+    );
+
+    let update = ws.next_json().await;
+    assert_eq!(
+        update["message"]["type"], "workspace_update",
+        "got {update}"
+    );
+    assert_eq!(update["message"]["payload"]["kind"], "remove");
+    assert_eq!(update["message"]["payload"]["id"], "wks_offloop");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn archiving_a_workspace_request_in_flight_does_not_block_ping() {
+    let (_repo, path, home) = repo_with_record("wt-archive-ws-offloop", "wks_ws_offloop");
+    let daemon = start_seeded(home).await;
+    let mut ws = daemon.connect().await;
+
+    let gate = daemon.state.worktree_write.lock().await;
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "archive_workspace_request",
+            "requestId": "aw-offloop",
+            "workspaceId": "wks_ws_offloop"
+        }
+    }))
+    .await;
+
+    ws.send(json!({ "type": "ping" })).await;
+    let pong = ws
+        .try_next_json(Duration::from_millis(500))
+        .await
+        .expect("socket must answer ping while archive_workspace_request is in flight");
+    assert_eq!(pong["type"], "pong", "got {pong}");
+
+    drop(gate);
+
+    let answer = ws.next_json().await;
+    assert_eq!(
+        answer["message"]["type"], "archive_workspace_response",
+        "got {answer}"
+    );
+    assert_eq!(answer["message"]["payload"]["requestId"], "aw-offloop");
+    assert_eq!(answer["message"]["payload"]["error"], Value::Null);
+    assert!(answer["message"]["payload"]["archivedAt"].is_string());
+    assert!(
+        !path.exists(),
+        "directory must be gone before archive answers"
+    );
+
+    let update = ws.next_json().await;
+    assert_eq!(
+        update["message"]["type"], "workspace_update",
+        "got {update}"
+    );
+    assert_eq!(update["message"]["payload"]["kind"], "remove");
+    assert_eq!(update["message"]["payload"]["id"], "wks_ws_offloop");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_still_broadcasts_remove_when_the_asking_socket_disconnects() {
+    let (_repo, path, home) = repo_with_record("wt-archive-disconnect", "wks_disc");
+    let daemon = start_seeded(home).await;
+    let mut asker = daemon.connect().await;
+    let mut other = daemon.connect().await;
+
+    let gate = daemon.state.worktree_write.lock().await;
+    asker
+        .send(json!({
+            "type": "session",
+            "message": {
+                "type": "paseo_worktree_archive_request",
+                "requestId": "a-disc",
+                "worktreePath": path.to_string_lossy(),
+                "scope": "workspace"
+            }
+        }))
+        .await;
+    // Confirm the socket loop received and spawned the archive before disconnecting.
+    asker.send(json!({ "type": "ping" })).await;
+    let pong = asker
+        .try_next_json(Duration::from_millis(500))
+        .await
+        .expect("ping answered before disconnect");
+    assert_eq!(pong["type"], "pong");
+    drop(asker);
+
+    drop(gate);
+
+    let remove = other.next_json().await;
+    assert_eq!(
+        remove["message"]["type"], "workspace_update",
+        "got {remove}"
+    );
+    assert_eq!(remove["message"]["payload"]["kind"], "remove");
+    assert_eq!(remove["message"]["payload"]["id"], "wks_disc");
+    assert!(
+        !path.exists(),
+        "directory removed even after asker disconnected"
+    );
+
+    daemon.stop().await;
 }

@@ -48,6 +48,17 @@ pub struct Answered {
     pub notices: Vec<SessionMessage>,
 }
 
+/// What an archive request answered, its asker notices, and the broadcasts to announce after.
+pub struct ArchiveAnswered {
+    /// The correlated answer.
+    pub answer: SessionMessage,
+    /// Messages to send to the asking socket right after the answer, in order.
+    pub notices: Vec<SessionMessage>,
+    /// Broadcasts to publish on `state.push_events` after the asking socket has sent its answer
+    /// and notices (or immediately if the asking socket disconnected).
+    pub broadcasts: Vec<SessionMessage>,
+}
+
 /// One creation, resolved but not yet run.
 struct Plan {
     /// The repository root.
@@ -424,9 +435,13 @@ struct Target {
 }
 
 /// Answers one `paseo_worktree_archive_request`.
-async fn archive(state: &Arc<DaemonState>, request: &PaseoWorktreeArchiveRequest) -> Answered {
+pub async fn archive(
+    state: &Arc<DaemonState>,
+    request: &PaseoWorktreeArchiveRequest,
+) -> ArchiveAnswered {
     let mut notices = Vec::new();
-    let outcome = run_archive(state, request, &mut notices).await;
+    let mut broadcasts = Vec::new();
+    let outcome = run_archive(state, request, &mut notices, &mut broadcasts).await;
     let payload = match outcome {
         Ok(removed) => PaseoWorktreeArchivePayload {
             success: true,
@@ -441,11 +456,12 @@ async fn archive(state: &Arc<DaemonState>, request: &PaseoWorktreeArchiveRequest
             request_id: request.request_id.clone(),
         },
     };
-    Answered {
+    ArchiveAnswered {
         answer: SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveResponse(Box::new(
             PaseoWorktreeArchiveResponse { payload },
         ))),
         notices,
+        broadcasts,
     }
 }
 
@@ -453,11 +469,12 @@ async fn archive(state: &Arc<DaemonState>, request: &PaseoWorktreeArchiveRequest
 ///
 /// It runs the same teardown the worktree archive runs, scoped to one workspace id, and answers with
 /// the plain-string error upstream answers (`packages/server/src/server/session.ts:8380-8471`).
-async fn archive_workspace(
+pub async fn archive_workspace(
     state: &Arc<DaemonState>,
     request: &ArchiveWorkspaceRequest,
-) -> Answered {
+) -> ArchiveAnswered {
     let mut notices = Vec::new();
+    let mut broadcasts = Vec::new();
     let known = state
         .workspaces
         .read()
@@ -474,7 +491,7 @@ async fn archive_workspace(
             scope: Some(ArchiveScope::Workspace),
             delete_worktree_from_disk: None,
         };
-        run_archive(state, &derived, &mut notices)
+        run_archive(state, &derived, &mut notices, &mut broadcasts)
             .await
             .err()
             .map(|failure| failure.message)
@@ -493,7 +510,7 @@ async fn archive_workspace(
     } else {
         None
     };
-    Answered {
+    ArchiveAnswered {
         answer: SessionMessage::Known(KnownMessage::ArchiveWorkspaceResponse(Box::new(
             ArchiveWorkspaceResponse {
                 payload: ArchiveWorkspacePayload {
@@ -507,14 +524,17 @@ async fn archive_workspace(
             },
         ))),
         notices,
+        broadcasts,
     }
 }
 
-/// The archive itself: resolve, archive the records, the agents, and the directory.
+/// The archive itself: resolve, kill shells, archive the records and agents, remove the directory,
+/// and collect the removal notices.
 async fn run_archive(
     state: &Arc<DaemonState>,
     request: &PaseoWorktreeArchiveRequest,
     notices: &mut Vec<SessionMessage>,
+    broadcasts: &mut Vec<SessionMessage>,
 ) -> Result<Vec<String>, CheckoutError> {
     let _serial = state.worktree_write.lock().await;
     let workspaces = state.workspaces.read().await.clone();
@@ -537,18 +557,20 @@ async fn run_archive(
         archive_registry(state, &chosen)
             .await
             .map_err(|error| unknown(error.to_string()))?;
-        for id in &chosen {
-            let update = remove_update(id);
-            // Every connected socket learns the workspace is gone, not only the asker. The asker
-            // also receives the notice below, so it may see the same remove twice; a remove is
-            // idempotent by id (S11.5). Create, update and switch stay asker-only.
-            let _ = state.push_events.send(update.clone());
-            notices.push(update);
-        }
     }
+    // Archive agents (cancelling active turns, persisting archivedAt, and forgetting provider
+    // subagents) before removing the directory and before any socket hears `remove`.
     let agents = archived_agents(state, &chosen).await;
     if let (true, Some(root)) = (remove, &target.repo_root) {
         remove_directory(root, &target.path).await;
+    }
+    for id in &chosen {
+        let update = remove_update(id);
+        // Every connected socket learns the workspace is gone, not only the asker. The asker
+        // also receives the notice below, so it may see the same remove twice; a remove is
+        // idempotent by id (S11.5). Create, update and switch stay asker-only.
+        broadcasts.push(update.clone());
+        notices.push(update);
     }
     Ok(agents)
 }
@@ -753,7 +775,14 @@ async fn remove_directory(repo_root: &str, path: &str) {
     let removed = if git.worktree_remove(&root, &target).await.is_ok() {
         true
     } else {
-        safe_to_remove(&root, &target) && std::fs::remove_dir_all(&target).is_ok()
+        let root_for_fs = root.clone();
+        let target_for_fs = target.clone();
+        tokio::task::spawn_blocking(move || {
+            safe_to_remove(&root_for_fs, &target_for_fs)
+                && std::fs::remove_dir_all(&target_for_fs).is_ok()
+        })
+        .await
+        .unwrap_or(false)
     };
     if removed {
         let _ = git.worktree_prune(&root).await;
@@ -798,24 +827,39 @@ fn unknown(message: impl Into<String>) -> CheckoutError {
 }
 /// Answers the worktree requests this module serves, or `None` when the message is not one.
 pub async fn serve(state: &Arc<DaemonState>, message: &SessionMessage) -> Option<Answered> {
-    let workspaces = state.workspaces.read().await.clone();
     match message {
-        SessionMessage::Known(KnownMessage::PaseoWorktreeListRequest(request)) => Some(Answered {
-            answer: SessionMessage::Known(KnownMessage::PaseoWorktreeListResponse(Box::new(
-                list(&workspaces, request).await,
-            ))),
-            notices: Vec::new(),
-        }),
+        SessionMessage::Known(KnownMessage::PaseoWorktreeListRequest(request)) => {
+            let workspaces = state.workspaces.read().await.clone();
+            Some(Answered {
+                answer: SessionMessage::Known(KnownMessage::PaseoWorktreeListResponse(Box::new(
+                    list(&workspaces, request).await,
+                ))),
+                notices: Vec::new(),
+            })
+        }
         SessionMessage::Known(KnownMessage::CreatePaseoWorktreeRequest(request)) => {
+            let workspaces = state.workspaces.read().await.clone();
             Some(create(state, &workspaces, request).await)
         }
         SessionMessage::Known(KnownMessage::PaseoWorktreeArchiveRequest(request)) => {
-            Some(archive(state, request).await)
+            Some(finish_archive(state, archive(state, request).await))
         }
-        SessionMessage::Known(KnownMessage::ArchiveWorkspaceRequest(request)) => {
-            Some(archive_workspace(state, request).await)
-        }
+        SessionMessage::Known(KnownMessage::ArchiveWorkspaceRequest(request)) => Some(
+            finish_archive(state, archive_workspace(state, request).await),
+        ),
         _ => None,
+    }
+}
+
+/// Publishes an archive's broadcasts immediately when served synchronously rather than via the
+/// socket's deferred queue.
+fn finish_archive(state: &DaemonState, archived: ArchiveAnswered) -> Answered {
+    for update in archived.broadcasts {
+        let _ = state.push_events.send(update);
+    }
+    Answered {
+        answer: archived.answer,
+        notices: archived.notices,
     }
 }
 

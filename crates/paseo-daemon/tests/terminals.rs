@@ -1098,20 +1098,87 @@ async fn a_terminal_in_a_subdirectory_belongs_to_the_workspace_that_contains_it(
     assert_eq!(payload["terminal"]["cwd"], forwarded(&nested));
 }
 
+/// Subscribes a dedicated socket to a terminal's live binary output stream.
+async fn attach_live(ws: &mut Ws, terminal_id: &str) {
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "subscribe_terminal_request",
+            "requestId": "s-live",
+            "terminalId": terminal_id,
+            "restore": { "mode": "live" }
+        }
+    }))
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for subscribe_terminal_response"
+        );
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = ws.next_raw().await {
+            let frame: Value = serde_json::from_str(text.as_str()).expect("json frame");
+            if frame["message"]["type"] == "subscribe_terminal_response" {
+                assert_eq!(
+                    frame["message"]["payload"]["error"],
+                    Value::Null,
+                    "attach = {frame}"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Reads live binary terminal output until `needle` appears, returning the accumulated raw text.
+async fn read_stream_until(ws: &mut Ws, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        assert!(
+            Instant::now() < deadline,
+            "stream never emitted {needle:?}; seen = {seen:?}"
+        );
+        if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = ws.next_raw().await {
+            let frame = paseo_proto::binary::TerminalFrame::decode(&bytes).expect("terminal frame");
+            if frame.opcode == paseo_proto::binary::TerminalOpcode::Output {
+                seen.push_str(&String::from_utf8_lossy(&frame.payload));
+            }
+        }
+    }
+    seen
+}
+
 #[tokio::test]
 async fn capture_answers_the_same_plain_lines_for_both_strip_ansi_values() {
     let cwd = workspace_dir();
+    std::fs::write(cwd.join("sgr.txt"), b"\x1b[31mstrip-marker\x1b[0m\r\n")
+        .expect("write SGR fixture");
     let home = Harness::scratch_home();
     register_workspace(&home, &cwd, None);
     let harness = Harness::start_in(home, None).await;
     let mut ws = harness.connect().await;
     handshake(&mut ws).await;
+    let mut stream = harness.connect().await;
+    handshake(&mut stream).await;
     let terminal_id = create(&mut ws, &forwarded(&cwd), json!({}), "c-1").await["terminal"]["id"]
         .as_str()
         .expect("id")
         .to_string();
+    attach_live(&mut stream, &terminal_id).await;
 
-    type_into(&mut ws, &terminal_id, "echo strip-marker\r").await;
+    #[cfg(windows)]
+    let command = "type sgr.txt\r";
+    #[cfg(not(windows))]
+    let command = "cat sgr.txt\r";
+    type_into(&mut ws, &terminal_id, command).await;
+
+    let stream_output = read_stream_until(&mut stream, "strip-marker").await;
+    assert!(
+        stream_output.contains("\x1b[31m"),
+        "PTY stream must carry the real SGR sequence so capture actually exercises stripping; got {stream_output:?}"
+    );
+
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut ready = capture(&mut ws, &terminal_id, json!({})).await;
     while !ready["lines"].as_array().is_some_and(|lines| {
@@ -1124,24 +1191,33 @@ async fn capture_answers_the_same_plain_lines_for_both_strip_ansi_values() {
             Instant::now() < deadline,
             "capture never saw the output: {ready}"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         ready = capture(&mut ws, &terminal_id, json!({})).await;
     }
 
-    // Plain text only: a real SGR sequence cannot be emitted portably through cmd.exe/sh here.
-    // The escape-bearing contract lives in `session.rs`
-    // (`capture_lines_drop_a_real_sgr_sequence_regardless_of_strip_ansi`); honoring
-    // `stripAnsi:false` must update both tests.
+    // Pins today's contract: `ws::capture_terminal` ignores `stripAnsi` and always returns plain
+    // vt100 screen cells even when real SGR bytes entered the PTY. Implementing `stripAnsi: false`
+    // in `ws::capture_terminal` will fail this integration test.
     let plain = capture(&mut ws, &terminal_id, json!({ "stripAnsi": true })).await;
     let raw = capture(&mut ws, &terminal_id, json!({ "stripAnsi": false })).await;
     assert_eq!(
         plain["lines"], raw["lines"],
-        "the flag has no effect on a plain screen"
+        "capture currently returns identical plain cells for both stripAnsi values"
     );
-    assert!(plain["lines"].as_array().is_some_and(|lines| {
-        lines.iter().any(|line| {
-            line.as_str()
-                .is_some_and(|text| text.contains("strip-marker"))
-        })
-    }));
+    for (label, response) in [("stripAnsi: true", &plain), ("stripAnsi: false", &raw)] {
+        let lines = response["lines"].as_array().expect("lines");
+        assert!(
+            lines.iter().any(|line| {
+                line.as_str()
+                    .is_some_and(|text| text.contains("strip-marker"))
+            }),
+            "{label} missing strip-marker: {response}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.as_str().is_some_and(|text| text.contains('\x1b'))),
+            "{label} unexpectedly carried raw ANSI escapes: {response}"
+        );
+    }
 }

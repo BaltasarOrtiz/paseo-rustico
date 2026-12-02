@@ -198,29 +198,26 @@ impl ProviderSubagents {
     /// Forgets every child of one parent, answering one `remove` per child in list order
     /// (`store.ts:156-165`).
     pub fn delete_parent(&self, parent_agent_id: &str) -> Vec<ProviderSubagentUpdatePayload> {
-        // List order first, so the removes come out the way the sockets saw the children.
-        let children = self.list(parent_agent_id);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut timelines = self
             .timelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        // List order first, so the removes come out the way the sockets saw the children.
+        let children = sorted_children(&inner, &order, parent_agent_id);
         // A conversation can exist without a descriptor (a row that arrived first), so the
         // parent's whole key prefix goes, not only the listed children.
         let prefix = key(parent_agent_id, "");
+        inner.retain(|stored, _| !stored.starts_with(&prefix));
         timelines.retain(|stored, _| !stored.starts_with(&prefix));
         order.retain(|stored, _| !stored.starts_with(&prefix));
         children
             .into_iter()
-            .filter_map(|child| {
-                let stored = key(parent_agent_id, &child.id);
-                inner.remove(&stored)?;
-                Some(ProviderSubagentUpdatePayload::Remove {
-                    subscription_id: None,
-                    parent_agent_id: parent_agent_id.to_string(),
-                    subagent_id: child.id,
-                })
+            .map(|child| ProviderSubagentUpdatePayload::Remove {
+                subscription_id: None,
+                parent_agent_id: parent_agent_id.to_string(),
+                subagent_id: child.id,
             })
             .collect()
     }
@@ -362,25 +359,34 @@ impl ProviderSubagents {
     pub fn list(&self, parent_agent_id: &str) -> Vec<ProviderSubagentDescriptor> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut rows: Vec<ProviderSubagentDescriptor> = inner
-            .values()
-            .filter(|row| row.parent_agent_id == parent_agent_id)
-            .cloned()
-            .collect();
-        rows.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| {
-                    seen_at(&order, parent_agent_id, &left.id).cmp(&seen_at(
-                        &order,
-                        parent_agent_id,
-                        &right.id,
-                    ))
-                })
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        rows
+        sorted_children(&inner, &order, parent_agent_id)
     }
+}
+
+/// The children of one parent, sorted the way `list` serves them.
+fn sorted_children(
+    inner: &HashMap<String, ProviderSubagentDescriptor>,
+    order: &HashMap<String, u64>,
+    parent_agent_id: &str,
+) -> Vec<ProviderSubagentDescriptor> {
+    let mut rows: Vec<ProviderSubagentDescriptor> = inner
+        .values()
+        .filter(|row| row.parent_agent_id == parent_agent_id)
+        .cloned()
+        .collect();
+    rows.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| {
+                seen_at(order, parent_agent_id, &left.id).cmp(&seen_at(
+                    order,
+                    parent_agent_id,
+                    &right.id,
+                ))
+            })
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    rows
 }
 
 /// Folds one upsert onto whatever is stored (@@provider-subagents/store.ts:101-120@@).

@@ -728,6 +728,7 @@ async fn archived_agents(state: &Arc<DaemonState>, workspace_ids: &[String]) -> 
             continue;
         }
         crate::runner::cancel_turn(state, &agent.id).await;
+        crate::codex::session::forget(state, &agent.id);
         if crate::records::update_agent(state, &agent.id, |record| {
             crate::removal::archive_record(record, &now);
         })

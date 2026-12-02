@@ -8,7 +8,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::git_repo::{register_workspace, Repo};
 use common::{handshake, Harness, Ws};
@@ -802,6 +802,23 @@ async fn start_seeded(home: PaseoHome) -> SeededDaemon {
     }
 }
 
+async fn wait_until_workspace_archived(state: &DaemonState, workspace_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let archived = state.workspaces.read().await.iter().any(|workspace| {
+            workspace.workspace_id == workspace_id && workspace.archived_at.is_some()
+        });
+        if archived {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspace {workspace_id} was never marked archived in state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn an_archive_archives_its_agents_before_broadcasting_remove() {
     let (_repo, path, home) = repo_with_record("wt-archive-agent-order", "wks_order");
@@ -831,6 +848,10 @@ async fn an_archive_archives_its_agents_before_broadcasting_remove() {
             }
         }))
         .await;
+
+    // Wait until archive_registry has finished so run_archive is deterministically parked on
+    // agent_gate before asserting that no Remove broadcast escaped early.
+    wait_until_workspace_archived(&daemon.state, "wks_order").await;
 
     if let Some(early) = other.try_next_json(Duration::from_millis(200)).await {
         let fetched = ask(
@@ -901,6 +922,49 @@ async fn an_archive_archives_its_agents_before_broadcasting_remove() {
         json!(["agt_order"])
     );
     assert!(!path.exists(), "directory is gone when response arrives");
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_forgets_codex_history_locks_for_its_archived_agents() {
+    let (_repo, path, home) = repo_with_record("wt-archive-codex-forget", "wks_codex_forget");
+    seed_agent(&home, &path, "wks_codex_forget", "agt_codex_forget");
+    let daemon = start_seeded(home).await;
+    daemon.state.codex_history_locks.lock().unwrap().insert(
+        "agt_codex_forget".to_string(),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
+    assert!(daemon
+        .state
+        .codex_history_locks
+        .lock()
+        .unwrap()
+        .contains_key("agt_codex_forget"));
+
+    let mut ws = daemon.connect().await;
+    let answer = ask(
+        &mut ws,
+        json!({
+            "type": "paseo_worktree_archive_request",
+            "requestId": "a-codex-forget",
+            "worktreePath": path.to_string_lossy(),
+            "scope": "workspace"
+        }),
+        "paseo_worktree_archive_response",
+    )
+    .await;
+    assert_eq!(answer["success"], true, "answer = {answer}");
+    assert_eq!(answer["removedAgents"], json!(["agt_codex_forget"]));
+    assert!(
+        !daemon
+            .state
+            .codex_history_locks
+            .lock()
+            .unwrap()
+            .contains_key("agt_codex_forget"),
+        "codex_history_locks must drop entries for agents archived with a worktree"
+    );
 
     daemon.stop().await;
 }

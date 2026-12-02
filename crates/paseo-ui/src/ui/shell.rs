@@ -45,6 +45,8 @@ pub struct ShellState {
     pub terminal_ratio: f32,
     /// Shaped rows, measured size and focus of the terminal pane.
     pub terminal_pane: TerminalPane,
+    /// The diff view model `rune_kit` renders, kept in sync from `app.diff`.
+    pub diff_view: rune_kit::diff::DiffState,
     /// Workspace whose terminal directory was already requested.
     pub subscribed_terminals: Option<Option<String>>,
     /// Resize waiting for the debounce window.
@@ -73,6 +75,7 @@ impl ShellState {
             terminal_open: false,
             terminal_ratio: 0.62,
             terminal_pane: TerminalPane::default(),
+            diff_view: rune_kit::diff::DiffState::new(Vec::new()),
             subscribed_terminals: None,
             pending_terminal_resize: None,
             terminal_resize_due: 0.0,

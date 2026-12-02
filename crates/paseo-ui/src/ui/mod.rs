@@ -2,6 +2,10 @@
 
 pub mod app;
 pub mod composer;
+pub mod diff;
+pub mod explorer;
+pub mod file_view;
+pub mod git;
 pub mod shell;
 pub mod sidebar;
 pub mod terminal;

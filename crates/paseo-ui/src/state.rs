@@ -14,6 +14,7 @@ use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdatePayload};
 
 use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
 use crate::explorer::state::ExplorerState;
+use crate::files::state::FileState;
 use crate::terminal::state::TerminalState;
 
 pub use self::timeline::{
@@ -272,6 +273,8 @@ pub struct AppState {
     pub terminal: TerminalState,
     /// File explorer listings, expansion, pagination and selection.
     pub explorer: ExplorerState,
+    /// The open file, its content and its version stream.
+    pub files: FileState,
 }
 
 impl AppState {
@@ -280,13 +283,28 @@ impl AppState {
         Self::default()
     }
 
+    /// Records a connection that is not up and drops the terminal attachments it invalidates.
+    fn apply_connection_loss(&mut self, status: ConnectionStatus) -> Vec<ClientCommand> {
+        self.connection = status;
+        self.terminal.drop_attachments();
+        Vec::new()
+    }
+
+    /// Routes one explorer answer to the tree and to the viewer, which each decide whether it is
+    /// theirs.
+    fn apply_explorer(
+        &mut self,
+        answer: crate::data::explorer::ExplorerAnswer,
+    ) -> Vec<ClientCommand> {
+        self.explorer.apply(answer.clone());
+        self.files.apply_explorer(answer)
+    }
+
     /// Applies one incoming [`DaemonEvent`] and returns any follow-up [`ClientCommand`]s.
     pub fn apply_event(&mut self, event: DaemonEvent) -> Vec<ClientCommand> {
         match event {
             DaemonEvent::Connecting { url, attempt } => {
-                self.connection = ConnectionStatus::Connecting { url, attempt };
-                self.terminal.drop_attachments();
-                Vec::new()
+                self.apply_connection_loss(ConnectionStatus::Connecting { url, attempt })
             }
             DaemonEvent::Connected(info) => {
                 self.connection = ConnectionStatus::Online {
@@ -298,14 +316,10 @@ impl AppState {
                 self.commands_on_reconnect()
             }
             DaemonEvent::AuthRejected { reason } => {
-                self.connection = ConnectionStatus::AuthRejected { reason };
-                self.terminal.drop_attachments();
-                Vec::new()
+                self.apply_connection_loss(ConnectionStatus::AuthRejected { reason })
             }
             DaemonEvent::Disconnected { reason } => {
-                self.connection = ConnectionStatus::Offline { reason };
-                self.terminal.drop_attachments();
-                Vec::new()
+                self.apply_connection_loss(ConnectionStatus::Offline { reason })
             }
             DaemonEvent::WorkspacesLoaded {
                 entries,
@@ -364,13 +378,16 @@ impl AppState {
                 self.terminal.apply(event);
                 Vec::new()
             }
-            DaemonEvent::Explorer(answer) => {
-                self.explorer.apply(*answer);
+            DaemonEvent::Explorer(answer) => self.apply_explorer(*answer),
+            DaemonEvent::FileSubscribed(subscribed) => {
+                self.files.apply_subscribed(*subscribed);
                 Vec::new()
             }
-            DaemonEvent::FileSubscribed(_)
-            | DaemonEvent::FileChanged { .. }
-            | DaemonEvent::FileUnsubscribed { .. }
+            DaemonEvent::FileChanged {
+                subscription_id,
+                version,
+            } => self.files.apply_changed(&subscription_id, &version),
+            DaemonEvent::FileUnsubscribed { .. }
             | DaemonEvent::DiffSubscribed { .. }
             | DaemonEvent::DiffRefused { .. }
             | DaemonEvent::DiffRevision(_)

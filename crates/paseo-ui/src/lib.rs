@@ -2,6 +2,7 @@
 
 pub mod data;
 pub mod explorer;
+pub mod files;
 pub mod fonts;
 pub mod state;
 pub mod terminal;

@@ -176,7 +176,7 @@ T2. Diff wire and binary frame decode: subscribe/unsubscribe, slot map, LEB128 r
 T3. Git wire: checkout status and check details, error surfacing. S2, S6, S8, S9. Route: inline. Status: done (`4ff3c0519`).
     Files: `crates/paseo-ui/src/data/git.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
-T4. Explorer domain state: listing cache, lazy expansion, client pagination, hidden toggle, generation refresh, selection. S3, S9. Route: inline. Status: pending.
+T4. Explorer domain state: listing cache, lazy expansion, client pagination, hidden toggle, generation refresh, selection. S3, S9. Route: inline. Status: done (`161a9b4a1`).
     Files: `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/explorer/state/tests.rs`, `crates/paseo-ui/src/explorer/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
 T5. File viewer domain state: subscription lifecycle, size budget, text/image/binary/missing/error, revision. S4, S9. Route: inline. Status: pending.
@@ -344,3 +344,12 @@ L7 (T3 done `4ff3c0519`): added `data::git` with the checkout status and pull-re
     two events that carry their payloads verbatim, plus `handle_git` as the dispatcher. RED observed: 152
     passed / 4 failed against the stubs. GREEN observed: 156 unit + 7 loopback; the new loopback initialises
     a real repository, commits a file, dirties the tree and asserts the reported branch and dirt.
+
+L8 (T4 done `161a9b4a1`): added `explorer::state::ExplorerState`: one workspace's listings cached by path,
+    lazy expansion that requests a directory the first time it opens, a `PAGE = 200` client-side page
+    with a "Show more" row, dot entries hidden behind a UI-only toggle, refresh that bumps a generation
+    and re-requests the root plus every expanded directory, and a flattened row list. The explorer answer
+    now carries its request id and `ClientCommand::ReadDirectory`/`ReadFile` carry the caller's id,
+    because a generation alone cannot tell the answer of a replaced request from the current one; this is
+    the only change to T1's committed surface. RED observed: 8 failed against the stubs. GREEN observed:
+    164 unit + 7 loopback passed, `fmt` clean, `clippy --all-targets` 0 warnings.

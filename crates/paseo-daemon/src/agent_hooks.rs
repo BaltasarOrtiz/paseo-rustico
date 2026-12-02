@@ -6,11 +6,198 @@
 //! marker-based and idempotent, preserves the user's entries, and is gated by
 //! `enableTerminalAgentHooks`.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, Serializer};
+use serde::{Deserialize, Serialize};
+
+/// An ordered JSON object preserving insertion order of its entries.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct OrderedObject(Vec<(String, OrderedValue)>);
+
+impl OrderedObject {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn get(&self, key: &str) -> Option<&OrderedValue> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut OrderedValue> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: String, value: OrderedValue) {
+        if let Some((_, existing)) = self.0.iter_mut().find(|(k, _)| k == &key) {
+            *existing = value;
+        } else {
+            self.0.push((key, value));
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: &str,
+        default: impl FnOnce() -> OrderedValue,
+    ) -> &mut OrderedValue {
+        if let Some(pos) = self.0.iter().position(|(k, _)| k == key) {
+            return &mut self.0[pos].1;
+        }
+        self.0.push((key.to_string(), default()));
+        &mut self.0.last_mut().expect("entry was just pushed").1
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(pos) = self.0.iter().position(|(k, _)| k == key) {
+            self.0.remove(pos);
+        }
+    }
+}
+
+impl Serialize for OrderedObject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+/// A JSON value whose objects preserve their original key order on round-trip.
+#[derive(Debug, Clone, PartialEq)]
+enum OrderedValue {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Self>),
+    Object(OrderedObject),
+}
+
+impl OrderedValue {
+    fn get(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(object) => object.get(key),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Self> {
+        match self {
+            Self::Object(object) => object.get_mut(key),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_array_mut(&mut self) -> Option<&mut Vec<Self>> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_object_mut(&mut self) -> Option<&mut OrderedObject> {
+        match self {
+            Self::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for OrderedValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Number(value) => value.serialize(serializer),
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Array(items) => items.serialize(serializer),
+            Self::Object(object) => object.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedValueVisitor;
+
+        impl<'de> Visitor<'de> for OrderedValueVisitor {
+            type Value = OrderedValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Bool(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(OrderedValue::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(OrderedValue::Number)
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OrderedValue::String(value.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OrderedValue::String(value))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(OrderedValue::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut object = OrderedObject::new();
+                while let Some((key, value)) = map.next_entry::<String, OrderedValue>()? {
+                    object.insert(key, value);
+                }
+                Ok(OrderedValue::Object(object))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedValueVisitor)
+    }
+}
 
 /// The literal every installed wrapper contains, so its owner can find it again.
 fn marker(provider: &Provider) -> String {
@@ -169,39 +356,48 @@ fn windows_command(provider: &Provider, event: &str) -> String {
 }
 
 /// One event's entry, with an empty matcher like upstream's.
-fn hook_entry(provider: &Provider, event: &str) -> Value {
-    let mut command = Map::new();
-    command.insert("type".to_string(), Value::String("command".to_string()));
+fn hook_entry(provider: &Provider, event: &str) -> OrderedValue {
+    let mut command = OrderedObject::new();
+    command.insert(
+        "type".to_string(),
+        OrderedValue::String("command".to_string()),
+    );
     command.insert(
         "command".to_string(),
-        Value::String(posix_command(provider, event)),
+        OrderedValue::String(posix_command(provider, event)),
     );
     if provider.windows_command {
         command.insert(
             "commandWindows".to_string(),
-            Value::String(windows_command(provider, event)),
+            OrderedValue::String(windows_command(provider, event)),
         );
     }
-    command.insert("timeout".to_string(), Value::from(10));
-    serde_json::json!({
-        "matcher": "",
-        "hooks": [Value::Object(command)],
-    })
+    command.insert(
+        "timeout".to_string(),
+        OrderedValue::Number(serde_json::Number::from(10)),
+    );
+    let mut entry = OrderedObject::new();
+    entry.insert("matcher".to_string(), OrderedValue::String(String::new()));
+    entry.insert(
+        "hooks".to_string(),
+        OrderedValue::Array(vec![OrderedValue::Object(command)]),
+    );
+    OrderedValue::Object(entry)
 }
 
 /// Whether an entry is one of ours, by the marker inside either command form.
-fn entry_has_marker(provider: &Provider, entry: &Value) -> bool {
+fn entry_has_marker(provider: &Provider, entry: &OrderedValue) -> bool {
     let marker = marker(provider);
     entry
         .get("hooks")
-        .and_then(Value::as_array)
+        .and_then(OrderedValue::as_array)
         .is_some_and(|hooks| {
             hooks.iter().any(|hook| {
                 ["command", "commandWindows", "command_windows"]
                     .iter()
                     .any(|field| {
-                        hook.get(*field)
-                            .and_then(Value::as_str)
+                        hook.get(field)
+                            .and_then(OrderedValue::as_str)
                             .is_some_and(|value| value.contains(&marker))
                     })
             })
@@ -209,13 +405,15 @@ fn entry_has_marker(provider: &Provider, entry: &Value) -> bool {
 }
 
 /// Reads a hook file, treating an absent one as an empty object.
-fn load_root(path: &Path) -> Result<Value, AgentHookError> {
+fn load_root(path: &Path) -> Result<OrderedValue, AgentHookError> {
     match fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|source| AgentHookError::Invalid {
             path: path.to_path_buf(),
             source,
         }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(OrderedValue::Object(OrderedObject::new()))
+        }
         Err(source) => Err(AgentHookError::Io {
             path: path.to_path_buf(),
             source,
@@ -224,7 +422,7 @@ fn load_root(path: &Path) -> Result<Value, AgentHookError> {
 }
 
 /// Writes a hook file as two-space JSON with a trailing newline, like upstream.
-fn write_root(path: &Path, root: &Value) -> Result<(), AgentHookError> {
+fn write_root(path: &Path, root: &OrderedValue) -> Result<(), AgentHookError> {
     let mut text =
         serde_json::to_string_pretty(root).map_err(|source| AgentHookError::Invalid {
             path: path.to_path_buf(),
@@ -247,17 +445,13 @@ fn install_provider(provider: &Provider, dir: &Path) -> Result<bool, AgentHookEr
     let object = root
         .as_object_mut()
         .ok_or_else(|| AgentHookError::NotObject { path: path.clone() })?;
-    let hooks = object
-        .entry("hooks".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks = object.get_or_insert_with("hooks", || OrderedValue::Object(OrderedObject::new()));
     let hooks = hooks
         .as_object_mut()
         .ok_or_else(|| AgentHookError::NotObject { path: path.clone() })?;
     let mut changed = false;
     for event in provider.events {
-        let list = hooks
-            .entry((*event).to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
+        let list = hooks.get_or_insert_with(event, || OrderedValue::Array(Vec::new()));
         let list = list
             .as_array_mut()
             .ok_or_else(|| AgentHookError::NotArray {
@@ -266,7 +460,7 @@ fn install_provider(provider: &Provider, dir: &Path) -> Result<bool, AgentHookEr
             })?;
         // Replace our own entry instead of skipping it, so a stale wrapper is healed
         // (`claude/claude-settings.ts:38-46`).
-        let mut fresh: Vec<Value> = list
+        let mut fresh: Vec<OrderedValue> = list
             .iter()
             .filter(|entry| !entry_has_marker(provider, entry))
             .cloned()
@@ -290,13 +484,13 @@ fn uninstall_provider(provider: &Provider, dir: &Path) -> Result<bool, AgentHook
         return Ok(false);
     }
     let mut root = load_root(&path)?;
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+    let Some(hooks) = root.get_mut("hooks").and_then(OrderedValue::as_object_mut) else {
         return Ok(false);
     };
     let mut emptied = Vec::new();
     let mut changed = false;
     for event in provider.events {
-        let Some(list) = hooks.get_mut(*event).and_then(Value::as_array_mut) else {
+        let Some(list) = hooks.get_mut(event).and_then(OrderedValue::as_array_mut) else {
             continue;
         };
         let before = list.len();
@@ -320,6 +514,7 @@ fn uninstall_provider(provider: &Provider, dir: &Path) -> Result<bool, AgentHook
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     struct Scratch(PathBuf);
 
@@ -390,6 +585,139 @@ mod tests {
         assert_eq!(stop[0]["hooks"][0]["command"], "echo user");
         assert!(restored["hooks"].get("Notification").is_none());
         assert!(!uninstall_provider(&CLAUDE, &dir.0).expect("second uninstall"));
+    }
+
+    fn top_level_keys(raw: &str) -> Vec<&str> {
+        raw.lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("  \"")?;
+                let (key, _) = rest.split_once("\":")?;
+                Some(key)
+            })
+            .collect()
+    }
+
+    fn hooks_event_keys(raw: &str) -> Vec<&str> {
+        let mut in_hooks = false;
+        let mut keys = Vec::new();
+        for line in raw.lines() {
+            if line == "  \"hooks\": {" {
+                in_hooks = true;
+                continue;
+            }
+            if in_hooks && line.starts_with("  }") {
+                break;
+            }
+            if in_hooks {
+                if let Some(rest) = line.strip_prefix("    \"") {
+                    if let Some((key, _)) = rest.split_once("\":") {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn install_and_uninstall_preserve_key_order() {
+        let dir = Scratch::new();
+        let path = dir.0.join("settings.json");
+        let seed = concat!(
+            "{\n",
+            "  \"zebra\": {\n",
+            "    \"second\": 2,\n",
+            "    \"first\": 1\n",
+            "  },\n",
+            "  \"alpha\": true,\n",
+            "  \"hooks\": {\n",
+            "    \"Stop\": [\n",
+            "      {\n",
+            "        \"hooks\": [\n",
+            "          {\n",
+            "            \"command\": \"echo user\",\n",
+            "            \"type\": \"command\"\n",
+            "          }\n",
+            "        ],\n",
+            "        \"matcher\": \"\"\n",
+            "      }\n",
+            "    ],\n",
+            "    \"CustomEvent\": [\n",
+            "      {\n",
+            "        \"matcher\": \"keep\",\n",
+            "        \"hooks\": [\n",
+            "          {\n",
+            "            \"timeout\": 5,\n",
+            "            \"command\": \"echo custom\",\n",
+            "            \"type\": \"command\"\n",
+            "          }\n",
+            "        ]\n",
+            "      }\n",
+            "    ]\n",
+            "  },\n",
+            "  \"middle\": {\n",
+            "    \"zKey\": \"last\",\n",
+            "    \"aKey\": null\n",
+            "  }\n",
+            "}\n",
+        );
+        fs::write(&path, seed).expect("seed user settings");
+
+        assert!(install_provider(&CLAUDE, &dir.0).expect("install"));
+        let installed_raw = fs::read_to_string(&path).expect("read installed");
+        assert_eq!(
+            top_level_keys(&installed_raw),
+            vec!["zebra", "alpha", "hooks", "middle"],
+            "top-level key order changed on install:\n{installed_raw}"
+        );
+        assert_eq!(
+            hooks_event_keys(&installed_raw),
+            vec![
+                "Stop",
+                "CustomEvent",
+                "UserPromptSubmit",
+                "StopFailure",
+                "SessionEnd",
+                "Notification",
+            ],
+            "hooks event key order changed on install:\n{installed_raw}"
+        );
+        assert!(
+            installed_raw.find("\"second\": 2").unwrap()
+                < installed_raw.find("\"first\": 1").unwrap(),
+            "nested zebra key order changed:\n{installed_raw}"
+        );
+        assert!(
+            installed_raw.find("\"zKey\": \"last\"").unwrap()
+                < installed_raw.find("\"aKey\": null").unwrap(),
+            "nested middle key order changed:\n{installed_raw}"
+        );
+        assert!(
+            installed_raw.find("\"command\": \"echo user\"").unwrap()
+                < installed_raw.find("\"matcher\": \"\"").unwrap(),
+            "foreign Stop entry key order changed:\n{installed_raw}"
+        );
+
+        assert!(!install_provider(&CLAUDE, &dir.0).expect("second install"));
+        assert_eq!(fs::read_to_string(&path).expect("reread"), installed_raw);
+
+        assert!(uninstall_provider(&CLAUDE, &dir.0).expect("uninstall"));
+        let restored_raw = fs::read_to_string(&path).expect("read restored");
+        assert_eq!(
+            restored_raw, seed,
+            "uninstall should restore exact key order and foreign entries"
+        );
+    }
+
+    #[test]
+    fn ordered_value_deduplicates_duplicate_keys_and_preserves_primitives() {
+        let input = r#"{"z":1,"neg":-7,"flt":2.5,"flag":false,"empty":null,"arr":[1,"two",{"b":1,"a":2}],"z":9}"#;
+        let parsed: OrderedValue = serde_json::from_str(input).expect("parse ordered value");
+        let serialized = serde_json::to_string(&parsed).expect("serialize ordered value");
+        assert_eq!(
+            serialized,
+            r#"{"z":9,"neg":-7,"flt":2.5,"flag":false,"empty":null,"arr":[1,"two",{"b":1,"a":2}]}"#
+        );
     }
 
     #[test]

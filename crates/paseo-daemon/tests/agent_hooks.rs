@@ -184,3 +184,93 @@ async fn a_live_patch_installs_and_removes_only_our_entries() {
     assert_eq!(stop.len(), 1, "our entry is gone: {restored}");
     assert_eq!(stop[0]["hooks"][0]["command"], "echo user");
 }
+
+fn top_level_keys(raw: &str) -> Vec<&str> {
+    raw.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("  \"")?;
+            let (key, _) = rest.split_once("\":")?;
+            Some(key)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_live_patch_preserves_key_order_on_install_and_uninstall() {
+    let _guard = ENV_LOCK.lock().await;
+    let scratch = Scratch::new();
+    let seed = concat!(
+        "{\n",
+        "  \"zebra\": {\n",
+        "    \"second\": 2,\n",
+        "    \"first\": 1\n",
+        "  },\n",
+        "  \"alpha\": \"keep\",\n",
+        "  \"hooks\": {\n",
+        "    \"Stop\": [\n",
+        "      {\n",
+        "        \"matcher\": \"\",\n",
+        "        \"hooks\": [\n",
+        "          {\n",
+        "            \"command\": \"echo user\",\n",
+        "            \"type\": \"command\"\n",
+        "          }\n",
+        "        ]\n",
+        "      }\n",
+        "    ],\n",
+        "    \"CustomEvent\": []\n",
+        "  },\n",
+        "  \"middle\": false\n",
+        "}\n",
+    );
+    std::fs::write(scratch.claude_settings(), seed).expect("seed user settings");
+
+    let harness = Harness::start().await;
+    let mut ws = harness.connect().await;
+    handshake(&mut ws).await;
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "set_daemon_config_request",
+            "requestId": "order-on",
+            "config": { "enableTerminalAgentHooks": true }
+        }
+    }))
+    .await;
+    let reply = response(&mut ws, "set_daemon_config_response").await;
+    assert_eq!(reply["type"], "set_daemon_config_response");
+
+    let installed = std::fs::read_to_string(scratch.claude_settings()).expect("read installed");
+    assert_eq!(
+        top_level_keys(&installed),
+        vec!["zebra", "alpha", "hooks", "middle"],
+        "install reordered top-level keys:\n{installed}"
+    );
+    assert!(
+        installed.find("\"second\": 2").unwrap() < installed.find("\"first\": 1").unwrap(),
+        "install reordered nested keys:\n{installed}"
+    );
+    assert!(
+        installed.find("\"Stop\":").unwrap() < installed.find("\"CustomEvent\":").unwrap(),
+        "install reordered hooks event keys:\n{installed}"
+    );
+
+    ws.send(json!({
+        "type": "session",
+        "message": {
+            "type": "set_daemon_config_request",
+            "requestId": "order-off",
+            "config": { "enableTerminalAgentHooks": false }
+        }
+    }))
+    .await;
+    let reply = response(&mut ws, "set_daemon_config_response").await;
+    assert_eq!(reply["type"], "set_daemon_config_response");
+
+    let restored = std::fs::read_to_string(scratch.claude_settings()).expect("read restored");
+    assert_eq!(
+        restored, seed,
+        "uninstall should restore the exact key order and foreign entries"
+    );
+}

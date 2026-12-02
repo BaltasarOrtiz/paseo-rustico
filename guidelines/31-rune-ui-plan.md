@@ -56,8 +56,48 @@ crates/paseo-ui/
   headless.rs      tooling entry: --snap, --tree, --script
 ```
 
-`paseo-ui` depends on `paseo-proto` only. It never links the daemon; it is a client, so the
-same binary runs against a local or remote daemon.
+`paseo-ui` depends on `paseo-proto` and, for local endpoint discovery, `paseo-store`. It
+never links the daemon in production (the daemon is a dev-dependency of the in-process
+integration tests); it is a client, so the same binary runs against a local or remote daemon.
+
+### 3.1 Shipped vertical slice (2026-12-02)
+
+What T1-T7 actually landed, and where it diverges from the layout above:
+
+```text
+crates/paseo-ui/
+  src/fonts.rs          Inter + OpenMono v1.001 (SIL OFL, bundled) via AppSpec::fonts/families
+  src/data/             discovery (pid -> PASEO_LISTEN -> config -> 127.0.0.1:6767, ws:// only)
+  src/data/client.rs    ClientHandle on tokio-tungstenite, no TLS, hello + subscriptions + RPCs
+  src/state.rs          pure AppState: connection, five-bucket status, project grouping
+  src/state/timeline.rs projected timeline reducer (tail/head, tool upsert, seq catch-up)
+  src/state/fixtures.rs deterministic demo/streaming/offline/empty scenes
+  src/ui/theme.rs       rune_theme_opencode::kit adapter + Paseo status-dot semantics
+  src/ui/shell.rs       ShellState, SplitView + Toolbar, AppSpec (fonts, setup, poll, scenes)
+  src/ui/sidebar.rs     connection pill, project sections, workspace/agent rows with dots
+  src/ui/timeline.rs    projected timeline view (markdown, tools, todos, compaction, head)
+  src/ui/composer.rs    TextArea + Send/Stop
+  src/ui/app.rs         live bridge (client thread + poll drain) and --scene fixtures
+  tests/                daemon client loopback tests + e2e headless shell test
+```
+
+Divergences from sections 3-7, recorded rather than silently absorbed:
+
+- There is no `paseo-ui-kit` crate yet. The slice uses `rune-kit` components and the OpenCode
+theme kit directly; the Paseo token table (section 4) is not implemented, and mono is OpenMono
+rather than IBM Plex Mono.
+- The route tree (section 7) is deferred: the slice is one split view (sidebar + agent pane),
+with no URL/host segments, terminal, file tree, diff, palette or settings screens.
+- The timeline uses a plain scroll viewport with `ScrollSpec::stick_bottom`, not the growth stack
+of section 6; virtualization waits for real session sizes.
+- The composer sends `send_agent_message_request` and cancels with `cancel_agent_request`, but
+permission decisions stay read-only behind a banner in this slice.
+- `--snap`, `--tree` and `--script` are Rune's own flags, verified against the real binary;
+there is no committed golden corpus yet.
+
+Verification for the slice: `fmt`, `clippy -D warnings`, and unit + loopback + e2e headless
+tests in `crates/paseo-ui`, plus the root workspace suite; a real offscreen PNG and element
+tree from `paseo-ui.exe --scene demo`.
 
 ## 4. Design token mapping
 

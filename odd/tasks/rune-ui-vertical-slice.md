@@ -61,15 +61,22 @@ S10. Tests (RED-first) and headless verification:
      - Binary consumer probe invokes compiled `paseo-ui.exe` with `--snap`, `--tree`, and `--script` (output to `%TEMP%`, verified and cleaned up).
 
 S11. Deliberate divergences, filled with evidence as each unit lands (never silently):
-     1. The shell is exposed through `crates/paseo-ui/src/ui/shell.rs::app_spec()`; `src/main.rs` still boots the T1 placeholder because the ledger assigns `src/main.rs` to T5.
+     1. `src/main.rs` boots `ui::app_spec()` (T5), which wires fonts, the live bridge and the `--scene` fixtures.
      2. Toolbar controls live in the trailing group: a control placed with `Toolbar::leading` sits in the Windows titlebar drag region and never receives the press (observed: `find` resolved the button, state never toggled).
      3. Headless shell tests live in `crates/paseo-ui/src/ui/tests.rs` behind `#[cfg(test)]` instead of inline test modules, so the four production files stay the review surface.
      4. `crate::state::fixtures` became `pub(crate)` so the UI tests reuse the deterministic `demo`/`streaming`/`offline`/`empty` scenes instead of duplicating fixtures.
-     5. The shell's main pane is a facts + placeholder pane; the projected timeline and composer are T5's files.
+     5. The main pane is a facts header over the projected timeline and the docked composer.
      6. `AppSpec::setup` returns immediately under `rune::is_headless()`, so headless tests and snapshot probes never dial a real daemon; the live bridge only starts in a real window.
      7. The WebSocket client runs on a dedicated single-thread Tokio runtime thread created in `setup`; `poll` drains `ClientHandle::try_recv` and returns `changed`.
-     8. The composer draft is a `TextEdit` owned by `ShellState`; `AppState::composer.draft` keeps the domain copy used for optimistic rollback, so the two are synchronized only on submit.
+     8. The composer draft is a `TextEdit` owned by `ShellState`; `send_prompt` copies it into `AppState::composer.draft` and then calls `AppState::submit_draft`, so the live path shares the uuid ids, `pending_drafts` rollback and `Interrupt` semantics of the tested domain path. `poll` copies a restored draft back into the `TextEdit`.
      9. `ShellState::dispatch` queues commands in an observable `outbox` when no live client is attached, which is how headless tests assert RPC intent without a daemon.
+     10. Deferred after review: `AppState::last_error` (discovery/TLS and unmatched RPC failures) has no banner in the shell yet.
+     11. Deferred after review: the workspace row shows the directory but not the branch, and the agent row's subtitle shows provider and lifecycle only.
+     12. Deferred after review: on first connect the selection sync can emit a duplicate `SetTimelineSubscription` + `FetchTimeline` pair, because `apply_agents_loaded` already selects an agent before `poll` runs.
+     13. Deferred after review: the WS runtime thread never sends `Disconnect`; it lives until process exit, which is acceptable for a single-window desktop binary but not for a future multi-window host.
+     14. Deferred after review: sending while a turn streams flushes the head, so one assistant reply can split into two rows; it is honest about the message boundary but not yet coalesced.
+     15. Deferred after review: the live echo fallback matches by text FIFO (the same heuristic the daemon projection uses); a missed echo plus a repeated identical prompt can pair the wrong rows. The id path remains authoritative.
+     16. The e2e test declares `tests/e2e_headless.rs` as both the integration test and a `[[bin]] fake-claude`, so Cargo prints a "file present in multiple build targets" manifest warning; the manifest documents it, and sharing the file keeps the fake provider and the assertions in lockstep.
 
 S12. Closure: full verification across both the root workspace (`fmt`, `clippy`, `test --workspace`) and `crates/paseo-ui` (`fmt`, `clippy`, `test`, `build`), real headless binary probe (`--snap`, `--tree`, `--script`), independent read-only review of the complete diff, one bounded correction batch, scoped recheck, docs update (`guidelines/31-rune-ui-plan.md`), and Engram closure summary. High-risk items expected to fire: (3) contracts others consume (daemon WS wire protocol), (4) concurrency (background tokio WS loop + Rune `Waker`/channel bridge), (5) delivery/environment (new standalone crate with pinned Rune git rev, OpenMono binary font assets + OFL license).
 
@@ -90,10 +97,10 @@ T4. Opencode + OpenMono theme adapter and desktop split shell with workspaces/ag
 T5. Live projected timeline view, prompt composer, and Rune `AppSpec` live bridge. S2, S3, S4, S8, S9, S10. Route: inline (single unit). Status: done (`f91e2f84f`).
     Files: `crates/paseo-ui/src/ui/timeline.rs`, `crates/paseo-ui/src/ui/composer.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/main.rs`.
 
-T6. End-to-end headless UI integration test and compiled binary probe against live in-process fake-provider daemon. S2, S5, S6, S7, S8, S10. Route: delegated. Status: pending.
-    Files: `crates/paseo-ui/tests/e2e_headless.rs`.
+T6. End-to-end headless UI integration test and compiled binary probe against live in-process fake-provider daemon. S2, S5, S6, S7, S8, S10. Route: delegated (writer). Status: done (`801bd0adc`).
+    Files: `crates/paseo-ui/tests/e2e_headless.rs`, `crates/paseo-ui/Cargo.toml`.
 
-T7. Closure: full verification, binary headless probe, independent read-only review, bounded fix batch, scoped recheck, docs update, and ledger record. S1, S10, S11, S12. Route: inline. Status: pending.
+T7. Closure: full verification, binary headless probe, independent read-only review, bounded fix batch, scoped recheck, docs update, and ledger record. S1, S10, S11, S12. Route: inline. Status: done (`8b9776389`, `c129e9872`, `058691e21`, closure commit).
     Files: `odd/tasks/rune-ui-vertical-slice.md`, `guidelines/31-rune-ui-plan.md`.
 
 ## Log
@@ -246,3 +253,13 @@ L8 (T5 done `f91e2f84f`): Implemented `ui::timeline` (scrollable `ScrollSpec::st
 RED observed (mutation check): with `send_prompt` and `load_older` stubbed to early-return, `cargo test --lib` reported `53 passed; 2 failed` (`composer_send_queues_prompt_and_optimistic_row`, `load_older_requests_the_previous_page_with_the_timeline_cursor`).
 GREEN observed: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` 0 warnings, `cargo test --no-fail-fast` 59 passed / 0 failed / 0 ignored (55 unit + 4 integration), `cargo build` clean. Real headless binary probe: `paseo-ui.exe --scene demo --snap shell.png --size 1120x720` rendered on DX12 (NVIDIA GeForce GTX 1070), 150 layout nodes, 545 glyphs, PNG 155,193 B in `%TEMP%\paseo-ui-t5` (scratch removed after verification).
 
+L9 (T6 done `801bd0adc`, delegated writer): `tests/e2e_headless.rs` (532 lines) starts an in-process `paseo-daemon` on a scratch `PASEO_HOME` and loopback port, connects the real `ClientHandle`, folds `DaemonEvent`s through `AppState::apply_event`, drives the real Rune view, sends a prompt through the composer's Send button, asserts the streamed answer in the domain state and the element tree, and renders a valid offscreen PNG (`Gpu::headless` + `Renderer` + `write_png`, ≥10 KB, signature checked) into `%TEMP%` before deleting it. A fake provider (stream-json, never `claude`/`codex`) is declared as `[[bin]] fake-claude` sharing the test file (`#[cfg(test)]`/`#[cfg(not(test))]` split); this produces Cargo's duplicate-target manifest warning, recorded in S11 #16. RED observed by the writer: turn never completes with a real provider absent (`timed out waiting for the accepted prompt and its answer`); GREEN: 60 tests (55 unit + 4 loopback + 1 e2e).
+The writer reported one defect it could not fix inside its surfaces: the optimistic user row survived next to the daemon echo, so the prompt rendered twice.
+
+L10 (T7 done, review + bounded correction): the independent read-only review of `ba5871680..HEAD` returned **FAIL** with three blockers, all reproduced before fixing:
+1. `ui::shell::send_prompt` minted `ui-<counter>` ids, but the daemon keys message receipts on `agent:messageId` in memory and acknowledges a repeat without running a turn, so a restarted app's first prompt was silently dropped; it also bypassed `AppState::submit_draft` (uuid ids, `pending_drafts` rollback, `Interrupt` while running). Fixed in `c129e9872` by delegating to `submit_draft` and restoring a rejected draft into the `TextEdit` from `poll`; `next_local_id` removed. Test `prompt_ids_are_unique_across_shell_instances` fails on the old ids.
+2. `derive_agent_bucket` treated `status == "error"` as `Failed`, while upstream `deriveAgentStateBucket` only fails on an unread error (`requires_attention && reason == "error"`), so an acknowledged error stayed red. Fixed in `c129e9872`; the unit test now pins `Done`.
+3. S8's centered `max_w(820.0)` timeline and composer were never implemented. Fixed in `c129e9872` with keyed 820pt columns (`TIMELINE_COLUMN_KEY`, `COMPOSER_COLUMN_KEY`); `timeline_and_composer_columns_are_centered_at_820` fails on the previous `w_full` layout.
+The batch also appended the pending-permission banner instead of replacing the timeline, added the tool status badge next to the detail, and wired `ShellState::reasoning_open` so reasoning rows actually expand (`058691e21`, `reasoning_rows_render_their_body_only_when_expanded`).
+RED observed for the batch: `54 passed; 4 failed` (`derive_agent_bucket_covers_all_five_buckets_and_precedence`, `composer_send_queues_prompt_and_optimistic_row`, `prompt_ids_are_unique_across_shell_instances`, `timeline_and_composer_columns_are_centered_at_820`). GREEN after the batch: `fmt --check` clean, `clippy --all-targets -- -D warnings` 0 warnings, `cargo test --no-fail-fast` 64 passed / 0 failed / 0 ignored (59 unit + 4 loopback + 1 e2e), `cargo build` clean.
+Closure verification: root workspace `fmt --all --check` clean, `clippy --workspace --all-targets -D warnings` 0 warnings, `test --workspace --no-fail-fast` 60 suites with no failures; `crates/paseo-ui` as above; real binary probe `paseo-ui.exe --scene demo --script [] --snap shell.png --tree tree.json --size 1120x720` exit 0 on DX12 (NVIDIA GeForce GTX 1070), 153 layout nodes, 554 glyphs, PNG 156,874 B, accessibility tree 165,493 B, scratch removed; `Cargo.lock` has no TLS crate; `.gitignore` untouched and unstaged throughout. Deferred review advisories are recorded in S11 #10-#15 instead of being silently dropped.

@@ -99,6 +99,41 @@ Verification for the slice: `fmt`, `clippy -D warnings`, and unit + loopback + e
 tests in `crates/paseo-ui`, plus the root workspace suite; a real offscreen PNG and element
 tree from `paseo-ui.exe --scene demo`.
 
+### 3.2 Shipped terminal slice (2026-12-02)
+
+What the terminal phase added on top of 3.1, and where it diverges from section 5:
+
+```text
+crates/paseo-ui/src/terminal/
+  screen.rs     vt100 0.18 parser wrapper: 10 000-row scrollback window, replay reset, modes
+  project.rs    row projection: merged fg spans (bold/italic/underline), bg fill runs, inverse, wide cells
+  keys.rs       pure key and paste encoding: control bytes, Alt, DECCKM, F1-F12, bracketed paste
+  state.rs      directory per workspace, sessions, bounded flush, attach/detach, rename, attention
+crates/paseo-ui/src/data/terminal.rs   binary frame decode, replay steps and the terminal event stream
+crates/paseo-ui/src/ui/terminal_palette.rs  16 ANSI colours plus the xterm-256 cube, both themes
+crates/paseo-ui/src/ui/terminal.rs    one rune::grid pane, header, keys, wheel and page scroll, Bottom
+crates/paseo-ui/tests/e2e_terminal.rs a real PTY driven through an in-process daemon
+```
+
+Divergences from section 5, recorded rather than absorbed:
+
+- The emulator is `vt100` on the client, the same crate and version the daemon runs, instead of
+  `alacritty_terminal` in a worker: there is no Snapshot frame and no daemon-side history replay
+  (`retainedHistoryLines` is 0), so the pane's scrollback starts empty on every reattach.
+- Selection, copy, search, hyperlinks, reflow, mouse reporting, IME and the kitty keyboard
+  protocol are not implemented; input is a fixed mapping table.
+- The 16 ANSI colours and the 256-colour cube live in `ui/terminal_palette.rs` because the
+  OpenCode theme ships no ANSI palette; only the default foreground and background come from it.
+- Rune's grid clips each row's text, so overhanging marks do not bleed into the next row the way
+  `docs/terminal-rendering.md` requires, and a wide glyph is correct only while its advance is
+  exactly two cells.
+- Scrollback is app-owned and a scrolled-back session does not follow new output.
+
+Verification for the terminal slice: 138 tests in `crates/paseo-ui` (132 unit, 4 loopback,
+1 e2e headless, 1 e2e terminal), `fmt --check` clean, `clippy --all-targets` 0 warnings, the root
+workspace suite clean, and `paseo-ui.exe --scene terminal` rendering 174 layout nodes,
+527 glyphs and 584 instances into a 153,003-byte PNG.
+
 ## 4. Design token mapping
 
 Paseo's design system (`guidelines/17-app-ui-architecture.md`, section "Design system") is
@@ -127,26 +162,25 @@ Translation rules:
 This is the largest single piece. Current Paseo renders with xterm.js inside a web view and
 keeps the authoritative grid in a headless xterm on the daemon side.
 
-Rust approach:
+Status: the first slice shipped on 2026-12-02; see 3.2 for its shape. The plan below is kept as
+the original target, with what shipped and what remains.
 
-- Daemon side: `alacritty_terminal` grid inside the terminal worker. Snapshots serialize the
-  grid (cells, attributes, scrollback window) into the existing `Snapshot` frame so old
-  clients still work.
-- Client side: a Rune widget that owns a `TerminalGrid` and paints rows through Rune text,
-  using a monospace family and per-cell attribute runs. Wide-character and emoji widths come
-  from the same Unicode tables the daemon uses, so both agree.
-- Input: key events are translated to the same escape sequences xterm.js emits; the mapping
-  table is a fixture-tested unit.
-- Selection, copy, search, hyperlinks, and reflow are implemented in the widget; reflow
-  follows the same rule as `docs/terminal-rendering.md` (grid owns the truth, view reflows
-  visually only).
-- Performance target is measured, not asserted: input-to-paint latency under the numbers
-  recorded in `guidelines/24-observability-and-perf.md`.
+- Daemon side: planned `alacritty_terminal` in the terminal worker with Snapshot frames. Shipped
+  differently: the daemon keeps `portable_pty` and `vt100` in process (`guidelines/08-terminal.md`
+  section 13) and replays only the visible screen, so no Snapshot frame exists.
+- Client side: planned a `TerminalGrid` painted through Rune text. Shipped: `rune::grid` renders the
+  whole screen as one element with per-run fills, rows are shaped once and reused while unchanged,
+  and `vt100 0.18` parses client-side so client and daemon agree by construction.
+- Input: planned a fixture-tested mapping table. Shipped: `terminal/keys.rs`, tested but not yet
+  driven by a corpus captured from real programs.
+- Selection, copy, search, hyperlinks and reflow: not shipped.
+- Performance: planned a measured input-to-paint latency. Partially shipped: output is buffered and
+  flushed once per poll, because the daemon has no coalescer; there is no input-to-paint benchmark.
 
-Risk: xterm.js is a mature emulator; `alacritty_terminal` is also mature but its escape
-coverage differs at the edges (OSC 8 hyperlinks, sixel, kitty keyboard protocol). The parity
-harness must include a corpus of real application sessions (vim, htop, tmux, claude, codex)
-captured from the Node worker.
+Risk: xterm.js is a mature emulator and `vt100` is narrower at the edges (OSC 8 hyperlinks, sixel,
+kitty keyboard protocol, mouse protocols). The parity harness still needs a corpus of real
+application sessions (vim, htop, tmux, claude, codex) captured from the Node worker; the e2e proof
+covers a shell prompt and a printed line, nothing more.
 
 ## 6. Chat and timeline
 
@@ -211,7 +245,8 @@ alternative above.
 
 1. Shell + theme + navigation + one real screen (host list) against a live daemon.
 2. Timeline and composer; a full agent conversation is readable and sendable.
-3. Terminal widget with parity fixtures.
+3. Terminal widget with parity fixtures. The widget shipped (3.2); the captured-session parity
+   corpus remains open.
 4. Panes: files, diff, git, review.
 5. Command palette, shortcuts, menus, sheets.
 6. Settings, schedules, usage, onboarding.

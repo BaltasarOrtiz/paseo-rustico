@@ -116,6 +116,18 @@ async fn seeded_daemon() -> SeededDaemon {
         None,
     );
     seed(&state.provider_subagents);
+    let agent: paseo_model::agent::StoredAgent = serde_json::from_value(json!({
+        "id": "agt_1",
+        "provider": "codex",
+        "cwd": "H:/work/app",
+        "createdAt": "2026-11-27T09:00:00Z",
+        "updatedAt": "2026-11-27T10:00:00Z",
+        "title": "agt_1",
+        "config": {},
+    }))
+    .expect("a stored agent");
+    paseo_daemon::records::write_record(&state.home, &agent).expect("write the record");
+    state.agents.write().await.push(agent);
     let task = tokio::spawn({
         let state = Arc::clone(&state);
         async move {
@@ -267,4 +279,86 @@ async fn a_capable_socket_still_gets_the_plain_answer() {
     )
     .await;
     assert_eq!(answer["payload"]["subagents"], json!([]));
+}
+
+/// Reads `ws` until a message of type `wanted` arrives, returning it and every message type seen
+/// on the way.
+async fn read_until(ws: &mut Ws, wanted: &str) -> (Value, Vec<String>) {
+    let mut seen = Vec::new();
+    loop {
+        let frame = ws.try_next_json(Duration::from_secs(5)).await;
+        let message = frame.expect("no frame arrived")["message"].clone();
+        let kind = message["type"].as_str().unwrap_or_default().to_string();
+        seen.push(kind.clone());
+        if kind == wanted {
+            return (message, seen);
+        }
+    }
+}
+
+/// Removes agent `agt_1` with `removal` and checks who hears the children go.
+async fn removal_forgets_the_children(removal: Value) {
+    let daemon = seeded_daemon().await;
+    let connect = || tokio_tungstenite::connect_async(daemon.url.as_str());
+    let mut capable = Ws {
+        socket: connect().await.expect("ws connect").0,
+    };
+    handshake_with(&mut capable, json!({ "provider_subagents": true })).await;
+    let mut plain = Ws {
+        socket: connect().await.expect("ws connect").0,
+    };
+    handshake(&mut plain).await;
+
+    capable
+        .send(json!({ "type": "session", "message": removal }))
+        .await;
+    let (update, _) = read_until(&mut capable, "agent.provider_subagents.update").await;
+    assert_eq!(update["payload"]["kind"], json!("remove"));
+    assert_eq!(update["payload"]["parentAgentId"], json!("agt_1"));
+    assert_eq!(update["payload"]["subagentId"], json!("child-1"));
+    let list = json!({
+        "type": "agent.provider_subagents.list.request",
+        "requestId": "after",
+        "parentAgentId": "agt_1"
+    });
+    let answer = request(
+        &mut capable,
+        list.clone(),
+        "agent.provider_subagents.list.response",
+    )
+    .await;
+    assert_eq!(answer["payload"]["subagents"], json!([]));
+
+    // The positive control: this socket answers, and nothing it heard first was an update.
+    plain
+        .send(json!({ "type": "session", "message": list }))
+        .await;
+    let (_, seen) = read_until(&mut plain, "agent.provider_subagents.list.response").await;
+    daemon.stop().await;
+    assert!(
+        !seen
+            .iter()
+            .any(|kind| kind == "agent.provider_subagents.update"),
+        "a socket without the capability heard {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_agent_removes_its_children_for_a_capable_socket_only() {
+    removal_forgets_the_children(json!({
+        "type": "delete_agent_request",
+        "requestId": "del",
+        "agentId": "agt_1"
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn archiving_an_agent_removes_its_children_for_a_capable_socket_only() {
+    removal_forgets_the_children(json!({
+        "type": "archive_agent_request",
+        "requestId": "arch",
+        "agentId": "agt_1"
+    }))
+    .await;
 }

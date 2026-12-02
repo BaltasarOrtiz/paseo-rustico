@@ -473,6 +473,25 @@ impl DaemonState {
         &self.mcp_token
     }
 
+    /// Announces one provider-subagent change to every socket that understands it.
+    pub fn push_provider_subagent(
+        &self,
+        payload: paseo_proto::provider_subagents::ProviderSubagentUpdatePayload,
+    ) {
+        let update = paseo_proto::provider_subagents::ProviderSubagentUpdate { payload };
+        let _ = self.push_events.send(SessionMessage::Known(
+            paseo_proto::session::KnownMessage::ProviderSubagentUpdate(Box::new(update)),
+        ));
+    }
+
+    /// Drops every provider-subagent child an agent owned and tells the sockets, one `remove` per
+    /// child (`agent-manager.ts:5032-5040`).
+    pub fn forget_provider_subagents(&self, agent_id: &str) {
+        for payload in self.provider_subagents.delete_parent(agent_id) {
+            self.push_provider_subagent(payload);
+        }
+    }
+
     /// Forgets the per-agent bookkeeping an agent that no longer exists cannot use.
     pub fn forget_bookkeeping(&self, agent_id: &str) {
         let mut messages = self

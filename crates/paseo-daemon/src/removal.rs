@@ -120,6 +120,7 @@ pub async fn archive(state: &Arc<DaemonState>, request: &ArchiveAgentRequest) ->
         return not_found(&request.request_id, agent_id, ARCHIVE_REQUEST);
     };
     let archived_at = archived.archived_at.unwrap_or(now);
+    state.forget_provider_subagents(agent_id);
 
     SessionMessage::Known(KnownMessage::AgentArchived(AgentArchivedMessage {
         payload: AgentArchivedPayload {
@@ -148,6 +149,8 @@ pub async fn delete(state: &Arc<DaemonState>, request: &DeleteAgentRequest) -> S
         // A mistyped id is refused rather than answered with a silent success.
         return not_found(&request.request_id, agent_id, DELETE_REQUEST);
     }
+    // The agent's provider children go with its record (`agent-manager.ts:5032-5040`).
+    state.forget_provider_subagents(agent_id);
     SessionMessage::Known(KnownMessage::AgentDeleted(AgentDeletedMessage {
         payload: AgentDeletedPayload {
             agent_id: agent_id.to_string(),

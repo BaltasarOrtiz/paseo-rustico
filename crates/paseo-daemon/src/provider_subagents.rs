@@ -195,6 +195,36 @@ impl ProviderSubagents {
         }
     }
 
+    /// Forgets every child of one parent, answering one `remove` per child in list order
+    /// (`store.ts:156-165`).
+    pub fn delete_parent(&self, parent_agent_id: &str) -> Vec<ProviderSubagentUpdatePayload> {
+        // List order first, so the removes come out the way the sockets saw the children.
+        let children = self.list(parent_agent_id);
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut timelines = self
+            .timelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        // A conversation can exist without a descriptor (a row that arrived first), so the
+        // parent's whole key prefix goes, not only the listed children.
+        let prefix = key(parent_agent_id, "");
+        timelines.retain(|stored, _| !stored.starts_with(&prefix));
+        order.retain(|stored, _| !stored.starts_with(&prefix));
+        children
+            .into_iter()
+            .filter_map(|child| {
+                let stored = key(parent_agent_id, &child.id);
+                inner.remove(&stored)?;
+                Some(ProviderSubagentUpdatePayload::Remove {
+                    subscription_id: None,
+                    parent_agent_id: parent_agent_id.to_string(),
+                    subagent_id: child.id,
+                })
+            })
+            .collect()
+    }
+
     /// Remembers the position a child was first seen at, so two children created in the same
     /// second still list in spawn order.
     fn remember_order(&self, key: &str) {
@@ -626,6 +656,58 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn deleting_a_parent_clears_only_its_children_and_reports_each_in_list_order() {
+        let store = ProviderSubagents::default();
+        for id in ["child-b", "child-a"] {
+            store.apply("agt_1", "codex", Event::Upsert(upsert(id)));
+            store.apply(
+                "agt_1",
+                "codex",
+                Event::Timeline {
+                    id: id.into(),
+                    item: TimelineItem::AssistantMessage {
+                        text: id.into(),
+                        message_id: Some(format!("m-{id}")),
+                    },
+                    timestamp: None,
+                },
+            );
+        }
+        store.apply("agt_2", "codex", Event::Upsert(upsert("child-z")));
+        let expected: Vec<String> = store.list("agt_1").into_iter().map(|row| row.id).collect();
+        assert_eq!(expected.len(), 2);
+
+        let removed = store.delete_parent("agt_1");
+        let reported: Vec<String> = removed
+            .iter()
+            .map(|payload| match payload {
+                ProviderSubagentUpdatePayload::Remove {
+                    parent_agent_id,
+                    subagent_id,
+                    ..
+                } => {
+                    assert_eq!(parent_agent_id, "agt_1");
+                    subagent_id.clone()
+                }
+                other => panic!("expected a remove, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(reported, expected);
+
+        assert_eq!(store.list("agt_1").len(), 0);
+        let keep = key("agt_2", "child-z");
+        let only = |map_keys: Vec<String>| map_keys == vec![keep.clone()];
+        let timelines = store.timelines.lock().unwrap();
+        assert!(only(timelines.keys().cloned().collect()), "timelines");
+        let order = store.order.lock().unwrap();
+        assert!(only(order.keys().cloned().collect()), "order");
+        drop((timelines, order));
+        assert_eq!(store.list("agt_2").len(), 1);
+
+        assert_eq!(store.delete_parent("agt_1").len(), 0);
     }
 
     /// One assistant row. Its own message id keeps the projection from merging neighbours, the

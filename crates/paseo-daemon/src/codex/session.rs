@@ -19,10 +19,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use paseo_model::agent::{PersistenceHandle, StoredAgent};
-use paseo_proto::provider_subagents::{
-    ProviderSubagentStatus, ProviderSubagentUpdate, ProviderSubagentUpdatePayload,
-};
-use paseo_proto::session::{KnownMessage, SessionMessage};
+use paseo_proto::provider_subagents::ProviderSubagentStatus;
 use paseo_proto::timeline::{
     AgentStreamEvent, AgentUsage, TimelineItem, TodoItem, ToolCall, ToolCallStatus,
 };
@@ -1383,7 +1380,7 @@ fn upsert_child(state: &DaemonState, agent_id: &str, id: &str, route: &ChildRout
             .provider_subagents
             .apply(agent_id, CODEX, SubagentEvent::Upsert(upsert_of(id, route)))
     {
-        push_subagent(state, payload);
+        state.push_provider_subagent(payload);
     }
 }
 
@@ -1432,16 +1429,6 @@ fn provider_status(status: ToolCallStatus) -> ProviderSubagentStatus {
         ToolCallStatus::Failed => ProviderSubagentStatus::Failed,
         ToolCallStatus::Canceled => ProviderSubagentStatus::Canceled,
     }
-}
-
-/// Announces one provider-subagent change to every socket that understands it.
-fn push_subagent(state: &DaemonState, payload: ProviderSubagentUpdatePayload) {
-    let update = ProviderSubagentUpdate { payload };
-    let _ = state
-        .push_events
-        .send(SessionMessage::Known(KnownMessage::ProviderSubagentUpdate(
-            Box::new(update),
-        )));
 }
 
 /// Appends one item a provider-owned child emitted to that child's own timeline.
@@ -1526,7 +1513,7 @@ fn route_child_item(
             timestamp: None,
         },
     ) {
-        push_subagent(state, payload);
+        state.push_provider_subagent(payload);
     }
 }
 

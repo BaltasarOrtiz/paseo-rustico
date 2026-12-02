@@ -712,6 +712,7 @@ async fn archived_agents(state: &Arc<DaemonState>, workspace_ids: &[String]) -> 
         .await
         .is_some()
         {
+            state.forget_provider_subagents(&agent.id);
             removed.push(agent.id);
         }
     }

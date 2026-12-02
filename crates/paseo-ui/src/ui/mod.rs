@@ -1,10 +1,15 @@
 //! Rune views for the native Paseo desktop shell.
 
+pub mod app;
+pub mod composer;
 pub mod shell;
 pub mod sidebar;
 pub mod theme;
+pub mod timeline;
 
+pub use self::composer::{COMPOSER_KEY, SEND_KEY, STOP_KEY};
 pub use self::shell::{ShellState, app_spec, view};
+pub use self::timeline::{LOAD_OLDER_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY, row_key};
 
 #[cfg(test)]
 mod tests;
@@ -21,8 +26,6 @@ pub const THEME_TOGGLE_KEY: &str = "paseo_theme_toggle";
 pub const MAIN_TITLE_KEY: &str = "paseo_main_title";
 /// Key of the main pane facts line.
 pub const MAIN_FACTS_KEY: &str = "paseo_main_facts";
-/// Key of the main pane placeholder shown until the timeline view lands.
-pub const MAIN_PLACEHOLDER_KEY: &str = "paseo_main_placeholder";
 
 /// Key of one workspace row in the sidebar.
 pub fn workspace_row_key(workspace_id: &str) -> String {

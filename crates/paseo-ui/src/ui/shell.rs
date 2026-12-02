@@ -1,15 +1,19 @@
-//! Desktop split shell: sidebar, toolbar and the selected agent pane.
+//! Desktop split shell: sidebar, toolbar, timeline and composer.
 
-use rune::{AppSpec, Cx, El, col, text};
+use std::collections::BTreeSet;
+
+use rune::{AppSpec, Cx, El, TextEdit, col, row, text};
 use rune_kit::{Button, Kit, PaneState, SplitView, Toolbar};
 
+use super::app;
+use super::composer::composer;
 use super::sidebar::sidebar;
 use super::theme;
-use super::{
-    MAIN_FACTS_KEY, MAIN_PLACEHOLDER_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY,
-    THEME_TOGGLE_KEY,
-};
-use crate::state::{AppState, agent_display_title};
+use super::timeline::timeline;
+use super::{MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY, THEME_TOGGLE_KEY};
+use crate::data::client::{ClientCommand, ClientHandle};
+use crate::state::{AppState, DEFAULT_TIMELINE_LIMIT, agent_display_title};
+use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 /// Application state owned by the Rune runtime.
 pub struct ShellState {
@@ -19,6 +23,18 @@ pub struct ShellState {
     pub sidebar: PaneState,
     /// Explicit theme override; `None` follows the system appearance.
     pub dark: Option<bool>,
+    /// Editable composer draft bound to the `TextArea`.
+    pub draft: TextEdit,
+    /// Commands queued while no live client is attached (headless tests, startup).
+    pub outbox: Vec<ClientCommand>,
+    /// Background WebSocket client, when the live bridge is connected.
+    pub client: Option<ClientHandle>,
+    /// Agent whose live timeline stream is currently requested.
+    pub subscribed_agent: Option<String>,
+    /// Monotonic counter for optimistic message correlation ids.
+    pub next_local_id: u64,
+    /// Reasoning rows the user expanded.
+    pub reasoning_open: BTreeSet<String>,
 }
 
 impl ShellState {
@@ -28,6 +44,12 @@ impl ShellState {
             app,
             sidebar: PaneState::default(),
             dark: None,
+            draft: TextEdit::default(),
+            outbox: Vec::new(),
+            client: None,
+            subscribed_agent: None,
+            next_local_id: 0,
+            reasoning_open: BTreeSet::new(),
         }
     }
 
@@ -107,13 +129,115 @@ impl ShellState {
             agent.agent.current_mode_id.as_deref().unwrap_or("default"),
         )
     }
+
+    /// Sends the composer draft to the selected agent as an optimistic user message.
+    pub fn send_prompt(&mut self) {
+        let text = self.draft.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(agent_id) = self.app.selected_agent_id.clone() else {
+            return;
+        };
+        let client_message_id = format!("ui-{}", self.next_local_id);
+        self.next_local_id = self.next_local_id.saturating_add(1);
+        self.app.composer.draft.clone_from(&text);
+        self.app.composer.sending = true;
+        if let Some(state_timeline) = self.app.timelines.get_mut(&agent_id) {
+            state_timeline.push_optimistic_user_message(text.clone(), client_message_id.clone());
+        }
+        self.draft.clear();
+        self.dispatch(ClientCommand::SendMessage {
+            agent_id,
+            text,
+            client_message_id,
+            active_turn_behavior: None,
+        });
+    }
+
+    /// Requests cancellation of the selected agent's running turn.
+    pub fn cancel_agent(&mut self) {
+        let Some(agent_id) = self.app.selected_agent_id.clone() else {
+            return;
+        };
+        self.dispatch(ClientCommand::CancelAgent { agent_id });
+    }
+
+    /// Requests the previous timeline page when the agent has older rows.
+    pub fn load_older(&mut self) {
+        let Some(agent_id) = self.app.selected_agent_id.clone() else {
+            return;
+        };
+        let cursor = {
+            let Some(state_timeline) = self.app.timelines.get_mut(&agent_id) else {
+                return;
+            };
+            if !state_timeline.has_older || state_timeline.loading_older {
+                return;
+            }
+            let (Some(epoch), Some(seq)) = (state_timeline.epoch.clone(), state_timeline.start_seq)
+            else {
+                return;
+            };
+            state_timeline.loading_older = true;
+            TimelineCursor { epoch, seq }
+        };
+        self.dispatch(ClientCommand::FetchTimeline {
+            agent_id,
+            direction: TimelineDirection::Before,
+            cursor: Some(cursor),
+            limit: Some(DEFAULT_TIMELINE_LIMIT),
+        });
+    }
+
+    /// Expands or collapses one reasoning block.
+    pub fn toggle_reasoning(&mut self, row_id: &str) {
+        if !self.reasoning_open.remove(row_id) {
+            self.reasoning_open.insert(row_id.to_string());
+        }
+    }
+
+    /// Sends a command to the live client, or queues it for the next one.
+    pub fn dispatch(&mut self, command: ClientCommand) {
+        if let Some(client) = self.client.as_ref() {
+            let _ = client.send(command);
+        } else {
+            self.outbox.push(command);
+        }
+    }
+
+    /// Keeps the daemon timeline subscription aligned with the selection.
+    pub fn sync_selection(&mut self) -> bool {
+        let selected = self.app.selected_agent_id.clone();
+        if selected == self.subscribed_agent {
+            return false;
+        }
+        self.subscribed_agent.clone_from(&selected);
+        match selected {
+            Some(agent_id) => {
+                self.dispatch(ClientCommand::SetTimelineSubscription {
+                    agent_ids: vec![agent_id.clone()],
+                });
+                self.dispatch(ClientCommand::FetchTimeline {
+                    agent_id,
+                    direction: TimelineDirection::Tail,
+                    cursor: None,
+                    limit: Some(DEFAULT_TIMELINE_LIMIT),
+                });
+            }
+            None => self.dispatch(ClientCommand::SetTimelineSubscription {
+                agent_ids: Vec::new(),
+            }),
+        }
+        true
+    }
 }
 
-/// Root view composed of the split shell, sidebar and toolbar.
+/// Root view composed of the split shell, sidebar, toolbar, timeline and composer.
 pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let dark = state.is_dark(cx.system_dark());
     let k = theme::kit(dark);
-    let controls = rune::row()
+    let controls = row()
         .items_center()
         .gap(6.0)
         .child(
@@ -152,33 +276,37 @@ fn main_pane(state: &ShellState, k: &Kit) -> El {
         .key("paseo_main")
         .w_full()
         .h_full()
-        .padding(24.0)
-        .gap(10.0)
         .child(
-            text(state.active_title())
-                .key(MAIN_TITLE_KEY)
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
+            col()
+                .w_full()
+                .gap(2.0)
+                .px(16.0)
+                .pt(12.0)
+                .child(
+                    text(state.active_title())
+                        .key(MAIN_TITLE_KEY)
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(state.facts_line())
+                        .key(MAIN_FACTS_KEY)
+                        .font(theme::mono(k))
+                        .color(k.c.text_muted),
+                ),
         )
-        .child(
-            text(state.facts_line())
-                .key(MAIN_FACTS_KEY)
-                .font(theme::mono(k))
-                .color(k.c.text_muted),
-        )
-        .child(
-            text("Projected timeline renders here once the live bridge lands.")
-                .key(MAIN_PLACEHOLDER_KEY)
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-        )
+        .child(timeline(state, k))
+        .child(col().w_full().px(16.0).pb(12.0).child(composer(state, k)))
 }
 
-/// App specification wiring the bundled OpenMono/Inter fonts and the shell view.
+/// App specification wiring the bundled fonts, the live bridge and the CLI scenes.
 pub fn app_spec() -> AppSpec<ShellState> {
     AppSpec {
         fonts: crate::fonts::FONTS,
         families: crate::fonts::FAMILIES,
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        scenes: app::SCENES,
         ..AppSpec::new(
             "Paseo",
             (1120.0, 720.0),

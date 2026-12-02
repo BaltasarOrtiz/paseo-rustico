@@ -47,3 +47,13 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4f64f825
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+
+# The end-to-end test drives one real daemon turn. Cargo compiles this single file twice: as the
+# integration test, and as the `fake-claude` stand-in the daemon launches instead of the real CLI,
+# so the assertions and the provider they depend on cannot drift apart. Cargo warns about the
+# shared path; it is deliberate.
+[[bin]]
+name = "fake-claude"
+path = "tests/e2e_headless.rs"
+test = false
+

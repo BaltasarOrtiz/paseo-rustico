@@ -16,6 +16,7 @@ use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
 use crate::diff::state::DiffState;
 use crate::explorer::state::ExplorerState;
 use crate::files::state::FileState;
+use crate::git::state::GitState;
 use crate::terminal::state::TerminalState;
 
 pub use self::timeline::{
@@ -278,12 +279,32 @@ pub struct AppState {
     pub files: FileState,
     /// The open comparison and its latest revision.
     pub diff: DiffState,
+    /// The workspace's repository status and forge checks.
+    pub git: GitState,
 }
 
 impl AppState {
     /// Creates a new disconnected empty state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records one repository status.
+    fn checkout_status(
+        &mut self,
+        payload: paseo_proto::checkout::CheckoutStatusPayload,
+    ) -> Vec<ClientCommand> {
+        self.git.apply_status(payload);
+        Vec::new()
+    }
+
+    /// Records one pull request status and its checks.
+    fn checkout_pr_status(
+        &mut self,
+        payload: paseo_proto::checkout::CheckoutPrStatusPayload,
+    ) -> Vec<ClientCommand> {
+        self.git.apply_pr(payload);
+        Vec::new()
     }
 
     /// Records a connection that is not up and drops the terminal attachments it invalidates.
@@ -394,9 +415,9 @@ impl AppState {
                 self.diff.apply(event);
                 Vec::new()
             }
-            DaemonEvent::FileUnsubscribed { .. }
-            | DaemonEvent::CheckoutStatus(_)
-            | DaemonEvent::CheckoutPrStatus(_) => Vec::new(),
+            DaemonEvent::CheckoutStatus(payload) => self.checkout_status(*payload),
+            DaemonEvent::CheckoutPrStatus(payload) => self.checkout_pr_status(*payload),
+            DaemonEvent::FileUnsubscribed { .. } => Vec::new(),
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

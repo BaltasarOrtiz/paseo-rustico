@@ -182,7 +182,7 @@ T4. Explorer domain state: listing cache, lazy expansion, client pagination, hid
 T5. File viewer domain state: subscription lifecycle, size budget, text/image/binary/missing/error, revision. S4, S9. Route: inline. Status: done (`7c4561c82`).
     Files: `crates/paseo-ui/src/files/state.rs`, `crates/paseo-ui/src/files/state/tests.rs`, `crates/paseo-ui/src/files/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T6. Diff domain state: subscription per compare, revision assembly, unified-patch reconstruction and `rune_kit` parse. S5, S10, S9. Route: inline. Status: pending.
+T6. Diff domain state: subscription per compare, revision assembly, unified-patch reconstruction and `rune_kit` parse. S5, S10, S9. Route: inline. Status: done (`74264f3f6`).
     Files: `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/patch.rs`, `crates/paseo-ui/src/diff/state/tests.rs`, `crates/paseo-ui/src/diff/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
 T7. Git surface domain state: status, branch, ahead/behind, dirty files, checks. S6, S9. Route: inline. Status: pending.
@@ -363,3 +363,14 @@ L9 (T5 done `7c4561c82`): added `files::state::FileState`: `open` releases the p
     events to the viewer. RED observed: 9 failed against the stubs. GREEN observed: 173 unit + 7
     loopback, `fmt` clean, `clippy --all-targets` 0 warnings after extracting `view_of` and
     `apply_connection_loss` to keep the pedantic line limit.
+
+L10 (T6 done `74264f3f6`): added `diff::patch::unified_patch`, which writes the patch `git diff` would
+    have written from the daemon's entries and structured hunks (statuses, rename lines, binary lines, the
+    header line the daemon already carries), and `diff::state::DiffState`, which opens a comparison,
+    records the daemon-named stream and its slot, refuses with the daemon's code and message, folds each
+    revision (older ones ignored, equal ones replacing), closes by releasing the stream, and turns the
+    patch into `rune_kit::diff::FileDiff` values. The three diff events were folded into one
+    `DaemonEvent::Diff(DiffEvent)`, matching the terminal stream, so the router stayed inside the pedantic
+    line limit. RED observed: 9 failed against the stubs. GREEN observed: 182 unit + 7 loopback, `fmt`
+    clean, `clippy --all-targets` 0 warnings; the patch tests assert the round trip through
+    `rune_kit::diff::parse` for modified, added, deleted and binary files.

@@ -18,6 +18,12 @@ use paseo_proto::project::ProjectDescriptor;
 use paseo_proto::session::{KnownMessage, SessionMessage};
 use paseo_proto::status::{ServerInfo, StatusPayload};
 use paseo_proto::subscriptions::SubscriptionReleaseRequest;
+use paseo_proto::terminal::{
+    CaptureTerminalRequest, CreateTerminalRequest, KillTerminalRequest, ListTerminalsRequest,
+    RenameTerminalRequest, ResizeIntent, RestoreMode, SubscribeTerminalRequest,
+    SubscribeTerminalsRequest, TerminalClientMessage, TerminalInputRequest, TerminalRestore,
+    TerminalSize, UnsubscribeTerminalRequest, UnsubscribeTerminalsRequest,
+};
 use paseo_proto::timeline::{
     AgentStreamPayload, FetchAgentTimelinePayload, FetchAgentTimelineRequest,
     SetTimelineSubscriptionRequest, TimelineCursor, TimelineDirection,
@@ -30,12 +36,16 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::data::discovery::DaemonEndpoint;
+use crate::data::terminal::{ReplayStep, TerminalEvent, TerminalFrame};
 
 /// Default initial reconnect delay after a transient failure.
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Default maximum reconnect delay.
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Failure text reported when a command arrives while the socket is down.
+const OFFLINE: &str = "not connected to daemon";
 
 /// Session broadcast events subscribed after `status.server_info` on an owned socket.
 const SESSION_EVENTS: &[&str] = &[
@@ -137,6 +147,87 @@ pub enum ClientCommand {
         /// Target agent identifier.
         agent_id: String,
     },
+    /// Watch the terminal directory for one scope.
+    SubscribeTerminals {
+        /// Workspace to watch; absent watches every workspace under `cwd`.
+        workspace_id: Option<String>,
+        /// Root directory to watch; absent watches every terminal.
+        cwd: Option<String>,
+    },
+    /// Release one terminal directory subscription.
+    UnsubscribeTerminals {
+        /// Workspace the released subscription watched.
+        workspace_id: Option<String>,
+        /// Root directory the released subscription watched.
+        cwd: Option<String>,
+    },
+    /// Fetch the terminal directory once, without subscribing.
+    ListTerminals {
+        /// Workspace whose terminals are requested.
+        workspace_id: Option<String>,
+        /// Directory whose terminals are requested.
+        cwd: Option<String>,
+    },
+    /// Create a PTY-backed terminal.
+    CreateTerminal {
+        /// Owning workspace.
+        workspace_id: String,
+        /// Directory the shell runs in.
+        cwd: String,
+        /// Optional display name.
+        name: Option<String>,
+        /// Initial viewport.
+        size: TerminalSize,
+    },
+    /// Attach to a terminal's byte stream and request a visible-snapshot replay.
+    AttachTerminal {
+        /// Terminal to attach.
+        terminal_id: String,
+        /// Size the pane will render, claimed by the snapshot.
+        size: TerminalSize,
+    },
+    /// Release a terminal's byte stream.
+    DetachTerminal {
+        /// Terminal to detach.
+        terminal_id: String,
+    },
+    /// Write keystrokes to a terminal.
+    TerminalInput {
+        /// Target terminal.
+        terminal_id: String,
+        /// Text to write to the PTY.
+        data: String,
+    },
+    /// Change a terminal's viewport, optionally taking ownership of it.
+    ResizeTerminal {
+        /// Target terminal.
+        terminal_id: String,
+        /// New viewport.
+        size: TerminalSize,
+        /// Whether this socket takes size ownership (`claim`) or only updates it.
+        claim: bool,
+    },
+    /// Kill a terminal.
+    KillTerminal {
+        /// Target terminal.
+        terminal_id: String,
+    },
+    /// Change a terminal's title.
+    RenameTerminal {
+        /// Target terminal.
+        terminal_id: String,
+        /// New title.
+        title: String,
+    },
+    /// Read a range of a terminal's lines.
+    CaptureTerminal {
+        /// Target terminal.
+        terminal_id: String,
+        /// First line, counting from the end when negative.
+        start: Option<i64>,
+        /// Last line, counting from the end when negative.
+        end: Option<i64>,
+    },
     /// Gracefully close the socket and stop reconnecting.
     Disconnect,
 }
@@ -231,6 +322,8 @@ pub enum DaemonEvent {
         /// Permission request identifier.
         request_id: String,
     },
+    /// One terminal directory, stream, lifecycle or attention event.
+    Terminal(TerminalEvent),
     /// Unmatched RPC failure returned by the daemon.
     RpcError {
         /// Request identifier that failed.
@@ -341,17 +434,55 @@ impl ClientContext {
                     agent_id,
                     client_message_id,
                     accepted: false,
-                    error: Some("not connected to daemon".to_string()),
+                    error: Some(OFFLINE.to_string()),
                 });
             }
             ClientCommand::CancelAgent { agent_id } => {
                 self.emit(DaemonEvent::CancelAgentResult {
                     agent_id,
                     agent: None,
-                    error: Some("not connected to daemon".to_string()),
+                    error: Some(OFFLINE.to_string()),
                 });
             }
-            ClientCommand::RefreshDirectory | ClientCommand::FetchTimeline { .. } => {}
+            ClientCommand::CreateTerminal {
+                workspace_id, cwd, ..
+            } => {
+                self.emit(DaemonEvent::Terminal(TerminalEvent::Created {
+                    workspace_id: Some(workspace_id),
+                    cwd: Some(cwd),
+                    terminal: None,
+                    error: Some(OFFLINE.to_string()),
+                }));
+            }
+            ClientCommand::AttachTerminal { terminal_id, .. } => {
+                self.emit(DaemonEvent::Terminal(TerminalEvent::AttachFailed {
+                    terminal_id,
+                    error: OFFLINE.to_string(),
+                }));
+            }
+            ClientCommand::KillTerminal { terminal_id } => {
+                self.emit(DaemonEvent::Terminal(TerminalEvent::Killed {
+                    terminal_id,
+                    success: false,
+                    error: Some(OFFLINE.to_string()),
+                }));
+            }
+            ClientCommand::RenameTerminal { terminal_id, .. } => {
+                self.emit(DaemonEvent::Terminal(TerminalEvent::Renamed {
+                    terminal_id,
+                    success: false,
+                    error: Some(OFFLINE.to_string()),
+                }));
+            }
+            ClientCommand::RefreshDirectory
+            | ClientCommand::FetchTimeline { .. }
+            | ClientCommand::SubscribeTerminals { .. }
+            | ClientCommand::UnsubscribeTerminals { .. }
+            | ClientCommand::ListTerminals { .. }
+            | ClientCommand::DetachTerminal { .. }
+            | ClientCommand::TerminalInput { .. }
+            | ClientCommand::ResizeTerminal { .. }
+            | ClientCommand::CaptureTerminal { .. } => {}
         }
         true
     }
@@ -361,9 +492,87 @@ impl ClientContext {
 struct SessionState {
     pending_sends: HashMap<String, (String, String)>,
     active_timeline_sub_id: Option<String>,
+    /// Slot to terminal id, as `subscribe_terminal_response` reported them.
+    terminal_slots: HashMap<u8, String>,
+    /// In-flight terminal requests, so an answer carries the scope it was asked for.
+    terminal_requests: HashMap<String, TerminalRequestContext>,
+}
+
+/// What one terminal request asked for, remembered until its answer or an `RpcError` arrives.
+enum TerminalRequestContext {
+    /// A one-shot directory read.
+    List {
+        /// Workspace the request named.
+        workspace_id: Option<String>,
+        /// Directory the request named.
+        cwd: Option<String>,
+    },
+    /// A create, which answers with neither workspace nor directory.
+    Create {
+        /// Workspace the request named.
+        workspace_id: Option<String>,
+        /// Directory the request named.
+        cwd: Option<String>,
+    },
+    /// A stream attach, whose failure names no scope.
+    Attach {
+        /// Terminal that was asked for.
+        terminal_id: String,
+    },
+    /// A kill, whose answer carries the terminal but no failure text.
+    Kill {
+        /// Terminal that was asked for.
+        terminal_id: String,
+    },
+    /// A rename, whose answer carries no terminal id at all.
+    Rename {
+        /// Terminal that was asked for.
+        terminal_id: String,
+    },
+    /// A capture, whose answer carries the terminal but no failure text.
+    Capture {
+        /// Terminal that was asked for.
+        terminal_id: String,
+    },
 }
 
 impl SessionState {
+    /// Starts a fresh session: no slot from the previous socket may be reused.
+    fn begin_session(&mut self) {
+        self.terminal_slots.clear();
+        self.terminal_requests.clear();
+    }
+
+    /// Maps an unmatched terminal `RpcError` to the failure event of the request it answers.
+    ///
+    /// `None` means the failed request has no event that can carry an error; the caller then falls
+    /// back to a generic [`DaemonEvent::RpcError`].
+    fn take_terminal_failure(&mut self, request_id: &str, error: &str) -> Option<TerminalEvent> {
+        match self.terminal_requests.remove(request_id)? {
+            TerminalRequestContext::Create { workspace_id, cwd } => Some(TerminalEvent::Created {
+                workspace_id,
+                cwd,
+                terminal: None,
+                error: Some(error.to_string()),
+            }),
+            TerminalRequestContext::Attach { terminal_id } => Some(TerminalEvent::AttachFailed {
+                terminal_id,
+                error: error.to_string(),
+            }),
+            TerminalRequestContext::Kill { terminal_id } => Some(TerminalEvent::Killed {
+                terminal_id,
+                success: false,
+                error: Some(error.to_string()),
+            }),
+            TerminalRequestContext::Rename { terminal_id } => Some(TerminalEvent::Renamed {
+                terminal_id,
+                success: false,
+                error: Some(error.to_string()),
+            }),
+            TerminalRequestContext::List { .. } | TerminalRequestContext::Capture { .. } => None,
+        }
+    }
+
     fn fail_pending_sends(&mut self, ctx: &ClientContext, reason: &str) {
         for (_, (agent_id, client_message_id)) in self.pending_sends.drain() {
             ctx.emit(DaemonEvent::SendMessageResult {
@@ -502,24 +711,6 @@ async fn connect_and_handshake(
 }
 
 fn build_hello(ctx: &ClientContext) -> Hello {
-    let mut caps = serde_json::Map::new();
-    caps.insert(
-        "owned_subscriptions".to_string(),
-        serde_json::Value::Bool(true),
-    );
-    caps.insert(
-        "timeline_notifications".to_string(),
-        serde_json::Value::Bool(true),
-    );
-    caps.insert(
-        "provider_subagents".to_string(),
-        serde_json::Value::Bool(true),
-    );
-    caps.insert(
-        "projected_subagent_timeline".to_string(),
-        serde_json::Value::Bool(true),
-    );
-
     Hello {
         client_id: ctx.client_id.clone(),
         client_type: ClientType::Browser,
@@ -532,7 +723,7 @@ fn build_hello(ctx: &ClientContext) -> Hello {
                 password: password.clone(),
             }),
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        capabilities: Some(Capabilities(caps)),
+        capabilities: Some(Capabilities(hello_capabilities())),
     }
 }
 
@@ -601,6 +792,7 @@ async fn drive_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>,
 ) -> SessionExit {
     let mut session = SessionState::default();
+    session.begin_session();
     if let Err(reason) = send_bootstrap(ctx, ws).await {
         return SessionExit::Dropped(reason);
     }
@@ -687,6 +879,33 @@ async fn send_bootstrap(ctx: &mut ClientContext, ws: &mut WsStream) -> Result<()
 }
 
 async fn handle_command(
+    ctx: &mut ClientContext,
+    session: &mut SessionState,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    match command {
+        command @ (ClientCommand::SubscribeTerminals { .. }
+        | ClientCommand::UnsubscribeTerminals { .. }
+        | ClientCommand::ListTerminals { .. }
+        | ClientCommand::CreateTerminal { .. }
+        | ClientCommand::AttachTerminal { .. }
+        | ClientCommand::DetachTerminal { .. }) => {
+            handle_terminal_directory(ctx, session, ws, command).await
+        }
+        command @ (ClientCommand::TerminalInput { .. }
+        | ClientCommand::ResizeTerminal { .. }
+        | ClientCommand::KillTerminal { .. }
+        | ClientCommand::RenameTerminal { .. }
+        | ClientCommand::CaptureTerminal { .. }) => {
+            handle_terminal_stream(ctx, session, ws, command).await
+        }
+        command => handle_agent_command(ctx, session, ws, command).await,
+    }
+}
+
+/// Sends one agent or directory command.
+async fn handle_agent_command(
     ctx: &mut ClientContext,
     session: &mut SessionState,
     ws: &mut WsStream,
@@ -781,8 +1000,158 @@ async fn handle_command(
             )
             .await
         }
-        ClientCommand::Disconnect => Ok(()),
+        _ => Ok(()),
     }
+}
+
+/// Sends one terminal directory command: the subscribe pair, a one-shot read, create, attach and
+/// detach. None of these is answered by the socket loop itself.
+async fn handle_terminal_directory(
+    ctx: &mut ClientContext,
+    session: &mut SessionState,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let message = match command {
+        ClientCommand::SubscribeTerminals { workspace_id, cwd } => {
+            KnownMessage::SubscribeTerminalsRequest(SubscribeTerminalsRequest {
+                request_id: Some(ctx.next_request_id("terminals-sub")),
+                cwd,
+                workspace_id,
+            })
+        }
+        ClientCommand::UnsubscribeTerminals { workspace_id, cwd } => {
+            KnownMessage::UnsubscribeTerminalsRequest(UnsubscribeTerminalsRequest {
+                cwd,
+                workspace_id,
+            })
+        }
+        ClientCommand::ListTerminals { workspace_id, cwd } => {
+            let request_id = ctx.next_request_id("terminals");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::List {
+                    workspace_id: workspace_id.clone(),
+                    cwd: cwd.clone(),
+                },
+            );
+            KnownMessage::ListTerminalsRequest(ListTerminalsRequest {
+                request_id,
+                cwd,
+                workspace_id,
+            })
+        }
+        ClientCommand::CreateTerminal {
+            workspace_id,
+            cwd,
+            name,
+            size,
+        } => {
+            let request_id = ctx.next_request_id("terminal-create");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::Create {
+                    workspace_id: Some(workspace_id.clone()),
+                    cwd: Some(cwd.clone()),
+                },
+            );
+            KnownMessage::CreateTerminalRequest(CreateTerminalRequest {
+                request_id,
+                cwd,
+                workspace_id: Some(workspace_id),
+                name,
+                agent_id: None,
+                command: None,
+                args: None,
+                size: Some(size),
+            })
+        }
+        ClientCommand::AttachTerminal { terminal_id, size } => {
+            let request_id = ctx.next_request_id("terminal-attach");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::Attach {
+                    terminal_id: terminal_id.clone(),
+                },
+            );
+            terminal_attach_message(request_id, &terminal_id, size)
+        }
+        ClientCommand::DetachTerminal { terminal_id } => {
+            remove_terminal_slots(&mut session.terminal_slots, &terminal_id);
+            KnownMessage::UnsubscribeTerminalRequest(UnsubscribeTerminalRequest { terminal_id })
+        }
+        _ => return Ok(()),
+    };
+    send_session(ws, message).await
+}
+
+/// Sends one terminal stream command: keystrokes and viewport changes are fire-and-forget, while
+/// kill, rename and capture are request/response pairs.
+async fn handle_terminal_stream(
+    ctx: &mut ClientContext,
+    session: &mut SessionState,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let message = match command {
+        ClientCommand::TerminalInput { terminal_id, data } => {
+            terminal_input_message(&terminal_id, &data)
+        }
+        ClientCommand::ResizeTerminal {
+            terminal_id,
+            size,
+            claim,
+        } => terminal_resize_message(&terminal_id, size, claim),
+        ClientCommand::KillTerminal { terminal_id } => {
+            let request_id = ctx.next_request_id("terminal-kill");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::Kill {
+                    terminal_id: terminal_id.clone(),
+                },
+            );
+            KnownMessage::KillTerminalRequest(KillTerminalRequest {
+                terminal_id,
+                request_id,
+            })
+        }
+        ClientCommand::RenameTerminal { terminal_id, title } => {
+            let request_id = ctx.next_request_id("terminal-rename");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::Rename {
+                    terminal_id: terminal_id.clone(),
+                },
+            );
+            KnownMessage::TerminalRenameRequest(RenameTerminalRequest {
+                terminal_id,
+                title,
+                request_id,
+            })
+        }
+        ClientCommand::CaptureTerminal {
+            terminal_id,
+            start,
+            end,
+        } => {
+            let request_id = ctx.next_request_id("terminal-capture");
+            session.terminal_requests.insert(
+                request_id.clone(),
+                TerminalRequestContext::Capture {
+                    terminal_id: terminal_id.clone(),
+                },
+            );
+            KnownMessage::CaptureTerminalRequest(CaptureTerminalRequest {
+                request_id,
+                terminal_id,
+                start,
+                end,
+                strip_ansi: true,
+            })
+        }
+        _ => return Ok(()),
+    };
+    send_session(ws, message).await
 }
 
 async fn handle_ws_message(
@@ -798,7 +1167,14 @@ async fn handle_ws_message(
             }
             None
         }
-        Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => None,
+        Message::Binary(bytes) => {
+            let frame = crate::data::terminal::decode_frame(bytes.as_ref())?;
+            for event in frame_events(&session.terminal_slots, frame) {
+                ctx.emit(event);
+            }
+            None
+        }
+        Message::Pong(_) | Message::Frame(_) => None,
         Message::Close(frame) => {
             let reason = frame.filter(|f| !f.reason.is_empty()).map_or_else(
                 || "daemon closed connection".to_string(),
@@ -853,6 +1229,141 @@ async fn handle_session_message(
 }
 
 fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<DaemonEvent> {
+    match known {
+        known @ (KnownMessage::ListTerminalsResponse(_)
+        | KnownMessage::CreateTerminalResponse(_)
+        | KnownMessage::SubscribeTerminalResponse(_)
+        | KnownMessage::KillTerminalResponse(_)
+        | KnownMessage::TerminalRenameResponse(_)
+        | KnownMessage::CaptureTerminalResponse(_)) => map_terminal_answer(session, known),
+        known @ (KnownMessage::TerminalsChanged(_)
+        | KnownMessage::TerminalStreamExit(_)
+        | KnownMessage::TerminalAttentionRequired(_)) => map_terminal_push(session, known),
+        other => map_agent_message(session, other),
+    }
+}
+
+/// Maps the answer to one terminal request, remembering which terminal or scope it belonged to.
+fn map_terminal_answer(session: &mut SessionState, known: KnownMessage) -> Option<DaemonEvent> {
+    match known {
+        KnownMessage::ListTerminalsResponse(resp) => {
+            let (workspace_id, cwd) =
+                match session.terminal_requests.remove(&resp.payload.request_id) {
+                    Some(TerminalRequestContext::List { workspace_id, cwd }) => (workspace_id, cwd),
+                    _ => (None, None),
+                };
+            Some(DaemonEvent::Terminal(TerminalEvent::Listed {
+                workspace_id,
+                cwd: resp.payload.cwd.or(cwd),
+                terminals: resp.payload.terminals,
+            }))
+        }
+        KnownMessage::CreateTerminalResponse(resp) => {
+            let (workspace_id, cwd) = match session
+                .terminal_requests
+                .remove(&resp.payload.request_id)
+            {
+                Some(TerminalRequestContext::Create { workspace_id, cwd }) => (workspace_id, cwd),
+                _ => (None, None),
+            };
+            Some(DaemonEvent::Terminal(TerminalEvent::Created {
+                workspace_id,
+                cwd,
+                terminal: resp.payload.terminal.map(Box::new),
+                error: resp.payload.error,
+            }))
+        }
+        KnownMessage::SubscribeTerminalResponse(resp) => {
+            session.terminal_requests.remove(&resp.payload.request_id);
+            if let Some(slot) = resp.payload.slot {
+                session
+                    .terminal_slots
+                    .insert(slot, resp.payload.terminal_id.clone());
+                Some(DaemonEvent::Terminal(TerminalEvent::Attached {
+                    terminal_id: resp.payload.terminal_id,
+                    slot,
+                }))
+            } else {
+                Some(DaemonEvent::Terminal(TerminalEvent::AttachFailed {
+                    terminal_id: resp.payload.terminal_id,
+                    error: resp
+                        .payload
+                        .error
+                        .unwrap_or_else(|| "terminal attach failed".to_string()),
+                }))
+            }
+        }
+        KnownMessage::KillTerminalResponse(resp) => {
+            session.terminal_requests.remove(&resp.payload.request_id);
+            Some(DaemonEvent::Terminal(TerminalEvent::Killed {
+                terminal_id: resp.payload.terminal_id,
+                success: resp.payload.success,
+                error: None,
+            }))
+        }
+        KnownMessage::TerminalRenameResponse(resp) => {
+            let Some(TerminalRequestContext::Rename { terminal_id }) =
+                session.terminal_requests.remove(&resp.payload.request_id)
+            else {
+                tracing::debug!("rename answer without a remembered terminal id");
+                return None;
+            };
+            Some(DaemonEvent::Terminal(TerminalEvent::Renamed {
+                terminal_id,
+                success: resp.payload.success,
+                error: resp.payload.error,
+            }))
+        }
+        KnownMessage::CaptureTerminalResponse(resp) => {
+            let terminal_id = match session.terminal_requests.remove(&resp.payload.request_id) {
+                Some(TerminalRequestContext::Capture { terminal_id }) => terminal_id,
+                _ => resp.payload.terminal_id,
+            };
+            Some(DaemonEvent::Terminal(TerminalEvent::Captured {
+                terminal_id,
+                lines: resp.payload.lines,
+                total_lines: resp.payload.total_lines,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Maps a terminal push the daemon sends without being asked.
+fn map_terminal_push(session: &mut SessionState, known: KnownMessage) -> Option<DaemonEvent> {
+    match known {
+        KnownMessage::TerminalsChanged(msg) => {
+            Some(DaemonEvent::Terminal(TerminalEvent::Directory {
+                workspace_id: msg.payload.workspace_id,
+                cwd: msg.payload.cwd,
+                terminals: msg.payload.terminals,
+            }))
+        }
+        KnownMessage::TerminalStreamExit(exit) => {
+            remove_terminal_slots(&mut session.terminal_slots, &exit.payload.terminal_id);
+            Some(DaemonEvent::Terminal(TerminalEvent::Exit {
+                terminal_id: exit.payload.terminal_id,
+                error: exit.payload.error,
+            }))
+        }
+        KnownMessage::TerminalAttentionRequired(msg) => {
+            let reason = serde_json::to_value(msg.payload.reason)
+                .ok()
+                .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            Some(DaemonEvent::Terminal(TerminalEvent::Attention {
+                terminal_id: msg.payload.terminal_id,
+                reason,
+                title: msg.payload.title,
+                body: msg.payload.body,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Maps the agent and workspace messages; terminals are handled before this point.
+fn map_agent_message(session: &mut SessionState, known: KnownMessage) -> Option<DaemonEvent> {
     match known {
         KnownMessage::FetchWorkspacesResponse(resp) => Some(DaemonEvent::WorkspacesLoaded {
             entries: resp.payload.entries,
@@ -919,6 +1430,10 @@ fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<
                     accepted: false,
                     error: Some(env.payload.error),
                 })
+            } else if let Some(event) =
+                session.take_terminal_failure(&env.payload.request_id, &env.payload.error)
+            {
+                Some(DaemonEvent::Terminal(event))
             } else {
                 Some(DaemonEvent::RpcError {
                     request_id: env.payload.request_id,
@@ -931,6 +1446,118 @@ fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<
             None
         }
     }
+}
+
+/// The capability map advertised in `hello`.
+fn hello_capabilities() -> serde_json::Map<String, serde_json::Value> {
+    let mut caps = serde_json::Map::new();
+    for name in [
+        "owned_subscriptions",
+        "timeline_notifications",
+        "provider_subagents",
+        "projected_subagent_timeline",
+        "terminal_chunked_replay",
+    ] {
+        caps.insert(name.to_string(), serde_json::Value::Bool(true));
+    }
+    caps
+}
+
+/// Maps one decoded terminal frame to the events it produces for the UI thread.
+///
+/// Output and replay frames address a stream by slot only, so an unknown slot is dropped: the
+/// daemon may emit a frame for a stream this socket already unsubscribed from.
+fn frame_events(slots: &HashMap<u8, String>, frame: TerminalFrame) -> Vec<DaemonEvent> {
+    match frame {
+        TerminalFrame::Output { slot, bytes } => slots.get(&slot).map_or_else(Vec::new, |id| {
+            vec![DaemonEvent::Terminal(TerminalEvent::Output {
+                terminal_id: id.clone(),
+                bytes,
+            })]
+        }),
+        TerminalFrame::Restore { slot, bytes } => {
+            let Some(terminal_id) = slots.get(&slot) else {
+                return Vec::new();
+            };
+            vec![
+                replay_event(terminal_id, ReplayStep::Begin { rows: 0, cols: 0 }),
+                replay_event(terminal_id, ReplayStep::Data(bytes)),
+                replay_event(terminal_id, ReplayStep::End),
+            ]
+        }
+        TerminalFrame::ReplayBegin {
+            slot, rows, cols, ..
+        } => replay_events(slots, slot, ReplayStep::Begin { rows, cols }),
+        TerminalFrame::ReplayData { slot, bytes } => {
+            replay_events(slots, slot, ReplayStep::Data(bytes))
+        }
+        TerminalFrame::ReplayEnd { slot } => replay_events(slots, slot, ReplayStep::End),
+    }
+}
+
+/// Wraps one replay step for one terminal.
+fn replay_event(terminal_id: &str, step: ReplayStep) -> DaemonEvent {
+    DaemonEvent::Terminal(TerminalEvent::Replay {
+        terminal_id: terminal_id.to_string(),
+        step,
+    })
+}
+
+/// Wraps one replay step addressed by slot, dropping a slot this socket no longer owns.
+fn replay_events(slots: &HashMap<u8, String>, slot: u8, step: ReplayStep) -> Vec<DaemonEvent> {
+    slots
+        .get(&slot)
+        .map_or_else(Vec::new, |id| vec![replay_event(id, step)])
+}
+
+/// Forgets every slot that belonged to one terminal.
+fn remove_terminal_slots(slots: &mut HashMap<u8, String>, terminal_id: &str) {
+    slots.retain(|_, id| id != terminal_id);
+}
+
+/// Builds the `terminal_input` message for a viewport change.
+fn terminal_resize_message(terminal_id: &str, size: TerminalSize, claim: bool) -> KnownMessage {
+    let intent = if claim {
+        ResizeIntent::Claim
+    } else {
+        ResizeIntent::Update
+    };
+    KnownMessage::TerminalInput(TerminalInputRequest {
+        terminal_id: terminal_id.to_string(),
+        message: TerminalClientMessage::Resize {
+            rows: size.rows,
+            cols: size.cols,
+            intent: Some(intent),
+        },
+    })
+}
+
+/// Builds the `subscribe_terminal_request` that attaches with a visible-snapshot replay at
+/// the grid the pane will render.
+fn terminal_attach_message(
+    request_id: String,
+    terminal_id: &str,
+    size: TerminalSize,
+) -> KnownMessage {
+    KnownMessage::SubscribeTerminalRequest(SubscribeTerminalRequest {
+        terminal_id: terminal_id.to_string(),
+        request_id,
+        restore: Some(TerminalRestore {
+            mode: RestoreMode::VisibleSnapshot,
+            scrollback_lines: None,
+            size: Some(size),
+        }),
+    })
+}
+
+/// Builds the `terminal_input` message for keystrokes.
+fn terminal_input_message(terminal_id: &str, data: &str) -> KnownMessage {
+    KnownMessage::TerminalInput(TerminalInputRequest {
+        terminal_id: terminal_id.to_string(),
+        message: TerminalClientMessage::Input {
+            data: data.to_string(),
+        },
+    })
 }
 
 async fn release_subscription(
@@ -1032,5 +1659,459 @@ mod tests {
                 ref error,
             }) if request_id == "other-9" && error == "bad params"
         ));
+    }
+
+    fn slots() -> HashMap<u8, String> {
+        HashMap::from([(0_u8, "term_a".to_string()), (4_u8, "term_b".to_string())])
+    }
+
+    fn replay_events(events: &[DaemonEvent]) -> Vec<(String, ReplayStep)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DaemonEvent::Terminal(TerminalEvent::Replay { terminal_id, step }) => {
+                    Some((terminal_id.clone(), step.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn output_frame_routes_to_its_slot_terminal_and_unknown_slots_are_dropped() {
+        let slots = slots();
+
+        let events = frame_events(
+            &slots,
+            TerminalFrame::Output {
+                slot: 4,
+                bytes: b"ls\r".to_vec(),
+            },
+        );
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(
+                &events[0],
+                DaemonEvent::Terminal(TerminalEvent::Output { terminal_id, bytes })
+                    if terminal_id == "term_b" && bytes == b"ls\r"
+            ),
+            "output must route to the terminal that owns the slot: {events:?}"
+        );
+
+        assert!(
+            frame_events(
+                &slots,
+                TerminalFrame::Output {
+                    slot: 9,
+                    bytes: vec![1, 2, 3],
+                },
+            )
+            .is_empty(),
+            "a frame for a slot this socket never attached must be dropped"
+        );
+        assert!(
+            frame_events(&slots, TerminalFrame::ReplayEnd { slot: 9 }).is_empty(),
+            "a replay frame for an unknown slot must be dropped too"
+        );
+    }
+
+    #[test]
+    fn replay_frames_map_one_to_one() {
+        let slots = slots();
+
+        assert_eq!(
+            replay_events(&frame_events(
+                &slots,
+                TerminalFrame::ReplayBegin {
+                    slot: 0,
+                    rows: 24,
+                    cols: 80,
+                    retained_history_lines: 0,
+                },
+            )),
+            vec![(
+                "term_a".to_string(),
+                ReplayStep::Begin { rows: 24, cols: 80 }
+            )]
+        );
+        assert_eq!(
+            replay_events(&frame_events(
+                &slots,
+                TerminalFrame::ReplayData {
+                    slot: 0,
+                    bytes: b"\x1b[H".to_vec(),
+                },
+            )),
+            vec![("term_a".to_string(), ReplayStep::Data(b"\x1b[H".to_vec()))]
+        );
+        assert_eq!(
+            replay_events(&frame_events(&slots, TerminalFrame::ReplayEnd { slot: 0 })),
+            vec![("term_a".to_string(), ReplayStep::End)]
+        );
+    }
+
+    #[test]
+    fn legacy_restore_expands_into_begin_data_and_end() {
+        let slots = slots();
+
+        let events = frame_events(
+            &slots,
+            TerminalFrame::Restore {
+                slot: 0,
+                bytes: b"screen".to_vec(),
+            },
+        );
+        assert_eq!(
+            replay_events(&events),
+            vec![
+                ("term_a".to_string(), ReplayStep::Begin { rows: 0, cols: 0 }),
+                ("term_a".to_string(), ReplayStep::Data(b"screen".to_vec())),
+                ("term_a".to_string(), ReplayStep::End),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_removes_every_slot_of_that_terminal() {
+        let mut slots = HashMap::from([
+            (0_u8, "term_a".to_string()),
+            (1_u8, "term_b".to_string()),
+            (2_u8, "term_a".to_string()),
+        ]);
+
+        remove_terminal_slots(&mut slots, "term_a");
+
+        assert_eq!(slots, HashMap::from([(1_u8, "term_b".to_string())]));
+    }
+
+    #[test]
+    fn resize_serializes_the_claimed_or_updated_intent() {
+        let size = TerminalSize {
+            rows: 40,
+            cols: 120,
+        };
+
+        let claim = serde_json::to_value(terminal_resize_message("term_a", size, true)).unwrap();
+        assert_eq!(
+            claim,
+            serde_json::json!({
+                "type": "terminal_input",
+                "terminalId": "term_a",
+                "message": { "type": "resize", "rows": 40, "cols": 120, "intent": "claim" }
+            })
+        );
+
+        let update = serde_json::to_value(terminal_resize_message("term_a", size, false)).unwrap();
+        assert_eq!(
+            update,
+            serde_json::json!({
+                "type": "terminal_input",
+                "terminalId": "term_a",
+                "message": { "type": "resize", "rows": 40, "cols": 120, "intent": "update" }
+            })
+        );
+    }
+
+    #[test]
+    fn input_serializes_as_terminal_input_data() {
+        assert_eq!(
+            serde_json::to_value(terminal_input_message("term_a", "ls\r")).unwrap(),
+            serde_json::json!({
+                "type": "terminal_input",
+                "terminalId": "term_a",
+                "message": { "type": "input", "data": "ls\r" }
+            })
+        );
+    }
+
+    #[test]
+    fn hello_advertises_chunked_terminal_replay_and_keeps_the_existing_capabilities() {
+        let caps = hello_capabilities();
+        assert_eq!(
+            caps.get("terminal_chunked_replay"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        for name in [
+            "owned_subscriptions",
+            "timeline_notifications",
+            "provider_subagents",
+            "projected_subagent_timeline",
+        ] {
+            assert_eq!(
+                caps.get(name),
+                Some(&serde_json::Value::Bool(true)),
+                "{name} must stay advertised"
+            );
+        }
+    }
+
+    fn known(raw: serde_json::Value) -> KnownMessage {
+        serde_json::from_value(raw).expect("known session message")
+    }
+
+    #[test]
+    fn attach_requests_a_visible_snapshot_at_the_rendered_grid() {
+        assert_eq!(
+            serde_json::to_value(terminal_attach_message(
+                "terminal-attach-1".to_string(),
+                "term_1",
+                TerminalSize {
+                    rows: 40,
+                    cols: 120
+                }
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "subscribe_terminal_request",
+                "terminalId": "term_1",
+                "requestId": "terminal-attach-1",
+                "restore": {
+                    "mode": "visible-snapshot",
+                    "size": { "rows": 40, "cols": 120 }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn terminals_changed_maps_to_the_directory_with_its_scope() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "terminals_changed",
+                "payload": {
+                    "subscriptionId": "sub-9",
+                    "requestId": "terminals-sub-1",
+                    "workspaceId": "wks_1",
+                    "cwd": "H:/repo",
+                    "terminals": []
+                }
+            })),
+        )
+        .expect("directory event");
+
+        assert!(
+            matches!(
+                event,
+                DaemonEvent::Terminal(TerminalEvent::Directory {
+                    workspace_id: Some(ref workspace_id),
+                    cwd: Some(ref cwd),
+                    ref terminals,
+                }) if workspace_id == "wks_1" && cwd == "H:/repo" && terminals.is_empty()
+            ),
+            "unexpected event: {event:?}"
+        );
+    }
+
+    #[test]
+    fn attach_answer_records_the_slot_and_a_refusal_names_the_terminal() {
+        let mut session = SessionState::default();
+        session.terminal_requests.insert(
+            "terminal-attach-1".to_string(),
+            TerminalRequestContext::Attach {
+                terminal_id: "term_1".to_string(),
+            },
+        );
+
+        let attached = map_known_message(
+            &mut session,
+            known(serde_json::json!({
+                "type": "subscribe_terminal_response",
+                "payload": {
+                    "terminalId": "term_1",
+                    "slot": 3,
+                    "subscriptionId": "sub-9",
+                    "error": null,
+                    "requestId": "terminal-attach-1"
+                }
+            })),
+        )
+        .expect("attach event");
+        assert!(
+            matches!(
+                attached,
+                DaemonEvent::Terminal(TerminalEvent::Attached { slot: 3, ref terminal_id })
+                    if terminal_id == "term_1"
+            ),
+            "unexpected event: {attached:?}"
+        );
+        assert_eq!(session.terminal_slots.get(&3), Some(&"term_1".to_string()));
+
+        let mut refused_session = SessionState::default();
+        let refused = map_known_message(
+            &mut refused_session,
+            known(serde_json::json!({
+                "type": "subscribe_terminal_response",
+                "payload": {
+                    "terminalId": "term_2",
+                    "error": "No terminal stream slots available",
+                    "requestId": "terminal-attach-2"
+                }
+            })),
+        )
+        .expect("attach failure event");
+        assert!(
+            matches!(
+                refused,
+                DaemonEvent::Terminal(TerminalEvent::AttachFailed {
+                    ref terminal_id,
+                    ref error,
+                }) if terminal_id == "term_2" && error == "No terminal stream slots available"
+            ),
+            "unexpected event: {refused:?}"
+        );
+        assert!(
+            refused_session.terminal_slots.is_empty(),
+            "a refused attach must not record a slot"
+        );
+    }
+
+    #[test]
+    fn rename_answer_uses_the_remembered_terminal_id() {
+        let mut session = SessionState::default();
+        session.terminal_requests.insert(
+            "terminal-rename-4".to_string(),
+            TerminalRequestContext::Rename {
+                terminal_id: "term_r".to_string(),
+            },
+        );
+
+        let event = map_known_message(
+            &mut session,
+            known(serde_json::json!({
+                "type": "terminal.rename.response",
+                "payload": {
+                    "requestId": "terminal-rename-4",
+                    "success": false,
+                    "error": "Title is required"
+                }
+            })),
+        )
+        .expect("rename event");
+        assert!(
+            matches!(
+                event,
+                DaemonEvent::Terminal(TerminalEvent::Renamed {
+                    ref terminal_id,
+                    success: false,
+                    error: Some(ref error),
+                }) if terminal_id == "term_r" && error == "Title is required"
+            ),
+            "unexpected event: {event:?}"
+        );
+        assert!(session.terminal_requests.is_empty());
+    }
+
+    #[test]
+    fn stream_exit_removes_every_slot_of_that_terminal() {
+        let mut session = SessionState {
+            terminal_slots: HashMap::from([
+                (0_u8, "term_1".to_string()),
+                (1_u8, "term_2".to_string()),
+                (2_u8, "term_1".to_string()),
+            ]),
+            ..SessionState::default()
+        };
+
+        let event = map_known_message(
+            &mut session,
+            known(serde_json::json!({
+                "type": "terminal_stream_exit",
+                "payload": { "terminalId": "term_1" }
+            })),
+        )
+        .expect("exit event");
+        assert!(
+            matches!(
+                event,
+                DaemonEvent::Terminal(TerminalEvent::Exit { ref terminal_id, error: None })
+                    if terminal_id == "term_1"
+            ),
+            "unexpected event: {event:?}"
+        );
+        assert_eq!(
+            session.terminal_slots,
+            HashMap::from([(1_u8, "term_2".to_string())])
+        );
+    }
+
+    #[test]
+    fn attention_carries_its_wire_reason() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "terminal_attention_required",
+                "payload": {
+                    "terminalId": "term_1",
+                    "cwd": "H:/repo",
+                    "reason": "needs_input",
+                    "title": "Terminal needs input",
+                    "body": "Terminal 1",
+                    "shouldNotify": true
+                }
+            })),
+        )
+        .expect("attention event");
+        assert!(
+            matches!(
+                event,
+                DaemonEvent::Terminal(TerminalEvent::Attention {
+                    ref terminal_id,
+                    ref reason,
+                    ref title,
+                    ref body,
+                }) if terminal_id == "term_1"
+                    && reason == "needs_input"
+                    && title == "Terminal needs input"
+                    && body == "Terminal 1"
+            ),
+            "unexpected event: {event:?}"
+        );
+    }
+
+    #[test]
+    fn rpc_error_answering_a_terminal_request_names_its_terminal() {
+        use paseo_proto::rpc::{RpcError, RpcErrorEnvelope};
+
+        let mut session = SessionState::default();
+        session.terminal_requests.insert(
+            "terminal-kill-7".to_string(),
+            TerminalRequestContext::Kill {
+                terminal_id: "term_k".to_string(),
+            },
+        );
+
+        let event = map_known_message(
+            &mut session,
+            KnownMessage::RpcError(RpcErrorEnvelope::from(RpcError::new(
+                "terminal-kill-7",
+                "handler_error",
+                "terminal is gone",
+            ))),
+        )
+        .expect("kill failure event");
+        assert!(
+            matches!(
+                event,
+                DaemonEvent::Terminal(TerminalEvent::Killed {
+                    ref terminal_id,
+                    success: false,
+                    error: Some(ref error),
+                }) if terminal_id == "term_k" && error == "terminal is gone"
+            ),
+            "unexpected event: {event:?}"
+        );
+        assert!(session.terminal_requests.is_empty());
+    }
+
+    #[test]
+    fn a_new_session_clears_the_previous_sockets_slots() {
+        let mut session = SessionState::default();
+        session.terminal_slots.insert(0, "term_old".to_string());
+
+        session.begin_session();
+
+        assert!(session.terminal_slots.is_empty());
+        assert!(session.terminal_requests.is_empty());
     }
 }

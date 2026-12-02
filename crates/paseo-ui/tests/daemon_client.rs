@@ -15,6 +15,7 @@ use paseo_ui::data::client::{
     ClientCommand, ClientHandle, DaemonEvent, ReconnectPolicy, WakeCallback,
 };
 use paseo_ui::data::discovery::{EndpointConfig, EndpointSource, resolve_endpoint};
+use paseo_ui::data::terminal::TerminalEvent;
 use serde_json::json;
 
 /// Runs `paseo-daemon` on its own isolated Tokio runtime so stopping it aborts both the
@@ -250,6 +251,28 @@ async fn discovers_pid_connects_bootstraps_and_invokes_wake_callback() {
     })
     .await;
     assert_eq!(pushed_id, "agt_live");
+
+    // The terminal directory subscription answers with the scope it was asked for and, since no
+    // PTY was ever created, an empty list.
+    assert!(client.send(ClientCommand::SubscribeTerminals {
+        workspace_id: Some("wks_scope".into()),
+        cwd: None,
+    }));
+    let directory = next_matching(&mut client, |ev| match ev {
+        DaemonEvent::Terminal(TerminalEvent::Directory {
+            workspace_id,
+            cwd,
+            terminals,
+        }) => Some((workspace_id, cwd, terminals)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(directory.0.as_deref(), Some("wks_scope"));
+    assert_eq!(directory.1, None);
+    assert!(
+        directory.2.is_empty(),
+        "no terminal was created, so the directory must be empty"
+    );
 
     assert!(
         wakes.load(Ordering::SeqCst) >= 4,

@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod discovery;
+pub mod terminal;
 
 pub use client::{ActiveTurnBehavior, ClientCommand, ClientHandle, DaemonEvent, WakeCallback};
 pub use discovery::{

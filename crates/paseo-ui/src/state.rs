@@ -351,6 +351,7 @@ impl AppState {
                 self.apply_permission_resolved(&agent_id, &request_id);
                 Vec::new()
             }
+            DaemonEvent::Terminal(_) => Vec::new(),
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

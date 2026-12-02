@@ -9,6 +9,7 @@ use paseo_proto::WS_PROTOCOL_VERSION;
 use paseo_proto::agents::{
     AgentDirectoryEntry, AgentSnapshot, AgentUpdatePayload, FetchAgentsRequest, Subscribe,
 };
+use paseo_proto::checkout::{CheckoutPrStatusPayload, CheckoutStatusPayload};
 use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::envelope::{InboundFrame, OutboundFrame, SessionFrame};
 use paseo_proto::events::SessionEventsSetSubscriptionRequest;
@@ -276,6 +277,16 @@ pub enum ClientCommand {
         /// Stream to release.
         subscription_id: String,
     },
+    /// Read one workspace's repository status.
+    CheckoutStatus {
+        /// Workspace root.
+        cwd: String,
+    },
+    /// Read one workspace's pull request and its checks.
+    CheckoutPrStatus {
+        /// Workspace root.
+        cwd: String,
+    },
     /// Gracefully close the socket and stop reconnecting.
     Disconnect,
 }
@@ -406,6 +417,10 @@ pub enum DaemonEvent {
     },
     /// One complete diff revision.
     DiffRevision(Box<crate::data::diff::Revision>),
+    /// One workspace's repository status.
+    CheckoutStatus(Box<CheckoutStatusPayload>),
+    /// One workspace's pull request and its checks.
+    CheckoutPrStatus(Box<CheckoutPrStatusPayload>),
     /// Unmatched RPC failure returned by the daemon.
     RpcError {
         /// Request identifier that failed.
@@ -570,7 +585,9 @@ impl ClientContext {
             | ClientCommand::SubscribeFile { .. }
             | ClientCommand::UnsubscribeFile { .. }
             | ClientCommand::SubscribeDiff { .. }
-            | ClientCommand::UnsubscribeDiff { .. } => {}
+            | ClientCommand::UnsubscribeDiff { .. }
+            | ClientCommand::CheckoutStatus { .. }
+            | ClientCommand::CheckoutPrStatus { .. } => {}
         }
         true
     }
@@ -997,8 +1014,28 @@ async fn handle_command(
         command @ (ClientCommand::SubscribeDiff { .. } | ClientCommand::UnsubscribeDiff { .. }) => {
             handle_diff(ctx, ws, command).await
         }
+        command @ (ClientCommand::CheckoutStatus { .. }
+        | ClientCommand::CheckoutPrStatus { .. }) => handle_git(ctx, ws, command).await,
         command => handle_agent_command(ctx, session, ws, command).await,
     }
+}
+
+/// Sends one checkout read. Both answers echo the cwd, so no request context is kept.
+async fn handle_git(
+    ctx: &mut ClientContext,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let message = match command {
+        ClientCommand::CheckoutStatus { cwd } => {
+            crate::data::git::status_request(ctx.next_request_id("checkout-status"), &cwd)
+        }
+        ClientCommand::CheckoutPrStatus { cwd } => {
+            crate::data::git::pr_status_request(ctx.next_request_id("checkout-pr"), &cwd)
+        }
+        _ => return Ok(()),
+    };
+    send_session(ws, message).await
 }
 
 /// Sends one diff command. The subscription answer is mapped like any other session message.
@@ -1419,6 +1456,12 @@ fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<
         KnownMessage::FileUpdate(update) => Some(crate::data::files::changed(update.payload)),
         KnownMessage::DiffSubscribeResponse(response) => {
             Some(crate::data::diff::subscribed(response.payload))
+        }
+        KnownMessage::CheckoutStatusResponse(response) => {
+            Some(crate::data::git::status(response.payload))
+        }
+        KnownMessage::CheckoutPrStatusResponse(response) => {
+            Some(crate::data::git::pr_status(response.payload))
         }
         other => map_agent_message(session, other),
     }
@@ -2678,6 +2721,110 @@ mod tests {
             serde_json::json!({
                 "type": "diff.unsubscribe.request",
                 "subscriptionId": "diff-sub-1"
+            })
+        );
+    }
+    #[test]
+    fn a_git_status_answer_carries_its_branch_and_dirt() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "checkout_status_response",
+                "payload": {
+                    "cwd": "H:/w", "requestId": "checkout-status-1", "error": null,
+                    "isGit": true, "isPaseoOwnedWorktree": false, "repoRoot": "H:/w",
+                    "currentBranch": "master", "isDirty": true, "baseRef": "main",
+                    "aheadBehind": { "ahead": 2, "behind": 1 },
+                    "aheadOfOrigin": 2, "behindOfOrigin": 1, "hasRemote": true,
+                    "remoteUrl": "https://example.invalid/x.git"
+                }
+            })),
+        )
+        .expect("a checkout event");
+        let DaemonEvent::CheckoutStatus(status) = event else {
+            panic!("expected a checkout status");
+        };
+        let CheckoutStatusPayload::Git(git) = *status else {
+            panic!("expected a git status");
+        };
+        assert_eq!(git.current_branch.as_deref(), Some("master"));
+        assert!(git.is_dirty);
+        assert_eq!(
+            git.ahead_behind,
+            Some(paseo_proto::checkout::AheadBehind {
+                ahead: 2,
+                behind: 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_directory_that_is_not_a_repository_is_reported_as_such() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "checkout_status_response",
+                "payload": {
+                    "cwd": "H:/w", "requestId": "checkout-status-2", "error": null,
+                    "isGit": false, "isPaseoOwnedWorktree": false, "repoRoot": null,
+                    "currentBranch": null, "isDirty": null, "baseRef": null,
+                    "aheadBehind": null, "aheadOfOrigin": null, "behindOfOrigin": null,
+                    "hasRemote": false, "remoteUrl": null
+                }
+            })),
+        )
+        .expect("a checkout event");
+        let DaemonEvent::CheckoutStatus(status) = event else {
+            panic!("expected a checkout status");
+        };
+        assert!(matches!(*status, CheckoutStatusPayload::NotGit(_)));
+    }
+
+    #[test]
+    fn a_pr_status_answer_keeps_the_forge_gate() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "checkout_pr_status_response",
+                "payload": {
+                    "cwd": "H:/w", "requestId": "checkout-pr-1",
+                    "status": null, "githubFeaturesEnabled": false,
+                    "authState": "cli_missing", "error": null
+                }
+            })),
+        )
+        .expect("a checkout event");
+        let DaemonEvent::CheckoutPrStatus(pr) = event else {
+            panic!("expected a pull request status");
+        };
+        assert!(!pr.github_features_enabled);
+        assert!(pr.status.is_none());
+    }
+
+    #[test]
+    fn checkout_reads_serialize_their_request_ids() {
+        assert_eq!(
+            serde_json::to_value(crate::data::git::status_request(
+                "checkout-status-1".to_string(),
+                "H:/w"
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "checkout_status_request",
+                "requestId": "checkout-status-1",
+                "cwd": "H:/w"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(crate::data::git::pr_status_request(
+                "checkout-pr-1".to_string(),
+                "H:/w"
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "checkout_pr_status_request",
+                "requestId": "checkout-pr-1",
+                "cwd": "H:/w"
             })
         );
     }

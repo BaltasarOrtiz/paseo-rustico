@@ -644,3 +644,52 @@ async fn diff_subscription_delivers_a_worktree_revision_as_binary_frames() {
 
     assert!(client.send(ClientCommand::Disconnect));
 }
+
+#[tokio::test]
+async fn checkout_status_reports_the_repository_branch_and_dirt() {
+    let home = DaemonHarness::scratch_home();
+    let cwd = seed_registry(&home);
+    let tracked = std::path::Path::new(&cwd).join("tracked.txt");
+    std::fs::write(&tracked, "one\n").expect("write the tracked file");
+    run_git(&cwd, &["init"]);
+    run_git(&cwd, &["add", "tracked.txt"]);
+    run_git(&cwd, &["commit", "-m", "init"]);
+    std::fs::write(&tracked, "two\n").expect("dirty the tracked file");
+
+    let daemon = DaemonHarness::start(home.clone(), None, "127.0.0.1:0").await;
+    let endpoint = resolve_endpoint(&EndpointConfig {
+        home: Some(home.clone()),
+        ..EndpointConfig::default()
+    })
+    .expect("discover pid endpoint");
+    assert_eq!(endpoint.ws_url, format!("ws://{}/ws", daemon.addr));
+
+    let (_, wake_cb) = wake_counter();
+    let mut client = ClientHandle::spawn(endpoint, wake_cb);
+    next_matching(&mut client, |ev| match ev {
+        DaemonEvent::Connected(_) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert!(client.send(ClientCommand::CheckoutStatus { cwd: cwd.clone() }));
+    let status = next_matching(&mut client, |ev| match ev {
+        DaemonEvent::CheckoutStatus(status) => Some(status),
+        _ => None,
+    })
+    .await;
+    let paseo_proto::checkout::CheckoutStatusPayload::Git(git) = *status else {
+        panic!("the scratch directory is a repository");
+    };
+    assert!(git.is_dirty, "the modified file must make the tree dirty");
+    assert!(
+        git.current_branch.is_some(),
+        "a checked-out branch must be reported"
+    );
+    assert!(
+        git.repo_root.len() > 3,
+        "the repository root must be an absolute path"
+    );
+
+    assert!(client.send(ClientCommand::Disconnect));
+}

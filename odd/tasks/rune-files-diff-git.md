@@ -31,7 +31,8 @@ S2. Daemon wire contract the panes must consume, with evidence:
     - Diff is `diff.subscribe.request` `{requestId,cwd,base,head,mergeBase?,ignoreWhitespace?,highlight?}`;
       `DiffEndpoint` is tagged `kind` as `rev{rev}`|`index`|`worktree`|`empty`
       (`crates/paseo-proto/src/diff.rs:13-50`). The answer is `{requestId,subscriptionId,slot,error}` with
-      `subscriptionId:""` and `slot:0` on refusal (`diff.rs:77-118`). `highlight` is accepted and ignored
+      `subscriptionId:""` and `slot:0` on refusal (`diff.rs:77-118`). On success the daemon names the stream
+      itself with a generated id, not the client's request id (observed by the T2 loopback test). `highlight` is accepted and ignored
       (`diff.rs:47-49`); unsubscribe carries no request id and is never answered (`diff.rs:52-58`).
     - The patch arrives only as binary frames with opcodes `0x40` Begin, `0x41` Bodies, `0x42` End
       (`crates/paseo-proto/src/binary.rs:5-13`), layout `[opcode][slot][version=1][varint revision][body]`
@@ -169,7 +170,7 @@ S11. Closure:
 T1. Explorer and file-version wire: typed requests, answers and pushes, subscription ids, revision, caps. S2, S8, S9. Route: inline. Status: done (`7787d4c77`).
     Files: `crates/paseo-ui/src/data/explorer.rs`, `crates/paseo-ui/src/data/files.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
-T2. Diff wire and binary frame decode: subscribe/unsubscribe, slot map, LEB128 revision, Begin/Bodies/End assembly, too-large and omitted. S2, S5, S8, S9. Route: inline. Status: pending.
+T2. Diff wire and binary frame decode: subscribe/unsubscribe, slot map, LEB128 revision, Begin/Bodies/End assembly, too-large and omitted. S2, S5, S8, S9. Route: inline. Status: done (`6c4c00596`).
     Files: `crates/paseo-ui/src/data/diff.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
 T3. Git wire: checkout status and check details, error surfacing. S2, S6, S8, S9. Route: inline. Status: pending.
@@ -328,3 +329,13 @@ L5 (T1 done `7787d4c77`): added `data::explorer` (list and read requests with th
     in its stub. GREEN observed: 145 unit + 5 loopback passed, where the new loopback test lists a real
     directory and reads a real file through an in-process daemon; `fmt` clean, `clippy --all-targets`
     0 warnings.
+
+L6 (T2 done `6c4c00596`): added `data::diff` with `Revision` (entries, bodies, too-large, omitted, error),
+    an `Assembler` that opens on Begin, accumulates Bodies only for the open revision, ignores an End
+    whose revision does not match, and commits on End, plus the subscribe/unsubscribe requests and the
+    `DiffSubscribed`, `DiffRefused` and `DiffRevision` events. The socket loop now tries the terminal
+    decoder first and the proto's `diff_frame::decode` second, and the assembler is cleared on every new
+    session. RED observed: 145 passed / 7 failed against the stubs. GREEN observed: 152 unit and 6 loopback
+    passed; the new loopback creates a real git repository, commits a file, modifies it and asserts the
+    worktree revision with its hunks. Discovery recorded in S2: the daemon generates the diff subscription
+    id itself, so the answer is not correlated by the client's request id.

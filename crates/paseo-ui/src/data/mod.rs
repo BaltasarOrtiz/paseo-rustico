@@ -5,6 +5,7 @@ pub mod diff;
 pub mod discovery;
 pub mod explorer;
 pub mod files;
+pub mod git;
 pub mod terminal;
 
 pub use client::{ActiveTurnBehavior, ClientCommand, ClientHandle, DaemonEvent, WakeCallback};

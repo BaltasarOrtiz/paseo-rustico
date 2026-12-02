@@ -952,6 +952,51 @@ fn optimistic_submit_echo_reconciles_without_duplicate() {
 }
 
 #[test]
+fn optimistic_submit_reconciles_live_stream_echo_without_client_id() {
+    let mut state = AppState::new();
+    state.apply_event(DaemonEvent::AgentsLoaded {
+        entries: vec![make_agent("a1", None, "/r", "idle", "2026-12-01T01:00:00Z")],
+    });
+    state.set_draft("Explain this diff");
+    let cmds = state.submit_draft();
+    assert_eq!(cmds.len(), 1);
+    let ClientCommand::SendMessage {
+        client_message_id, ..
+    } = cmds[0].clone()
+    else {
+        panic!("expected SendMessage");
+    };
+    assert_eq!(state.timelines["a1"].tail.len(), 1);
+
+    // A live agent_stream echo carries the provider message id only: no client correlation id.
+    state.apply_event(stream_item(
+        "a1",
+        1,
+        "ep1",
+        "2026-12-01T01:00:01Z",
+        TimelineItem::UserMessage {
+            text: "Explain this diff".to_string(),
+            message_id: Some("msg-provider-uuid".to_string()),
+            client_message_id: None,
+        },
+    ));
+    let rows = &state.timelines["a1"].tail;
+    assert_eq!(rows.len(), 1, "the live echo replaces the optimistic row");
+    assert!(matches!(
+        rows[0].kind,
+        TimelineRowKind::UserMessage {
+            optimistic: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        rows[0].id,
+        format!("user:cmid:{client_message_id}"),
+        "the reconciled row keeps its stable key"
+    );
+}
+
+#[test]
 fn optimistic_submit_rejection_rolls_back_and_restores_draft() {
     let mut state = AppState::new();
     state.apply_event(DaemonEvent::AgentsLoaded {

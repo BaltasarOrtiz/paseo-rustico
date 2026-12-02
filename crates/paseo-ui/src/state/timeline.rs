@@ -731,7 +731,7 @@ impl AgentTimelineState {
         seq_start: Option<u64>,
         seq_end: Option<u64>,
     ) {
-        if let Some(existing) = self.tail.iter_mut().find(|row| match &row.kind {
+        let id_match = self.tail.iter().position(|row| match &row.kind {
             TimelineRowKind::UserMessage {
                 client_message_id: Some(cmid),
                 ..
@@ -740,7 +740,24 @@ impl AgentTimelineState {
                     || message_id.as_deref() == Some(cmid.as_str())
             }
             _ => false,
-        }) {
+        });
+        // Live `agent_stream` echoes carry only the provider message id, so no correlation id
+        // matches. Pair them with the oldest optimistic row carrying the same text (FIFO) instead
+        // of leaving the prompt on screen twice.
+        let text_match = id_match.or_else(|| {
+            if client_message_id.is_some() {
+                return None;
+            }
+            self.tail.iter().position(|row| {
+                matches!(
+                    &row.kind,
+                    TimelineRowKind::UserMessage { text: existing, optimistic: true, .. }
+                        if existing == &text
+                )
+            })
+        });
+        if let Some(index) = text_match {
+            let existing = &mut self.tail[index];
             if let TimelineRowKind::UserMessage {
                 text: existing_text,
                 optimistic,

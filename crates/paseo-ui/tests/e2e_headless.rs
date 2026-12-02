@@ -395,6 +395,17 @@ mod e2e {
         committed || head
     }
 
+    /// How many committed user rows carry exactly `prompt`.
+    fn user_prompt_rows(state_timeline: &AgentTimelineState, prompt: &str) -> usize {
+        state_timeline
+            .tail
+            .iter()
+            .filter(|row| {
+                matches!(&row.kind, TimelineRowKind::UserMessage { text, .. } if text == prompt)
+            })
+            .count()
+    }
+
     /// Sends the composer draft by pressing the real Send button.
     fn press_send(rt: &mut Runtime<ShellState>) {
         let (x, y) = rt
@@ -503,6 +514,11 @@ mod e2e {
             "the answer is on screen"
         );
         assert!(has_text(&rt, prompt), "the prompt is on screen too");
+        assert_eq!(
+            user_prompt_rows(&rt.state.app.timelines["agt_e2e"], prompt),
+            1,
+            "the optimistic prompt reconciles into a single row"
+        );
 
         // One offscreen PNG of the whole shell, asserted and then removed with the scratch directory.
         let png = scratch.join("shell.png");

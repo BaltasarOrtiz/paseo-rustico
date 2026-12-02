@@ -1128,6 +1128,10 @@ async fn capture_answers_the_same_plain_lines_for_both_strip_ansi_values() {
         ready = capture(&mut ws, &terminal_id, json!({})).await;
     }
 
+    // Plain text only: a real SGR sequence cannot be emitted portably through cmd.exe/sh here.
+    // The escape-bearing contract lives in `session.rs`
+    // (`capture_lines_drop_a_real_sgr_sequence_regardless_of_strip_ansi`); honoring
+    // `stripAnsi:false` must update both tests.
     let plain = capture(&mut ws, &terminal_id, json!({ "stripAnsi": true })).await;
     let raw = capture(&mut ws, &terminal_id, json!({ "stripAnsi": false })).await;
     assert_eq!(

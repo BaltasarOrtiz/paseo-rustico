@@ -605,4 +605,62 @@ mod tests {
         assert_eq!(pending_tail(b"plain text\x1b[6"), b"\x1b[6".to_vec());
         assert_eq!(pending_tail(b"plain text\x1b[6n"), Vec::<u8>::new());
     }
+
+    /// A terminal over a real PTY and an idle shell; the test feeds the screen bytes directly.
+    fn idle_terminal() -> Terminal {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: DEFAULT_ROWS,
+                cols: DEFAULT_COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open a pty");
+        let program = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let child = pair
+            .slave
+            .spawn_command(portable_pty::CommandBuilder::new(program))
+            .expect("spawn an idle shell");
+        let writer = pair.master.take_writer().expect("take the writer");
+        Terminal::new(
+            "term-1".to_string(),
+            "term".to_string(),
+            "token".to_string(),
+            ".".to_string(),
+            None,
+            "2026-01-01T00:00:00Z".to_string(),
+            TerminalSize {
+                rows: DEFAULT_ROWS,
+                cols: DEFAULT_COLS,
+            },
+            writer,
+            pair.master,
+            Arc::new(Mutex::new(child)),
+        )
+    }
+
+    /// Pins the CURRENT contract: capture lines come from the plain cells, so an SGR sequence
+    /// never reaches them, whatever `stripAnsi` says (the flag is ignored in `ws.rs`).
+    /// An implementation that honors `stripAnsi:false` must change this test: the raw capture
+    /// would then carry `\x1b[31m` and `\x1b[0m` around the marker.
+    #[test]
+    fn capture_lines_drop_a_real_sgr_sequence_regardless_of_strip_ansi() {
+        let terminal = idle_terminal();
+        terminal.feed(b"\x1b[31mstrip-marker\x1b[0m\r\n");
+
+        let (lines, _) = terminal.capture_lines(None, None);
+        assert!(
+            lines.iter().any(|line| line == "strip-marker"),
+            "the marker is captured bare: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains('\x1b')),
+            "no escape survives in the captured lines: {lines:?}"
+        );
+        assert!(
+            terminal.screen_ansi().contains("\x1b[31m"),
+            "the escape really reached the screen, so the plain lines prove stripping"
+        );
+        terminal.kill();
+    }
 }

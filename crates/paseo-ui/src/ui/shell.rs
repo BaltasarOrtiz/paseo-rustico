@@ -82,6 +82,8 @@ pub struct ShellState {
     open_file: Option<String>,
     /// Revision mirrored into `diff_view`.
     synced_diff_revision: u64,
+    /// Whether a deterministic scene seeded the state, so no request may overwrite it.
+    pub offline_scene: bool,
     /// Workspace whose terminal directory was already requested.
     pub subscribed_terminals: Option<Option<String>>,
     /// Resize waiting for the debounce window.
@@ -118,6 +120,7 @@ impl ShellState {
             subscribed_diff: None,
             open_file: None,
             synced_diff_revision: 0,
+            offline_scene: false,
             subscribed_terminals: None,
             pending_terminal_resize: None,
             terminal_resize_due: 0.0,
@@ -391,8 +394,11 @@ impl ShellState {
     /// Keeps the explorer, the viewer, the comparison and the git surface pointed at the selected
     /// workspace, and mirrors each completed revision into the `rune_kit` view model.
     pub fn sync_panes(&mut self) -> bool {
+        if self.offline_scene {
+            return self.sync_diff_view();
+        }
         if !self.app.connection.is_online() {
-            return false;
+            return self.sync_diff_view();
         }
         let Some(cwd) = self
             .app
@@ -421,7 +427,7 @@ impl ShellState {
             changed = true;
         }
         if let Some(path) = self.app.explorer.selected().map(str::to_string)
-            && self.open_file.as_deref() != Some(path.as_str())
+            && should_open(self.open_file.as_deref(), &path, self.app.files.path())
         {
             self.open_file = Some(path.clone());
             for command in self.app.files.open(&cwd, &path, None) {
@@ -573,6 +579,13 @@ impl ShellState {
         }
         true
     }
+}
+
+/// Whether the viewer must be asked to open the selected file: the selection changed, or the
+/// viewer closed the file it had.
+#[must_use]
+pub fn should_open(last: Option<&str>, selected: &str, open: Option<&str>) -> bool {
+    last != Some(selected) || open.is_none()
 }
 
 /// Root view composed of the split shell, sidebar, toolbar, timeline, terminal and composer.

@@ -46,6 +46,7 @@ pub const SCENES: &[Scene] = &[
 /// Fills the shell with the desktop demo scene.
 pub fn scene_demo(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_demo_scene();
+    state.offline_scene = true;
 }
 
 /// Fills the shell with the live streaming scene.
@@ -72,6 +73,7 @@ const SCENE_OUTPUT: &[u8] = b"\x1b[32mpty-ready\x1b[0m\r\n$ ";
 /// Fills the shell with the demo scene and one attached, already painted terminal.
 pub fn scene_terminal(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_demo_scene();
+    state.offline_scene = true;
     state.terminal_open = true;
     let mut terminal = TerminalState::default();
     let terminal_info = TerminalInfo {
@@ -148,6 +150,7 @@ fn scene_directory_request(commands: &[ClientCommand]) -> Option<String> {
 /// Fills the shell with the explorer and an open file.
 pub fn scene_files(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_demo_scene();
+    state.offline_scene = true;
     state.panel = Panel::Files;
     let mut explorer = ExplorerState::default();
     let root = explorer.open_scope(SCENE_CWD);
@@ -202,6 +205,7 @@ pub fn scene_files(state: &mut ShellState) {
 /// Fills the shell with one working-tree revision.
 pub fn scene_diff(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_demo_scene();
+    state.offline_scene = true;
     state.panel = Panel::Diff;
     let mut diff = DiffState::default();
     let _ = diff.open(
@@ -299,6 +303,7 @@ pub fn scene_diff(state: &mut ShellState) {
 /// Fills the shell with a repository status and its checks.
 pub fn scene_git(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_demo_scene();
+    state.offline_scene = true;
     state.panel = Panel::Git;
     let mut git = GitState::default();
     let _ = git.refresh(SCENE_CWD);

@@ -1,7 +1,9 @@
 use paseo_proto::explorer::{ContentEncoding, ExplorerFile, ExplorerMode};
 use paseo_proto::files::{FileKind, FileVersion};
 
-use super::{BINARY_MESSAGE, FileState, FileView, MAX_HIGHLIGHT_BYTES, MAX_HIGHLIGHT_CHARS};
+use super::{
+    BINARY_MESSAGE, FileState, FileView, MAX_HIGHLIGHT_BYTES, MAX_HIGHLIGHT_CHARS, MISSING_MESSAGE,
+};
 use crate::data::client::ClientCommand;
 use crate::data::explorer::{ExplorerAnswer, ExplorerOutcome};
 use crate::data::files::FileSubscribed;
@@ -213,4 +215,47 @@ fn closing_releases_the_stream() {
     };
     assert_eq!(subscription_id, "file-sub-1");
     assert_eq!(state.view(), &FileView::Empty);
+}
+
+#[test]
+fn an_error_version_keeps_the_daemon_message() {
+    let (mut state, _) = opened();
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready("1:1"),
+    });
+    state.apply_changed(
+        "file-sub-1",
+        &FileVersion::Error {
+            cwd: "H:/w".to_string(),
+            path: "a.txt".to_string(),
+            error: "Requested path is not a file".to_string(),
+        },
+    );
+    assert_eq!(
+        state.view(),
+        &FileView::Unavailable {
+            path: "a.txt".to_string(),
+            message: "Requested path is not a file".to_string()
+        }
+    );
+}
+
+#[test]
+fn a_missing_initial_version_does_not_stay_loading() {
+    let (mut state, _) = opened();
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: FileVersion::Missing {
+            cwd: "H:/w".to_string(),
+            path: "a.txt".to_string(),
+        },
+    });
+    assert_eq!(
+        state.view(),
+        &FileView::Unavailable {
+            path: "a.txt".to_string(),
+            message: MISSING_MESSAGE.to_string()
+        }
+    );
 }

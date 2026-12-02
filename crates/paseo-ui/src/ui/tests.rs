@@ -495,3 +495,23 @@ fn syncing_selection_subscribes_once_to_the_selected_agent() {
     );
     assert!(!rt.state.sync_selection(), "repeating the sync is a no-op");
 }
+
+#[test]
+fn closing_the_viewer_lets_the_same_selection_open_again() {
+    assert!(
+        crate::ui::shell::should_open(Some("a.txt"), "a.txt", None),
+        "a file the viewer closed must reopen"
+    );
+    assert!(
+        !crate::ui::shell::should_open(Some("a.txt"), "a.txt", Some("a.txt")),
+        "an already open file must not be read again"
+    );
+    assert!(
+        crate::ui::shell::should_open(None, "a.txt", None),
+        "the first selection opens"
+    );
+    assert!(
+        crate::ui::shell::should_open(Some("a.txt"), "b.txt", Some("a.txt")),
+        "a changed selection opens"
+    );
+}

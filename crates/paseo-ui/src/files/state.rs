@@ -132,7 +132,23 @@ impl FileState {
             return;
         }
         self.subscription_id = Some(subscribed.subscription_id);
-        self.revision = ready_revision(&subscribed.version);
+        match &subscribed.version {
+            FileVersion::Ready { revision, .. } => self.revision = Some(revision.clone()),
+            FileVersion::Missing { .. } => {
+                self.revision = None;
+                self.view = FileView::Unavailable {
+                    path: path.to_string(),
+                    message: MISSING_MESSAGE.to_string(),
+                };
+            }
+            FileVersion::Error { error, .. } => {
+                self.revision = None;
+                self.view = FileView::Unavailable {
+                    path: path.to_string(),
+                    message: error.clone(),
+                };
+            }
+        }
     }
 
     /// Re-reads the file when the version stream reports a revision the viewer has not rendered.
@@ -149,7 +165,12 @@ impl FileState {
             self.revision = None;
             self.view = FileView::Unavailable {
                 path,
-                message: MISSING_MESSAGE.to_string(),
+                message: match version {
+                    FileVersion::Error { error, .. } => error.clone(),
+                    FileVersion::Missing { .. } | FileVersion::Ready { .. } => {
+                        MISSING_MESSAGE.to_string()
+                    }
+                },
             };
             return Vec::new();
         };
@@ -259,14 +280,6 @@ fn location(version: &FileVersion) -> (&str, &str) {
         FileVersion::Ready { cwd, path, .. }
         | FileVersion::Missing { cwd, path }
         | FileVersion::Error { cwd, path, .. } => (cwd, path),
-    }
-}
-
-/// The revision of a ready version.
-fn ready_revision(version: &FileVersion) -> Option<String> {
-    match version {
-        FileVersion::Ready { revision, .. } => Some(revision.clone()),
-        FileVersion::Missing { .. } | FileVersion::Error { .. } => None,
     }
 }
 

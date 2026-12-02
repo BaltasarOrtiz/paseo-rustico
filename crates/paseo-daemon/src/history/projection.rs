@@ -183,6 +183,80 @@ impl Projection {
     /// Serves one page.
     #[must_use]
     pub fn page(&self, request: &PageRequest) -> Page {
+        PageView {
+            entries: &self.entries,
+            excluded: &[],
+            min_seq: self.min_seq,
+            max_seq: self.max_seq,
+        }
+        .page(request)
+    }
+
+    /// Serves one page over only the entries matching `include`, without cloning the projection.
+    ///
+    /// Only the entries placed in the returned [`Page`] are cloned. `min_seq` and `max_seq` are
+    /// derived from the matching entries so cursors and `has_older`/`has_newer` reflect the
+    /// filtered view, while excluded entries' sequence ranges still bridge gaps in `After` paging.
+    #[must_use]
+    pub fn page_where(
+        &self,
+        request: &PageRequest,
+        include: impl Fn(&TimelineEntry) -> bool,
+    ) -> Page {
+        let mut entries: Vec<&TimelineEntry> = Vec::new();
+        let mut excluded: Vec<&TimelineEntry> = Vec::new();
+        let track_excluded = request.direction == TimelineDirection::After;
+        for entry in &self.entries {
+            if include(entry) {
+                entries.push(entry);
+            } else if track_excluded {
+                excluded.push(entry);
+            }
+        }
+        let Some(first) = entries.first() else {
+            return Page::empty(false, false);
+        };
+        let min_seq = first.seq_start;
+        let max_seq = entries
+            .iter()
+            .map(|entry| entry.seq_end)
+            .max()
+            .unwrap_or(min_seq);
+        PageView {
+            entries: &entries,
+            excluded: &excluded,
+            min_seq,
+            max_seq,
+        }
+        .page(request)
+    }
+}
+
+trait EntryRef {
+    fn as_entry(&self) -> &TimelineEntry;
+}
+
+impl EntryRef for TimelineEntry {
+    fn as_entry(&self) -> &TimelineEntry {
+        self
+    }
+}
+
+impl EntryRef for &TimelineEntry {
+    fn as_entry(&self) -> &TimelineEntry {
+        self
+    }
+}
+
+struct PageView<'a, E: EntryRef> {
+    entries: &'a [E],
+    excluded: &'a [&'a TimelineEntry],
+    min_seq: u64,
+    max_seq: u64,
+}
+
+impl<E: EntryRef> PageView<'_, E> {
+    fn page(&self, request: &PageRequest) -> Page {
         if self.entries.is_empty() {
             return Page::empty(false, false);
         }
@@ -194,7 +268,10 @@ impl Projection {
     }
 
     fn slice(&self, start: usize, end: usize) -> Vec<TimelineEntry> {
-        self.entries[start..end].to_vec()
+        self.entries[start..end]
+            .iter()
+            .map(|entry| entry.as_entry().clone())
+            .collect()
     }
 
     fn tail(&self, request: &PageRequest) -> Page {
@@ -212,7 +289,7 @@ impl Projection {
         };
         Page {
             entries: self.slice(start, len),
-            start_seq: Some(self.entries[start].seq_start),
+            start_seq: Some(self.entries[start].as_entry().seq_start),
             end_seq: Some(self.max_seq),
             has_older: start > 0,
             has_newer: false,
@@ -221,18 +298,18 @@ impl Projection {
 
     fn before(&self, request: &PageRequest) -> Page {
         let len = self.entries.len();
-        let end_seq = self.max_seq.min(
-            request
-                .cursor_seq
-                .unwrap_or(self.max_seq + 1)
-                .saturating_sub(1),
-        );
+        let end_seq = request.cursor_seq.map_or(self.max_seq, |cursor| {
+            self.max_seq.min(cursor.saturating_sub(1))
+        });
         if end_seq < self.min_seq {
             return Page::empty(false, true);
         }
         let mut low = self
             .entries
-            .partition_point(|entry| entry.seq_start <= end_seq);
+            .partition_point(|entry| entry.as_entry().seq_start <= end_seq);
+        if low == 0 {
+            return Page::empty(false, true);
+        }
         let requested = if request.limit == 0 {
             0
         } else {
@@ -245,18 +322,23 @@ impl Projection {
         };
         let mut selected_end = end_seq;
         if request.whole_turns {
-            while low < len && continues(&self.entries[low - 1], &self.entries[low]) {
+            while low < len
+                && continues(
+                    self.entries[low - 1].as_entry(),
+                    self.entries[low].as_entry(),
+                )
+            {
                 low += 1;
             }
             selected_end = if low == len {
                 self.max_seq
             } else {
-                self.entries[low].seq_start - 1
+                self.entries[low].as_entry().seq_start.saturating_sub(1)
             };
         }
         Page {
             entries: self.slice(start, low),
-            start_seq: Some(self.entries[start].seq_start),
+            start_seq: Some(self.entries[start].as_entry().seq_start),
             end_seq: Some(selected_end),
             has_older: start > 0,
             has_newer: selected_end < self.max_seq,
@@ -264,10 +346,15 @@ impl Projection {
     }
 
     fn after(&self, request: &PageRequest) -> Page {
-        let start_seq = request
-            .cursor_seq
-            .map_or(self.min_seq, |cursor| cursor + 1)
-            .max(self.min_seq);
+        let start_seq = match request.cursor_seq {
+            Some(cursor) => {
+                let Some(next) = cursor.checked_add(1) else {
+                    return Page::empty(false, false);
+                };
+                next.max(self.min_seq)
+            }
+            None => self.min_seq,
+        };
 
         // An entry is news when any sequence it covers is at or past the cursor.
         let mut candidates: Vec<(u64, usize)> = self
@@ -276,6 +363,7 @@ impl Projection {
             .enumerate()
             .filter_map(|(index, entry)| {
                 entry
+                    .as_entry()
                     .source_seq_ranges
                     .iter()
                     .find(|range| range.end_seq >= start_seq)
@@ -289,30 +377,58 @@ impl Projection {
         }
         let mut selected: Vec<usize> = candidates.into_iter().map(|(_, index)| index).collect();
         selected.sort_unstable();
+        if selected.is_empty() {
+            return Page::empty(false, false);
+        }
 
-        // The page ends where the sequences it covers stop being contiguous.
+        // The page ends where the sequences it covers stop being contiguous, bridging any
+        // excluded entries without advancing past the selected entries themselves.
+        let selected_max = selected
+            .iter()
+            .map(|index| self.entries[*index].as_entry().seq_end)
+            .max()
+            .unwrap_or(self.max_seq)
+            .min(self.max_seq);
         let mut ranges: Vec<SeqRange> = selected
             .iter()
-            .flat_map(|index| self.entries[*index].source_seq_ranges.iter().copied())
+            .flat_map(|index| {
+                self.entries[*index]
+                    .as_entry()
+                    .source_seq_ranges
+                    .iter()
+                    .copied()
+            })
+            .chain(
+                self.excluded
+                    .iter()
+                    .flat_map(|entry| entry.source_seq_ranges.iter().copied()),
+            )
             .collect();
         ranges.sort_unstable_by_key(|range| range.start_seq);
-        let mut reached = start_seq - 1;
+        let mut reached: Option<u64> = None;
         for range in ranges {
-            if range.end_seq <= reached {
+            if range.end_seq < start_seq {
                 continue;
             }
-            if range.start_seq > reached + 1 {
+            if reached.is_some_and(|end| range.end_seq <= end) {
+                continue;
+            }
+            let next_needed = reached.map_or(start_seq, |end| end.saturating_add(1));
+            if range.start_seq > next_needed || range.start_seq > selected_max {
                 break;
             }
-            reached = range.end_seq.min(self.max_seq);
+            let capped = range.end_seq.min(selected_max);
+            if capped >= start_seq {
+                reached = Some(reached.map_or(capped, |end| end.max(capped)));
+            }
         }
-        let end_seq = (reached >= start_seq).then_some(reached);
+        let end_seq = reached;
         let start = end_seq.map(|_| start_seq);
 
         Page {
             entries: selected
                 .iter()
-                .map(|index| self.entries[*index].clone())
+                .map(|index| self.entries[*index].as_entry().clone())
                 .collect(),
             start_seq: start,
             end_seq,
@@ -325,8 +441,9 @@ impl Projection {
     /// ranges overlap, so a page never starts in the middle of one.
     fn span_start(&self, index: usize) -> usize {
         let mut span_start = 0;
-        let mut span_end = self.entries[0].seq_end;
+        let mut span_end = self.entries[0].as_entry().seq_end;
         for (position, entry) in self.entries.iter().enumerate().take(index + 1).skip(1) {
+            let entry = entry.as_entry();
             if entry.seq_start > span_end {
                 span_start = position;
                 span_end = entry.seq_end;
@@ -340,7 +457,12 @@ impl Projection {
     /// Moves `start` back until the page opens on a turn's first entry.
     fn whole_turn_start(&self, mut start: usize) -> usize {
         loop {
-            while start > 0 && continues(&self.entries[start - 1], &self.entries[start]) {
+            while start > 0
+                && continues(
+                    self.entries[start - 1].as_entry(),
+                    self.entries[start].as_entry(),
+                )
+            {
                 start -= 1;
             }
             let covered = self.span_start(start);
@@ -439,6 +561,17 @@ mod tests {
 
     fn thought(text: &str) -> TimelineItem {
         TimelineItem::Reasoning { text: text.into() }
+    }
+
+    fn notice(message: &str) -> TimelineItem {
+        TimelineItem::Notification {
+            level: "warning".into(),
+            message: message.into(),
+        }
+    }
+
+    fn not_notification(entry: &TimelineEntry) -> bool {
+        !matches!(entry.item, TimelineItem::Notification { .. })
     }
 
     fn call(call_id: &str, status: ToolCallStatus, detail: serde_json::Value) -> TimelineItem {
@@ -721,6 +854,255 @@ mod tests {
             let page = empty.page(&request(direction, None, 5));
             assert_eq!(page.entries.len(), 0);
             assert!(!page.has_older && !page.has_newer);
+        }
+    }
+
+    #[test]
+    fn page_where_accepting_all_matches_page_identically() {
+        let running = |id: &str| call(id, ToolCallStatus::Running, json!({ "type": "unknown" }));
+        let done = |id: &str| call(id, ToolCallStatus::Completed, json!({ "type": "unknown" }));
+        let overlapping = project_all(vec![
+            user("q1"),
+            running("a"),
+            running("b"),
+            done("a"),
+            done("b"),
+            user("q2"),
+            said("a2", Some("m2")),
+        ]);
+
+        for projection in [five(), overlapping] {
+            for direction in [
+                TimelineDirection::Tail,
+                TimelineDirection::Before,
+                TimelineDirection::After,
+            ] {
+                for cursor in [None, Some(1), Some(3), Some(5), Some(10)] {
+                    for limit in [0, 1, 2, 10] {
+                        for whole_turns in [false, true] {
+                            let req = PageRequest {
+                                direction,
+                                cursor_seq: cursor,
+                                limit,
+                                whole_turns,
+                            };
+                            assert_eq!(
+                                projection.page_where(&req, |_| true),
+                                projection.page(&req),
+                                "mismatch for {req:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn page_where_tail_and_whole_turns_skip_interleaved_and_edge_notifications() {
+        let projection = project_all(vec![
+            notice("leading"),
+            user("q1"),
+            notice("mid-1"),
+            said("a1", Some("m1")),
+            user("q2"),
+            notice("mid-2"),
+            said("a2", Some("m2")),
+            notice("trailing"),
+        ]);
+
+        let tail =
+            projection.page_where(&request(TimelineDirection::Tail, None, 1), not_notification);
+        assert_eq!(seqs(&tail), vec![7]);
+        assert_eq!((tail.start_seq, tail.end_seq), (Some(7), Some(7)));
+        assert!(tail.has_older);
+        assert!(!tail.has_newer);
+
+        let whole = projection.page_where(
+            &PageRequest {
+                whole_turns: true,
+                ..request(TimelineDirection::Tail, None, 1)
+            },
+            not_notification,
+        );
+        assert_eq!(seqs(&whole), vec![5, 7]);
+        assert_eq!((whole.start_seq, whole.end_seq), (Some(5), Some(7)));
+        assert!(whole.has_older);
+        assert!(!whole.has_newer);
+
+        let all =
+            projection.page_where(&request(TimelineDirection::Tail, None, 0), not_notification);
+        assert_eq!(seqs(&all), vec![2, 4, 5, 7]);
+        assert_eq!((all.start_seq, all.end_seq), (Some(2), Some(7)));
+        assert!(!all.has_older);
+        assert!(!all.has_newer);
+    }
+
+    #[test]
+    fn page_where_before_handles_leading_interleaved_and_trailing_notifications() {
+        let projection = project_all(vec![
+            notice("leading"),
+            user("q1"),
+            notice("mid"),
+            said("a1", Some("m1")),
+            user("q2"),
+            notice("trailing"),
+        ]);
+
+        for whole_turns in [false, true] {
+            let empty = projection.page_where(
+                &PageRequest {
+                    whole_turns,
+                    ..request(TimelineDirection::Before, Some(2), 5)
+                },
+                not_notification,
+            );
+            assert_eq!(empty.entries.len(), 0);
+            assert_eq!((empty.start_seq, empty.end_seq), (None, None));
+            assert!(!empty.has_older);
+            assert!(empty.has_newer);
+        }
+
+        let turn = projection.page_where(
+            &PageRequest {
+                whole_turns: true,
+                ..request(TimelineDirection::Before, Some(5), 1)
+            },
+            not_notification,
+        );
+        assert_eq!(seqs(&turn), vec![2, 4]);
+        assert_eq!((turn.start_seq, turn.end_seq), (Some(2), Some(4)));
+        assert!(!turn.has_older);
+        assert!(turn.has_newer);
+
+        let before_trailing = projection.page_where(
+            &request(TimelineDirection::Before, Some(6), 10),
+            not_notification,
+        );
+        assert_eq!(seqs(&before_trailing), vec![2, 4, 5]);
+        assert_eq!(
+            (before_trailing.start_seq, before_trailing.end_seq),
+            (Some(2), Some(5))
+        );
+        assert!(!before_trailing.has_older);
+        assert!(!before_trailing.has_newer);
+    }
+
+    #[test]
+    fn page_where_after_bridges_hidden_notifications_without_losing_cursors() {
+        let projection = project_all(vec![
+            notice("leading"),
+            user("q1"),
+            notice("mid"),
+            said("a1", Some("m1")),
+            user("q2"),
+            notice("trailing"),
+        ]);
+
+        let first = projection.page_where(
+            &request(TimelineDirection::After, None, 1),
+            not_notification,
+        );
+        assert_eq!(seqs(&first), vec![2]);
+        assert_eq!((first.start_seq, first.end_seq), (Some(2), Some(2)));
+        assert!(!first.has_older);
+        assert!(first.has_newer);
+
+        let second = projection.page_where(
+            &request(TimelineDirection::After, first.end_seq, 1),
+            not_notification,
+        );
+        assert_eq!(seqs(&second), vec![4]);
+        assert_eq!((second.start_seq, second.end_seq), (Some(3), Some(4)));
+        assert!(second.has_older);
+        assert!(second.has_newer);
+
+        let third = projection.page_where(
+            &request(TimelineDirection::After, second.end_seq, 1),
+            not_notification,
+        );
+        assert_eq!(seqs(&third), vec![5]);
+        assert_eq!((third.start_seq, third.end_seq), (Some(5), Some(5)));
+        assert!(third.has_older);
+        assert!(!third.has_newer);
+
+        let current = projection.page_where(
+            &request(TimelineDirection::After, third.end_seq, 10),
+            not_notification,
+        );
+        assert_eq!(current.entries.len(), 0);
+        assert_eq!((current.start_seq, current.end_seq), (None, None));
+        assert!(!current.has_older && !current.has_newer);
+    }
+
+    #[test]
+    fn page_where_after_with_parallel_tool_calls_and_hidden_notification() {
+        let running = |id: &str| call(id, ToolCallStatus::Running, json!({ "type": "unknown" }));
+        let done = |id: &str| call(id, ToolCallStatus::Completed, json!({ "type": "unknown" }));
+        let projection = project_all(vec![
+            running("a"),
+            notice("mid"),
+            running("b"),
+            done("a"),
+            done("b"),
+        ]);
+
+        let step1 = projection.page_where(
+            &request(TimelineDirection::After, Some(1), 1),
+            not_notification,
+        );
+        assert_eq!(step1.entries.len(), 1);
+        assert_eq!(step1.entries[0].seq_start, 3);
+        assert_eq!((step1.start_seq, step1.end_seq), (Some(2), Some(3)));
+        assert!(step1.has_older);
+        assert!(step1.has_newer);
+
+        let step2 = projection.page_where(
+            &request(TimelineDirection::After, step1.end_seq, 1),
+            not_notification,
+        );
+        assert_eq!(step2.entries.len(), 1);
+        assert_eq!(step2.entries[0].seq_start, 1);
+        assert_eq!((step2.start_seq, step2.end_seq), (Some(4), Some(4)));
+        assert!(step2.has_older);
+        assert!(step2.has_newer);
+
+        let step3 = projection.page_where(
+            &request(TimelineDirection::After, step2.end_seq, 1),
+            not_notification,
+        );
+        assert_eq!(step3.entries.len(), 1);
+        assert_eq!(step3.entries[0].seq_start, 3);
+        assert_eq!((step3.start_seq, step3.end_seq), (Some(5), Some(5)));
+        assert!(step3.has_older);
+        assert!(!step3.has_newer);
+    }
+
+    #[test]
+    fn page_where_all_filtered_out_returns_empty_without_underflow() {
+        let projection = project_all(vec![notice("one"), notice("two")]);
+
+        for direction in [
+            TimelineDirection::Tail,
+            TimelineDirection::Before,
+            TimelineDirection::After,
+        ] {
+            for cursor in [None, Some(0), Some(1), Some(2), Some(5)] {
+                for whole_turns in [false, true] {
+                    let page = projection.page_where(
+                        &PageRequest {
+                            direction,
+                            cursor_seq: cursor,
+                            limit: 5,
+                            whole_turns,
+                        },
+                        not_notification,
+                    );
+                    assert_eq!(page.entries.len(), 0);
+                    assert_eq!((page.start_seq, page.end_seq), (None, None));
+                    assert!(!page.has_older && !page.has_newer);
+                }
+            }
         }
     }
 }

@@ -2458,26 +2458,17 @@ fn visible_page(
     request: &PageRequest,
     notifications: bool,
 ) -> crate::history::projection::Page {
-    // A socket that shows notifications, or a timeline with none to hide, pages exactly as before:
-    // only a socket that hides rows pays for a filtered copy.
+    // A socket that shows notifications, or a timeline with none to hide, pages without
+    // building a filtered view.
     if notifications || !projection.entries.iter().any(is_notification) {
         return projection.page(request);
     }
-    let mut visible = projection.clone();
-    retain_visible(&mut visible.entries, notifications);
-    visible.page(request)
+    projection.page_where(request, |entry| !is_notification(entry))
 }
 
 /// Whether a row is a notification, the one item a socket can refuse to see.
 fn is_notification(entry: &TimelineEntry) -> bool {
     matches!(entry.item, TimelineItem::Notification { .. })
-}
-
-/// Drops the rows a socket did not say it understands.
-fn retain_visible(entries: &mut Vec<TimelineEntry>, notifications: bool) {
-    if !notifications {
-        entries.retain(|entry| !is_notification(entry));
-    }
 }
 
 /// What an agent of this provider can do. Codex rewinds its conversation but never its files
@@ -3130,10 +3121,10 @@ async fn diff_updates(
 mod tests {
     use super::{
         config_payload, constant_time_eq, derive_workspace_status, dispatch, pushed_to,
-        retain_visible, visible_page, SocketState,
+        visible_page, SocketState,
     };
 
-    use paseo_proto::timeline::{TimelineDirection, TimelineEntry, TimelineItem};
+    use paseo_proto::timeline::{SeqRange, TimelineDirection, TimelineEntry, TimelineItem};
 
     use crate::history::projection::{PageRequest, Projection};
 
@@ -3618,36 +3609,175 @@ mod tests {
 
     #[test]
     fn a_socket_without_the_capability_never_sees_a_notification_row() {
-        let entry = |item: TimelineItem| TimelineEntry {
+        let projection = Projection {
+            entries: vec![
+                entry_at(1, notification("careful")),
+                entry_at(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: "hello".to_string(),
+                        message_id: None,
+                    },
+                ),
+            ],
+            min_seq: 1,
+            max_seq: 2,
+            next_seq: 3,
+        };
+        let request = PageRequest {
+            direction: TimelineDirection::Tail,
+            cursor_seq: None,
+            limit: 0,
+            whole_turns: false,
+        };
+
+        let legacy = visible_page(&projection, &request, false);
+        assert_eq!(legacy.entries.len(), 1);
+        assert!(matches!(
+            legacy.entries[0].item,
+            TimelineItem::AssistantMessage { .. }
+        ));
+
+        let modern = visible_page(&projection, &request, true);
+        assert_eq!(modern.entries.len(), 2);
+    }
+
+    fn entry_at(seq: u64, item: TimelineItem) -> TimelineEntry {
+        TimelineEntry {
             provider: "codex".to_string(),
             item,
             timestamp: "2026-01-02T03:04:05Z".to_string(),
-            seq_start: 1,
-            seq_end: 1,
-            source_seq_ranges: Vec::new(),
+            seq_start: seq,
+            seq_end: seq,
+            source_seq_ranges: vec![SeqRange {
+                start_seq: seq,
+                end_seq: seq,
+            }],
             collapsed: Vec::new(),
+        }
+    }
+
+    fn notification(message: &str) -> TimelineItem {
+        TimelineItem::Notification {
+            level: "warning".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn visible_page_before_leading_notification_is_empty_without_underflow() {
+        let projection = Projection {
+            entries: vec![
+                entry_at(1, notification("leading")),
+                entry_at(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: "hello".to_string(),
+                        message_id: None,
+                    },
+                ),
+            ],
+            min_seq: 1,
+            max_seq: 2,
+            next_seq: 3,
         };
-        let rows = || {
-            vec![
-                entry(TimelineItem::Notification {
-                    level: "warning".to_string(),
-                    message: "careful".to_string(),
-                }),
-                entry(TimelineItem::AssistantMessage {
-                    text: "hello".to_string(),
-                    message_id: None,
-                }),
-            ]
+
+        for whole_turns in [false, true] {
+            let page = visible_page(
+                &projection,
+                &PageRequest {
+                    direction: TimelineDirection::Before,
+                    cursor_seq: Some(2),
+                    limit: 10,
+                    whole_turns,
+                },
+                false,
+            );
+            assert_eq!(page.entries.len(), 0, "whole_turns={whole_turns}");
+            assert_eq!(
+                (page.start_seq, page.end_seq),
+                (None, None),
+                "whole_turns={whole_turns}"
+            );
+            assert!(!page.has_older, "whole_turns={whole_turns}");
+            assert!(page.has_newer, "whole_turns={whole_turns}");
+        }
+    }
+
+    #[test]
+    fn visible_page_before_trailing_notification_reports_no_newer_visible_entries() {
+        let projection = Projection {
+            entries: vec![
+                entry_at(
+                    1,
+                    TimelineItem::UserMessage {
+                        text: "hi".to_string(),
+                        message_id: None,
+                        client_message_id: None,
+                    },
+                ),
+                entry_at(
+                    2,
+                    TimelineItem::AssistantMessage {
+                        text: "hello".to_string(),
+                        message_id: None,
+                    },
+                ),
+                entry_at(3, notification("trailing")),
+            ],
+            min_seq: 1,
+            max_seq: 3,
+            next_seq: 4,
         };
-        let mut legacy = rows();
-        retain_visible(&mut legacy, false);
-        assert_eq!(legacy.len(), 1);
-        assert!(matches!(
-            legacy[0].item,
-            TimelineItem::AssistantMessage { .. }
-        ));
-        let mut modern = rows();
-        retain_visible(&mut modern, true);
-        assert_eq!(modern.len(), 2);
+
+        let page = visible_page(
+            &projection,
+            &PageRequest {
+                direction: TimelineDirection::Before,
+                cursor_seq: Some(3),
+                limit: 10,
+                whole_turns: false,
+            },
+            false,
+        );
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!((page.start_seq, page.end_seq), (Some(1), Some(2)));
+        assert!(!page.has_older);
+        assert!(!page.has_newer);
+    }
+
+    #[test]
+    fn visible_page_all_notifications_returns_empty_without_underflow() {
+        let projection = Projection {
+            entries: vec![
+                entry_at(1, notification("first")),
+                entry_at(2, notification("second")),
+            ],
+            min_seq: 1,
+            max_seq: 2,
+            next_seq: 3,
+        };
+
+        for direction in [
+            TimelineDirection::Tail,
+            TimelineDirection::Before,
+            TimelineDirection::After,
+        ] {
+            for whole_turns in [false, true] {
+                let page = visible_page(
+                    &projection,
+                    &PageRequest {
+                        direction,
+                        cursor_seq: Some(2),
+                        limit: 10,
+                        whole_turns,
+                    },
+                    false,
+                );
+                assert_eq!(page.entries.len(), 0);
+                assert_eq!((page.start_seq, page.end_seq), (None, None));
+                assert!(!page.has_older && !page.has_newer);
+            }
+        }
     }
 }

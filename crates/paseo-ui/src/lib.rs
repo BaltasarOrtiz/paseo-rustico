@@ -3,4 +3,5 @@
 pub mod data;
 pub mod fonts;
 pub mod state;
+pub mod terminal;
 pub mod ui;

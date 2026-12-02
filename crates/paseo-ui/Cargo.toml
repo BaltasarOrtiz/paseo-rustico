@@ -1,0 +1,49 @@
+[package]
+name = "paseo-ui"
+version = "0.1.0"
+edition = "2024"
+resolver = "3"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/BaltasarOrtiz/paseo-rustico"
+authors = ["Paseo contributors"]
+
+[dependencies]
+futures-util = "0.3"
+paseo-proto = { path = "../paseo-proto" }
+paseo-store = { path = "../paseo-store" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f", default-features = false, features = ["accessibility", "png", "svg"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f", features = ["markdown"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = "0.29"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+paseo-daemon = { path = "../paseo-daemon" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "4f64f825dc180aca823d49dfe3dad2ae831dd52f" }

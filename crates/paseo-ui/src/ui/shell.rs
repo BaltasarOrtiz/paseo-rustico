@@ -1,18 +1,24 @@
-//! Desktop split shell: sidebar, toolbar, timeline and composer.
+//! Desktop split shell: sidebar, toolbar, timeline, terminal and composer.
 
 use std::collections::BTreeSet;
 
-use rune::{AppSpec, Cx, El, TextEdit, col, row, text};
-use rune_kit::{Button, Kit, PaneState, SplitView, Toolbar};
+use rune::{AppSpec, Cx, El, TextEdit, col, el, row, text};
+use rune_kit::{Button, Kit, PaneState, SplitPane, SplitView, Toolbar};
 
 use super::app;
 use super::composer::composer;
 use super::sidebar::sidebar;
+use super::terminal::{TerminalPane, terminal_pane};
 use super::theme;
 use super::timeline::timeline;
-use super::{MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY, THEME_TOGGLE_KEY};
+use super::{
+    MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY, TERMINAL_SPLIT_KEY,
+    TERMINAL_TOGGLE_KEY, THEME_TOGGLE_KEY,
+};
 use crate::data::client::{ClientCommand, ClientHandle};
 use crate::state::{AppState, DEFAULT_TIMELINE_LIMIT, agent_display_title};
+use crate::terminal::Size;
+use crate::terminal::keys::{InputModes, KeyPress, Modifiers, encode_key, encode_paste};
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 /// Application state owned by the Rune runtime.
@@ -33,6 +39,12 @@ pub struct ShellState {
     pub subscribed_agent: Option<String>,
     /// Reasoning rows the user expanded.
     pub reasoning_open: BTreeSet<String>,
+    /// Whether the terminal pane is open under the timeline.
+    pub terminal_open: bool,
+    /// Share of the split the timeline takes while the terminal is open.
+    pub terminal_ratio: f32,
+    /// Shaped rows, measured size and focus of the terminal pane.
+    pub terminal_pane: TerminalPane,
 }
 
 impl ShellState {
@@ -47,6 +59,9 @@ impl ShellState {
             client: None,
             subscribed_agent: None,
             reasoning_open: BTreeSet::new(),
+            terminal_open: false,
+            terminal_ratio: 0.62,
+            terminal_pane: TerminalPane::default(),
         }
     }
 
@@ -186,6 +201,151 @@ impl ShellState {
         }
     }
 
+    /// Opens or closes the terminal pane, attaching the newest terminal on first open.
+    pub fn toggle_terminal(&mut self) {
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            self.attach_terminal();
+        } else {
+            for command in self.app.terminal.detach() {
+                self.dispatch(command);
+            }
+        }
+    }
+
+    fn attach_terminal(&mut self) {
+        if self.app.terminal.active.is_some() {
+            return;
+        }
+        let workspace = self.app.selected_workspace_id.clone();
+        let Some(terminal_id) = self
+            .app
+            .terminal
+            .terminals_for(workspace.as_deref())
+            .last()
+            .map(|terminal| terminal.id.clone())
+        else {
+            return;
+        };
+        let size = self
+            .terminal_pane
+            .measured()
+            .unwrap_or_else(|| Size::new(24, 80));
+        let commands = self.app.terminal.select(&terminal_id, size);
+        self.terminal_pane.shown = Some(terminal_id);
+        for command in commands {
+            self.dispatch(command);
+        }
+    }
+
+    /// Scrolls the active terminal window by a signed number of rows.
+    pub fn terminal_scroll_by(&mut self, delta: i32) -> bool {
+        let Some(active) = self.app.terminal.active.clone() else {
+            return false;
+        };
+        self.app.terminal.scroll_by(&active, delta)
+    }
+
+    /// Returns the active terminal window to the live view.
+    pub fn terminal_to_bottom(&mut self) -> bool {
+        self.terminal_scroll_by(-i32::MAX)
+    }
+
+    /// Encodes one key press with the active parser's modes and sends it to the terminal.
+    pub fn terminal_key(&mut self, key: KeyPress, modifiers: Modifiers) -> bool {
+        let Some(session) = self.app.terminal.active_session() else {
+            return false;
+        };
+        let modes = InputModes {
+            application_cursor: session.screen.application_cursor(),
+            bracketed_paste: session.screen.bracketed_paste(),
+        };
+        let Some(bytes) = encode_key(key, modifiers, modes) else {
+            return false;
+        };
+        let commands = self.app.terminal.send_input(&bytes);
+        let sent = !commands.is_empty();
+        for command in commands {
+            self.dispatch(command);
+        }
+        sent
+    }
+
+    /// Encodes pasted text with the active parser's bracketed-paste mode and sends it.
+    pub fn terminal_paste(&mut self, text: &str) -> bool {
+        let Some(session) = self.app.terminal.active_session() else {
+            return false;
+        };
+        let bytes = encode_paste(text, session.screen.bracketed_paste());
+        let commands = self.app.terminal.send_input(&bytes);
+        let sent = !commands.is_empty();
+        for command in commands {
+            self.dispatch(command);
+        }
+        sent
+    }
+
+    /// Takes viewport ownership of the active terminal the moment the pane is focused, without
+    /// waiting for the next size change.
+    pub fn claim_terminal(&mut self) -> bool {
+        if !self.terminal_open {
+            return false;
+        }
+        let Some(active) = self.app.terminal.active.clone() else {
+            return false;
+        };
+        let size = self.terminal_pane.measured().or_else(|| {
+            self.app
+                .terminal
+                .session(&active)
+                .map(|session| session.desired_size)
+        });
+        let Some(size) = size else {
+            return false;
+        };
+        let commands = self.app.terminal.resize(&active, size, true);
+        for command in commands {
+            self.dispatch(command);
+        }
+        true
+    }
+
+    /// Keeps the pane's shown terminal and its measured size aligned with the domain state.
+    pub fn sync_terminal_view(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(active) = self.app.terminal.active.clone()
+            && self.terminal_pane.shown.as_deref() != Some(active.as_str())
+        {
+            self.terminal_pane.shown = Some(active);
+            changed = true;
+        }
+        if !self.terminal_open {
+            return changed;
+        }
+        let Some(active) = self.app.terminal.active.clone() else {
+            return changed;
+        };
+        let Some(measured) = self.terminal_pane.measured() else {
+            return changed;
+        };
+        let current = self
+            .app
+            .terminal
+            .session(&active)
+            .map(|session| session.desired_size);
+        if current == Some(measured) {
+            return changed;
+        }
+        let commands = self
+            .app
+            .terminal
+            .resize(&active, measured, self.terminal_pane.focused);
+        for command in commands {
+            self.dispatch(command);
+        }
+        true
+    }
+
     /// Sends a command to the live client, or queues it for the next one.
     pub fn dispatch(&mut self, command: ClientCommand) {
         if let Some(client) = self.client.as_ref() {
@@ -222,7 +382,7 @@ impl ShellState {
     }
 }
 
-/// Root view composed of the split shell, sidebar, toolbar, timeline and composer.
+/// Root view composed of the split shell, sidebar, toolbar, timeline, terminal and composer.
 pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let dark = state.is_dark(cx.system_dark());
     let k = theme::kit(dark);
@@ -240,11 +400,17 @@ pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 .on_press(move |state: &mut ShellState| state.set_dark(!dark))
                 .build(k)
                 .key(THEME_TOGGLE_KEY),
+        )
+        .child(
+            Button::new("Terminal")
+                .on_press(|state: &mut ShellState| state.toggle_terminal())
+                .build(k)
+                .key(TERMINAL_TOGGLE_KEY),
         );
     let toolbar = Toolbar::new()
         .title(state.active_title())
         .trailing(controls);
-    SplitView::new(main_pane(state, k))
+    SplitView::new(main_pane(state, k, dark))
         .sidebar(
             &state.sidebar,
             |state: &mut ShellState| &mut state.sidebar,
@@ -255,16 +421,19 @@ pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .build(k)
+        .on_paste(|state: &mut ShellState, pasted: &str, _tx: &mut rune::Tx| {
+            state.terminal_paste(pasted);
+        })
         .key(ROOT_KEY)
         .w_full()
         .h_full()
 }
 
-fn main_pane(state: &ShellState, k: &Kit) -> El {
-    col()
-        .key("paseo_main")
+fn main_pane(state: &ShellState, k: &Kit, dark: bool) -> El {
+    let conversation = col()
         .w_full()
         .h_full()
+        .min_h(0.0)
         .child(
             col()
                 .w_full()
@@ -284,7 +453,32 @@ fn main_pane(state: &ShellState, k: &Kit) -> El {
                         .color(k.c.text_muted),
                 ),
         )
-        .child(timeline(state, k))
+        .child(timeline(state, k));
+    let panes = if state.terminal_open {
+        SplitPane::vertical(
+            state.terminal_ratio,
+            conversation,
+            terminal_pane(state, k, dark),
+        )
+        .key(TERMINAL_SPLIT_KEY)
+        .min_sizes(200.0, 120.0)
+        .label("Resize timeline and terminal panes")
+        .on_change(|state: &mut ShellState, ratio| state.terminal_ratio = ratio)
+        .build(k)
+    } else {
+        conversation
+    };
+    col()
+        .key("paseo_main")
+        .w_full()
+        .h_full()
+        .child(
+            el().key("paseo_main_body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(panes),
+        )
         .child(col().w_full().px(16.0).pb(12.0).child(composer(state, k)))
 }
 

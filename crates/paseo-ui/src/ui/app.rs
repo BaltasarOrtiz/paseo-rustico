@@ -7,6 +7,10 @@ use rune::Waker;
 use super::shell::ShellState;
 use crate::data::client::{ClientHandle, WakeCallback};
 use crate::data::discovery::{DaemonEndpoint, EndpointConfig, resolve_endpoint};
+use crate::data::terminal::TerminalEvent;
+use crate::terminal::Size;
+use crate::terminal::state::{DEFAULT_FLUSH_BUDGET, TerminalState};
+use paseo_proto::terminal::TerminalInfo;
 
 /// One deterministic scene: its `--scene` name and the initializer.
 pub type Scene = (&'static str, fn(&mut ShellState));
@@ -17,6 +21,7 @@ pub const SCENES: &[Scene] = &[
     ("streaming", scene_streaming),
     ("offline", scene_offline),
     ("empty", scene_empty),
+    ("terminal", scene_terminal),
 ];
 
 /// Fills the shell with the desktop demo scene.
@@ -37,6 +42,46 @@ pub fn scene_offline(state: &mut ShellState) {
 /// Fills the shell with the connected-but-empty daemon scene.
 pub fn scene_empty(state: &mut ShellState) {
     state.app = crate::state::fixtures::build_empty_scene();
+}
+
+/// Terminal id the terminal scene attaches to.
+pub const SCENE_TERMINAL_ID: &str = "term_demo";
+/// First visible row of the terminal scene's screen.
+pub const SCENE_FIRST_ROW: &str = "pty-ready";
+const SCENE_OUTPUT: &[u8] = b"\x1b[32mpty-ready\x1b[0m\r\n$ ";
+
+/// Fills the shell with the demo scene and one attached, already painted terminal.
+pub fn scene_terminal(state: &mut ShellState) {
+    state.app = crate::state::fixtures::build_demo_scene();
+    state.terminal_open = true;
+    let mut terminal = TerminalState::default();
+    let terminal_info = TerminalInfo {
+        id: SCENE_TERMINAL_ID.to_string(),
+        name: "zsh".to_string(),
+        cwd: "/tmp/paseo".to_string(),
+        workspace_id: Some("ws_rune_ui".to_string()),
+        title: Some("dev shell".to_string()),
+        created_at: Some("2026-01-01T00:00:00.000Z".to_string()),
+        activity: None,
+    };
+    let _ = terminal.apply(TerminalEvent::Directory {
+        workspace_id: Some("ws_rune_ui".to_string()),
+        cwd: None,
+        terminals: vec![terminal_info],
+    });
+    let size = Size::new(24, 80);
+    let _ = terminal.select(SCENE_TERMINAL_ID, size);
+    let _ = terminal.apply(TerminalEvent::Attached {
+        terminal_id: SCENE_TERMINAL_ID.to_string(),
+        slot: 3,
+    });
+    let _ = terminal.apply(TerminalEvent::Output {
+        terminal_id: SCENE_TERMINAL_ID.to_string(),
+        bytes: SCENE_OUTPUT.to_vec(),
+    });
+    terminal.flush_output(DEFAULT_FLUSH_BUDGET);
+    state.app.terminal = terminal;
+    state.terminal_pane.shown = Some(SCENE_TERMINAL_ID.to_string());
 }
 
 /// Starts the background WebSocket client on its own Tokio runtime.
@@ -63,22 +108,24 @@ pub fn setup(state: &mut ShellState, waker: Waker) {
 
 /// Drains daemon events into the domain state and reports whether the view changed.
 pub fn poll(state: &mut ShellState, _now: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
     let mut events = Vec::new();
     if let Some(client) = state.client.as_mut() {
         while let Some(event) = client.try_recv() {
             events.push(event);
         }
     }
-    if events.is_empty() {
-        state.sync_selection();
-        return false;
-    }
-    let mut changed = false;
     for event in events {
         let commands = state.app.apply_event(event);
         for command in commands {
             state.dispatch(command);
         }
+        changed = true;
+    }
+    if state.app.terminal.flush_output(DEFAULT_FLUSH_BUDGET) {
+        changed = true;
+    }
+    if state.sync_terminal_view() {
         changed = true;
     }
     state.sync_selection();

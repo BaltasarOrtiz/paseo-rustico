@@ -85,7 +85,8 @@ impl TerminalPane {
         style: TextStyle,
     ) -> Vec<Rc<GridRow>> {
         let size = screen.size();
-        let cursor = screen.cursor_visible().then(|| screen.cursor());
+        let cursor =
+            (screen.cursor_visible() && screen.scroll_offset() == 0).then(|| screen.cursor());
         let mut cache = self.cache.borrow_mut();
         let previous = cache.cursor;
         cache.cursor = cursor;
@@ -133,7 +134,7 @@ pub fn terminal_pane(state: &ShellState, kit: &Kit, dark: bool) -> El {
     }
     .with_defaults(kit.c.text_base, kit.c.page);
     let Some(terminal_id) = shown_terminal(state) else {
-        return empty_state(kit);
+        return empty_state(state, kit);
     };
     let mut header = row()
         .w_full()
@@ -186,9 +187,17 @@ pub fn terminal_pane(state: &ShellState, kit: &Kit, dark: bool) -> El {
     pane
 }
 
-fn empty_state(kit: &Kit) -> El {
+fn empty_state(state: &ShellState, kit: &Kit) -> El {
+    let detail = state
+        .app
+        .terminal
+        .error_for(state.app.selected_workspace_id.as_deref())
+        .map_or_else(
+            || "No terminal selected.".to_string(),
+            |error| format!("No terminal selected. {error}"),
+        );
     col().w_full().h_full().min_h(0.0).padding(16.0).child(
-        text("No terminal selected.")
+        text(detail)
             .key(TERMINAL_EMPTY_KEY)
             .font(kit.ty.small)
             .color(kit.c.text_faint),
@@ -212,7 +221,7 @@ fn grid_viewport(
     let mut screen = grid(size.cols, cell_w, cell_h, rows)
         .w(f32::from(size.cols) * cell_w)
         .h(f32::from(size.rows) * cell_h);
-    if session.screen.cursor_visible() {
+    if session.screen.cursor_visible() && session.screen.scroll_offset() == 0 {
         let (row, column) = session.screen.cursor();
         screen = screen.grid_caret(column.min(size.cols.saturating_sub(1)), row);
     }

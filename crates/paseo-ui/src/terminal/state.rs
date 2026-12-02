@@ -15,6 +15,11 @@ pub const DEFAULT_FLUSH_BUDGET: usize = 256 * 1024;
 /// Most output held for one terminal while the pane is busy, before the oldest bytes are dropped.
 pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+/// Largest replay geometry the pane will adopt, so malformed metadata cannot allocate the world.
+pub const MAX_REPLAY_ROWS: u16 = 1000;
+/// Largest replay width the pane will adopt.
+pub const MAX_REPLAY_COLS: u16 = 1000;
+
 /// Terminals the daemon reported for one scope.
 #[derive(Debug, Default)]
 pub struct TerminalList {
@@ -74,7 +79,7 @@ pub fn scope_key(workspace_id: Option<&str>, cwd: Option<&str>) -> String {
 
 impl TerminalState {
     /// Applies one terminal event and returns any follow-up commands.
-    pub fn apply(&mut self, event: TerminalEvent) -> Vec<ClientCommand> {
+    pub fn apply(&mut self, event: TerminalEvent) {
         match event {
             TerminalEvent::Directory {
                 workspace_id,
@@ -118,11 +123,10 @@ impl TerminalState {
             } => self.on_attention(&terminal_id, reason),
             TerminalEvent::Captured { .. } => {}
         }
-        Vec::new()
     }
 
     fn on_attached(&mut self, terminal_id: &str, slot: u8) {
-        let size = self.active_size();
+        let size = self.session_size(terminal_id);
         let session = self.session_mut(terminal_id, size);
         session.slot = Some(slot);
         session.error = None;
@@ -130,7 +134,7 @@ impl TerminalState {
     }
 
     fn on_attach_failed(&mut self, terminal_id: &str, error: String) {
-        let size = self.active_size();
+        let size = self.session_size(terminal_id);
         let session = self.session_mut(terminal_id, size);
         session.slot = None;
         session.error = Some(error);
@@ -140,7 +144,7 @@ impl TerminalState {
         let Some(session) = self.sessions.get_mut(terminal_id) else {
             return;
         };
-        if session.exited || session.replaying {
+        if session.exited {
             return;
         }
         session.pending.extend_from_slice(bytes);
@@ -162,7 +166,8 @@ impl TerminalState {
                 session.pending.clear();
                 session.screen.reset();
                 if rows > 0 && cols > 0 {
-                    session.screen.resize(Size::new(rows, cols));
+                    let size = Size::new(rows.min(MAX_REPLAY_ROWS), cols.min(MAX_REPLAY_COLS));
+                    session.screen.resize(size);
                 }
                 session.replaying = true;
             }
@@ -170,6 +175,10 @@ impl TerminalState {
             ReplayStep::End => {
                 session.replaying = false;
                 session.screen.resize(session.desired_size);
+                if !session.pending.is_empty() {
+                    let pending = core::mem::take(&mut session.pending);
+                    session.screen.feed(&pending);
+                }
             }
         }
     }
@@ -235,10 +244,9 @@ impl TerminalState {
         }
     }
 
-    fn active_size(&self) -> Size {
-        self.active
-            .as_ref()
-            .and_then(|id| self.sessions.get(id))
+    fn session_size(&self, terminal_id: &str) -> Size {
+        self.sessions
+            .get(terminal_id)
             .map_or_else(|| Size::new(24, 80), |session| session.desired_size)
     }
 
@@ -269,14 +277,24 @@ impl TerminalState {
         for terminal in &terminals {
             self.pending_titles.remove(&terminal.id);
         }
-        let present: std::collections::BTreeSet<&str> = terminals
-            .iter()
-            .map(|terminal| terminal.id.as_str())
+        self.lists.insert(
+            key,
+            TerminalList {
+                workspace_id,
+                cwd,
+                terminals,
+                last_error: None,
+            },
+        );
+        let present: std::collections::BTreeSet<String> = self
+            .lists
+            .values()
+            .flat_map(|list| list.terminals.iter().map(|terminal| terminal.id.clone()))
             .collect();
         let vanished: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(id, session)| !session.exited && !present.contains(id.as_str()))
+            .filter(|(id, session)| !session.exited && !present.contains(*id))
             .map(|(id, _)| id.clone())
             .collect();
         for id in vanished {
@@ -289,15 +307,6 @@ impl TerminalState {
                 self.active = None;
             }
         }
-        self.lists.insert(
-            key,
-            TerminalList {
-                workspace_id,
-                cwd,
-                terminals,
-                last_error: None,
-            },
-        );
     }
 
     fn upsert(
@@ -339,8 +348,19 @@ impl TerminalState {
     }
 
     fn record_error(&mut self, workspace_id: Option<&str>, cwd: Option<&str>, error: String) {
+        if let Some(key) = self.list_key_for(workspace_id, cwd)
+            && let Some(list) = self.lists.get_mut(&key)
+        {
+            list.last_error = Some(error);
+            return;
+        }
         let key = scope_key(workspace_id, cwd);
-        self.lists.entry(key).or_default().last_error = Some(error);
+        let list = self.lists.entry(key).or_insert_with(|| TerminalList {
+            workspace_id: workspace_id.map(ToOwned::to_owned),
+            cwd: cwd.map(ToOwned::to_owned),
+            ..TerminalList::default()
+        });
+        list.last_error = Some(error);
     }
 
     fn forget(&mut self, terminal_id: &str) {
@@ -353,11 +373,28 @@ impl TerminalState {
         }
     }
 
+    /// Drops every live attachment after the socket goes away, keeping the parsed screens.
+    pub fn drop_attachments(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.slot = None;
+            session.replaying = false;
+        }
+    }
+
+    /// Last failure reported for one workspace scope, when any.
+    #[must_use]
+    pub fn error_for(&self, workspace_id: Option<&str>) -> Option<&str> {
+        self.lists
+            .values()
+            .find(|list| list.workspace_id.as_deref() == workspace_id)
+            .and_then(|list| list.last_error.as_deref())
+    }
+
     /// Feeds queued output to the parsers, at most `budget` bytes per terminal.
     pub fn flush_output(&mut self, budget: usize) -> bool {
         let mut changed = false;
         for session in self.sessions.values_mut() {
-            if session.pending.is_empty() || session.exited {
+            if session.pending.is_empty() || session.exited || session.replaying {
                 continue;
             }
             let take = session.pending.len().min(budget);
@@ -490,6 +527,19 @@ impl TerminalState {
             .values()
             .find(|list| list.workspace_id.as_deref() == workspace_id)
             .map_or(&[], |list| list.terminals.as_slice())
+    }
+
+    /// The newest terminal in the scope that has not exited, when any.
+    #[must_use]
+    pub fn attachable(&self, workspace_id: Option<&str>) -> Option<&TerminalInfo> {
+        self.terminals_for(workspace_id)
+            .iter()
+            .rev()
+            .find(|terminal| {
+                self.sessions
+                    .get(&terminal.id)
+                    .is_none_or(|session| !session.exited)
+            })
     }
 
     /// The active terminal's session, when one is attached.

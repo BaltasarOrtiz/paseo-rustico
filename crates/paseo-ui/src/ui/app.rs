@@ -64,18 +64,18 @@ pub fn scene_terminal(state: &mut ShellState) {
         created_at: Some("2026-01-01T00:00:00.000Z".to_string()),
         activity: None,
     };
-    let _ = terminal.apply(TerminalEvent::Directory {
+    terminal.apply(TerminalEvent::Directory {
         workspace_id: Some("ws_rune_ui".to_string()),
         cwd: None,
         terminals: vec![terminal_info],
     });
     let size = Size::new(24, 80);
     let _ = terminal.select(SCENE_TERMINAL_ID, size);
-    let _ = terminal.apply(TerminalEvent::Attached {
+    terminal.apply(TerminalEvent::Attached {
         terminal_id: SCENE_TERMINAL_ID.to_string(),
         slot: 3,
     });
-    let _ = terminal.apply(TerminalEvent::Output {
+    terminal.apply(TerminalEvent::Output {
         terminal_id: SCENE_TERMINAL_ID.to_string(),
         bytes: SCENE_OUTPUT.to_vec(),
     });
@@ -107,7 +107,7 @@ pub fn setup(state: &mut ShellState, waker: Waker) {
 }
 
 /// Drains daemon events into the domain state and reports whether the view changed.
-pub fn poll(state: &mut ShellState, _now: f64, tx: &mut rune::Tx) -> bool {
+pub fn poll(state: &mut ShellState, now: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
     let mut events = Vec::new();
     if let Some(client) = state.client.as_mut() {
@@ -125,7 +125,10 @@ pub fn poll(state: &mut ShellState, _now: f64, tx: &mut rune::Tx) -> bool {
     if state.app.terminal.flush_output(DEFAULT_FLUSH_BUDGET) {
         changed = true;
     }
-    if state.sync_terminal_view() {
+    if state.sync_terminals() {
+        changed = true;
+    }
+    if state.sync_terminal_view(now) {
         changed = true;
     }
     state.sync_selection();

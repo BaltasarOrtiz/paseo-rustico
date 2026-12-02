@@ -282,6 +282,7 @@ impl AppState {
         match event {
             DaemonEvent::Connecting { url, attempt } => {
                 self.connection = ConnectionStatus::Connecting { url, attempt };
+                self.terminal.drop_attachments();
                 Vec::new()
             }
             DaemonEvent::Connected(info) => {
@@ -295,10 +296,12 @@ impl AppState {
             }
             DaemonEvent::AuthRejected { reason } => {
                 self.connection = ConnectionStatus::AuthRejected { reason };
+                self.terminal.drop_attachments();
                 Vec::new()
             }
             DaemonEvent::Disconnected { reason } => {
                 self.connection = ConnectionStatus::Offline { reason };
+                self.terminal.drop_attachments();
                 Vec::new()
             }
             DaemonEvent::WorkspacesLoaded {
@@ -354,7 +357,10 @@ impl AppState {
                 self.apply_permission_resolved(&agent_id, &request_id);
                 Vec::new()
             }
-            DaemonEvent::Terminal(event) => self.terminal.apply(event),
+            DaemonEvent::Terminal(event) => {
+                self.terminal.apply(event);
+                Vec::new()
+            }
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

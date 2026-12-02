@@ -236,3 +236,79 @@ fn closing_the_pane_detaches_the_stream() {
         "closing the pane detaches the stream"
     );
 }
+
+#[test]
+fn opening_the_terminal_subscribes_and_creates_when_none_exists() {
+    use crate::terminal::state::TerminalState;
+
+    let mut rt = terminal_runtime();
+    rt.update(|state, _| {
+        state.app.terminal = TerminalState::default();
+        state.terminal_open = false;
+        state.subscribed_terminals = None;
+        state.outbox.clear();
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .outbox
+            .iter()
+            .any(|command| matches!(command, ClientCommand::SubscribeTerminals { .. })),
+        "the directory is requested for the selected workspace"
+    );
+    rt.update(|state, _| {
+        state.outbox.clear();
+        state.toggle_terminal();
+    });
+    assert!(
+        rt.state
+            .outbox
+            .iter()
+            .any(|command| matches!(command, ClientCommand::CreateTerminal { .. })),
+        "opening with no terminal in the directory asks for one"
+    );
+}
+
+#[test]
+fn resizing_is_debounced_and_the_first_resize_claims_the_pty() {
+    let mut rt = terminal_runtime();
+    rt.update(|state, _| {
+        state.outbox.clear();
+        state.terminal_pane.note_metrics(8.0, 16.0);
+        state.terminal_pane.note_size(800.0, 320.0);
+        state.sync_terminal_view(0.0);
+    });
+    assert!(
+        !rt.state
+            .outbox
+            .iter()
+            .any(|command| matches!(command, ClientCommand::ResizeTerminal { .. })),
+        "nothing is sent inside the debounce window"
+    );
+    rt.update(|state, _| {
+        state.sync_terminal_view(0.05);
+    });
+    assert!(
+        !rt.state
+            .outbox
+            .iter()
+            .any(|command| matches!(command, ClientCommand::ResizeTerminal { .. }))
+    );
+    rt.update(|state, _| {
+        state.sync_terminal_view(0.12);
+    });
+    let resizes: Vec<_> = rt
+        .state
+        .outbox
+        .iter()
+        .filter(|command| matches!(command, ClientCommand::ResizeTerminal { .. }))
+        .collect();
+    assert_eq!(resizes.len(), 1, "one resize per settled size");
+    assert!(
+        matches!(
+            resizes[0],
+            ClientCommand::ResizeTerminal { claim: true, .. }
+        ),
+        "the first resize takes viewport ownership"
+    );
+}

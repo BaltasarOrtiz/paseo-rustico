@@ -378,3 +378,83 @@ fn attach_failures_are_reported_and_attention_is_recorded() {
         Some("needs_input")
     );
 }
+
+#[test]
+fn output_that_arrives_during_a_replay_waits_for_the_snapshot() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::Begin { rows: 5, cols: 20 },
+    });
+    state.apply(TerminalEvent::Output {
+        terminal_id: "t1".to_string(),
+        bytes: b"late".to_vec(),
+    });
+    assert!(
+        !state.flush_output(DEFAULT_FLUSH_BUDGET),
+        "nothing is fed while the snapshot is arriving"
+    );
+    assert_eq!(text(&state, "t1"), "");
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::End,
+    });
+    assert_eq!(text(&state, "t1"), "late");
+}
+
+#[test]
+fn hostile_replay_geometry_is_clamped() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::Begin {
+            rows: u16::MAX,
+            cols: u16::MAX,
+        },
+    });
+    let screen = &state.session("t1").expect("session").screen;
+    assert_eq!(
+        screen.size(),
+        Size::new(super::MAX_REPLAY_ROWS, super::MAX_REPLAY_COLS)
+    );
+}
+
+#[test]
+fn a_disconnection_drops_attachments_and_keeps_the_screen() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.apply(TerminalEvent::Output {
+        terminal_id: "t1".to_string(),
+        bytes: b"kept".to_vec(),
+    });
+    state.flush_output(DEFAULT_FLUSH_BUDGET);
+    assert!(state.session("t1").expect("session").attached());
+
+    state.drop_attachments();
+    let session = state.session("t1").expect("session");
+    assert!(!session.attached());
+    assert!(!session.exited);
+    assert_eq!(session.screen.row_text(0), "kept");
+    assert_eq!(state.send_input(b"x"), Vec::<ClientCommand>::new());
+}
+
+#[test]
+fn a_push_for_another_scope_does_not_retire_a_live_session() {
+    let mut state = TerminalState::default();
+    directory(&mut state, &["t1"]);
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.apply(TerminalEvent::Directory {
+        workspace_id: Some("other".to_string()),
+        cwd: None,
+        terminals: vec![TerminalInfo {
+            workspace_id: Some("other".to_string()),
+            ..info("t2")
+        }],
+    });
+    let session = state.session("t1").expect("session");
+    assert!(!session.exited);
+    assert!(session.attached());
+    assert_eq!(state.active.as_deref(), Some("t1"));
+}

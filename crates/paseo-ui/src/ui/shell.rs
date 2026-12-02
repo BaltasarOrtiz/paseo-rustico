@@ -45,7 +45,18 @@ pub struct ShellState {
     pub terminal_ratio: f32,
     /// Shaped rows, measured size and focus of the terminal pane.
     pub terminal_pane: TerminalPane,
+    /// Workspace whose terminal directory was already requested.
+    pub subscribed_terminals: Option<Option<String>>,
+    /// Resize waiting for the debounce window.
+    pending_terminal_resize: Option<(String, Size)>,
+    /// Monotonic seconds when the pending resize may be sent.
+    terminal_resize_due: f64,
+    /// Terminals this pane already claimed the PTY size for.
+    claimed_terminals: BTreeSet<String>,
 }
+
+/// Delay before a measured terminal size reaches the daemon.
+pub const RESIZE_DEBOUNCE_SECONDS: f64 = 0.1;
 
 impl ShellState {
     /// Wraps a domain state in a fresh shell.
@@ -62,6 +73,10 @@ impl ShellState {
             terminal_open: false,
             terminal_ratio: 0.62,
             terminal_pane: TerminalPane::default(),
+            subscribed_terminals: None,
+            pending_terminal_resize: None,
+            terminal_resize_due: 0.0,
+            claimed_terminals: BTreeSet::new(),
         }
     }
 
@@ -218,22 +233,35 @@ impl ShellState {
             return;
         }
         let workspace = self.app.selected_workspace_id.clone();
-        let Some(terminal_id) = self
-            .app
-            .terminal
-            .terminals_for(workspace.as_deref())
-            .last()
-            .map(|terminal| terminal.id.clone())
-        else {
-            return;
-        };
         let size = self
             .terminal_pane
             .measured()
             .unwrap_or_else(|| Size::new(24, 80));
-        let commands = self.app.terminal.select(&terminal_id, size);
-        self.terminal_pane.shown = Some(terminal_id);
-        for command in commands {
+        if let Some(terminal_id) = self
+            .app
+            .terminal
+            .attachable(workspace.as_deref())
+            .map(|terminal| terminal.id.clone())
+        {
+            let commands = self.app.terminal.select(&terminal_id, size);
+            self.terminal_pane.shown = Some(terminal_id);
+            for command in commands {
+                self.dispatch(command);
+            }
+            return;
+        }
+        let Some(workspace_id) = workspace else {
+            return;
+        };
+        let Some(directory) = self
+            .app
+            .workspaces
+            .get(&workspace_id)
+            .map(|workspace| workspace.workspace_directory.clone())
+        else {
+            return;
+        };
+        for command in self.app.terminal.create(&workspace_id, &directory, size) {
             self.dispatch(command);
         }
     }
@@ -310,9 +338,43 @@ impl ShellState {
         true
     }
 
-    /// Keeps the pane's shown terminal and its measured size aligned with the domain state.
-    pub fn sync_terminal_view(&mut self) -> bool {
+    /// Requests the terminal directory for the selected workspace once per scope.
+    pub fn sync_terminals(&mut self) -> bool {
         let mut changed = false;
+        if !self.app.connection.is_online() {
+            return changed;
+        }
+        let workspace = self.app.selected_workspace_id.clone();
+        if self.subscribed_terminals.as_ref() == Some(&workspace) {
+            return changed;
+        }
+        self.subscribed_terminals = Some(workspace.clone());
+        self.dispatch(ClientCommand::SubscribeTerminals {
+            workspace_id: workspace,
+            cwd: None,
+        });
+        changed = true;
+        changed
+    }
+
+    fn flush_terminal_resize(&mut self, now: f64) -> bool {
+        let Some((terminal_id, size)) = self.pending_terminal_resize.clone() else {
+            return false;
+        };
+        if now < self.terminal_resize_due {
+            return false;
+        }
+        self.pending_terminal_resize = None;
+        let claim = self.claimed_terminals.insert(terminal_id.clone());
+        for command in self.app.terminal.resize(&terminal_id, size, claim) {
+            self.dispatch(command);
+        }
+        true
+    }
+
+    /// Keeps the pane's shown terminal and its measured size aligned with the domain state.
+    pub fn sync_terminal_view(&mut self, now: f64) -> bool {
+        let mut changed = self.flush_terminal_resize(now);
         if let Some(active) = self.app.terminal.active.clone()
             && self.terminal_pane.shown.as_deref() != Some(active.as_str())
         {
@@ -320,6 +382,14 @@ impl ShellState {
             changed = true;
         }
         if !self.terminal_open {
+            return changed;
+        }
+        if self.app.terminal.active.is_none() {
+            let workspace = self.app.selected_workspace_id.clone();
+            if self.app.terminal.attachable(workspace.as_deref()).is_some() {
+                self.attach_terminal();
+                return true;
+            }
             return changed;
         }
         let Some(active) = self.app.terminal.active.clone() else {
@@ -333,16 +403,13 @@ impl ShellState {
             .terminal
             .session(&active)
             .map(|session| session.desired_size);
-        if current == Some(measured) {
+        if current == Some(measured)
+            || self.pending_terminal_resize.as_ref() == Some(&(active.clone(), measured))
+        {
             return changed;
         }
-        let commands = self
-            .app
-            .terminal
-            .resize(&active, measured, self.terminal_pane.focused);
-        for command in commands {
-            self.dispatch(command);
-        }
+        self.pending_terminal_resize = Some((active, measured));
+        self.terminal_resize_due = now + RESIZE_DEBOUNCE_SECONDS;
         true
     }
 

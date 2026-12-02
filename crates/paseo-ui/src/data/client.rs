@@ -1168,9 +1168,10 @@ async fn handle_ws_message(
             None
         }
         Message::Binary(bytes) => {
-            let frame = crate::data::terminal::decode_frame(bytes.as_ref())?;
-            for event in frame_events(&session.terminal_slots, frame) {
-                ctx.emit(event);
+            if let Some(frame) = crate::data::terminal::decode_frame(bytes.as_ref()) {
+                for event in frame_events(&session.terminal_slots, frame) {
+                    ctx.emit(event);
+                }
             }
             None
         }
@@ -1347,10 +1348,11 @@ fn map_terminal_push(session: &mut SessionState, known: KnownMessage) -> Option<
             }))
         }
         KnownMessage::TerminalAttentionRequired(msg) => {
-            let reason = serde_json::to_value(msg.payload.reason)
-                .ok()
-                .and_then(|value| value.as_str().map(ToOwned::to_owned))
-                .unwrap_or_default();
+            let reason = match msg.payload.reason {
+                paseo_proto::terminal::TerminalAttentionReason::Finished => "finished",
+                paseo_proto::terminal::TerminalAttentionReason::NeedsInput => "needs_input",
+            }
+            .to_string();
             Some(DaemonEvent::Terminal(TerminalEvent::Attention {
                 terminal_id: msg.payload.terminal_id,
                 reason,

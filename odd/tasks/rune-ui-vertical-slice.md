@@ -67,14 +67,14 @@ S12. Closure: full verification across both the root workspace (`fmt`, `clippy`,
 
 ## Tasks
 
-T1. OpenMono font assets, SIL OFL 1.1 license, and `paseo-ui` crate scaffold. S1, S2, S3, S4, S9, S10. Route: inline. Status: pending.
+T1. OpenMono font assets, SIL OFL 1.1 license, and `paseo-ui` crate scaffold. S1, S2, S3, S4, S9, S10. Route: inline. Status: done (`376a6a530`).
     Files: `crates/paseo-ui/Cargo.toml`, `crates/paseo-ui/Cargo.lock`, `crates/paseo-ui/.cargo/config.toml`, `crates/paseo-ui/assets/fonts/OpenMono-Regular.ttf`, `crates/paseo-ui/assets/fonts/OpenMono-Bold.ttf`, `crates/paseo-ui/assets/fonts/OpenMono-OFL.txt`, `crates/paseo-ui/src/lib.rs`, `crates/paseo-ui/src/fonts.rs`, `crates/paseo-ui/src/main.rs`.
 
-T2. Local daemon endpoint discovery and non-TLS WebSocket client. S2, S4, S5, S9, S10. Route: delegated. Status: pending.
+T2. Local daemon endpoint discovery and non-TLS WebSocket client. S2, S4, S5, S9, S10. Route: delegated. Status: done (`94ccdb160`).
     Files: `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/src/data/discovery.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/tests/daemon_client.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T3. Pure UI domain state and projected timeline stream reducer. S4, S6, S9, S10. Route: delegated. Status: pending.
-    Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
+T3. Pure UI domain state and projected timeline stream reducer. S4, S6, S9, S10. Route: delegated. Status: done (`52f899dd1`).
+    Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/state/timeline.rs`, `crates/paseo-ui/src/state/fixtures.rs`, `crates/paseo-ui/src/state/tests.rs`, `crates/paseo-ui/src/lib.rs`.
 
 T4. Opencode + OpenMono theme adapter and desktop split shell with workspaces/agents sidebar. S2, S3, S4, S7, S9, S10. Route: delegated. Status: pending.
     Files: `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/ui/theme.rs`, `crates/paseo-ui/src/ui/sidebar.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/lib.rs`.
@@ -222,3 +222,9 @@ L3 (exploration + scratch probe):
 - Wave 0 Explorer 2 mapped `anomalyco/rune` (`dev` @ `4f64f825dc180aca823d49dfe3dad2ae831dd52f`, 9 required `[patch.crates-io]`, `AppSpec::fonts`/`families`, `embedded-fonts`, `rune-kit`, `rune-theme-opencode`, headless `--snap`/`--tree`/`--script`) and `anomalyco/openmono` (`v1.001`, SIL OFL 1.1, `OpenMono-Regular.ttf` 1.13 MiB + `OpenMono-Bold.ttf` 1.12 MiB).
 - Wave 0 Explorer 3 mapped upstream client bootstrap, subscriptions, workspace/agent status buckets, projected timeline reducer (`tail`/`head` + seq catch-up), optimistic prompt submission, and desktop split shell (`H:\GitHub Projects\paseo-upstream-client\packages\app`).
 - Toolchain verification + scratch probe (`%TEMP%\rune-probe`, cleaned up after verification; Engram #4835): host has MinGW-w64 on `PATH` (`gcc 16.2.0`, `dlltool 2.47`, `as 2.47`) + `rustc 1.100.1-x86_64-pc-windows-gnu`. Scratch probe compiled `rune` (`default-features = false, features = ["accessibility", "png", "svg"]`) + `rune-kit` + `rune-theme-opencode` + `tokio-tungstenite 0.29` (no TLS) cleanly and rendered headless on DX12 (`NVIDIA GeForce GTX 1070`): `probe.png` (10,996 B) and `probe.json` (4,238 B).
+
+L4 (T1 done `376a6a530`): Bundled OpenMono `v1.001` (`OpenMono-Regular.ttf` 1,188,492 B, `OpenMono-Bold.ttf` 1,172,308 B, `OpenMono-OFL.txt` 4,464 B) and scaffolded standalone `crates/paseo-ui` (`.cargo/config.toml` -> `../../target/paseo-ui`, `edition = "2024"`, `rune` rev `4f64f825d` without `embedded-fonts`, `rune-kit` with `markdown`, `rune-theme-opencode`, `tokio-tungstenite 0.29` with zero TLS matches in `Cargo.lock`). RED observed: 0 passed / 4 failed on stub `fonts.rs`. GREEN observed: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` 0 warnings, `cargo test` 4 passed / 0 failed / 0 ignored.
+
+L5 (T2 done `94ccdb160`): Implemented `data::discovery` (explicit URL -> `PASEO_DAEMON_URL` -> live `paseo.pid` -> `PASEO_LISTEN` -> `config.json` -> `127.0.0.1:6767`, rejecting `wss://`/`https://`) and `data::client` (`ClientHandle`, `ClientCommand`, `DaemonEvent`, `owned_subscriptions` + `session.events.set_subscription.request`, `fetch_workspaces_request`/`fetch_agents_request` with `subscribe: {}`, timeline subscription release on switch, pending send correlation, auth-rejection stop, reconnect backoff). RED observed: 8 unit + 4 integration failures on stubs. GREEN observed: `fmt` clean, `clippy --all-targets -- -D warnings` 0 warnings, `cargo test` 19 passed / 0 failed / 0 ignored (15 unit + 4 loopback daemon integration).
+
+L6 (T3 done `52f899dd1`, session checkpoint): Implemented pure domain `AppState` (`src/state.rs`, `src/state/timeline.rs`, `src/state/fixtures.rs`, `src/state/tests.rs`): `ConnectionStatus`, five-bucket `StatusBucket` (`NeedsInput > Failed > Running > Attention > Done`), project-grouped workspaces + unassigned agent fallback, `tail`/`head` projected timeline reducer with delta concatenation, in-place `tool_call` upsert, seq dedup/gap `After` catch-up, epoch/replacement recovery, optimistic `user_message` echo reconciliation & rejection rollback, and deterministic headless scene fixtures (`demo`, `streaming`, `offline`, `empty`). RED observed: `0 passed; 22 failed` on stubs. GREEN observed: `fmt` clean, `clippy --all-targets -- -D warnings` 0 warnings, `cargo test --no-fail-fast` 45 passed / 0 failed / 0 ignored (41 unit + 4 integration). Paused here at user's request before T4 due to session limit; resume at T4.

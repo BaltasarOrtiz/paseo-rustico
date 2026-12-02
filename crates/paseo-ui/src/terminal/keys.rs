@@ -1,4 +1,4 @@
-//! Encodes key presses and pastes into the bytes a PTY expects.
+//! Encodes key presses and pastes into the bytes a `PTY` expects.
 
 /// Terminal input modes that change how a key is encoded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -10,6 +10,10 @@ pub struct InputModes {
 }
 
 /// Modifiers held for one key press.
+///
+/// Control, Alt, Shift and Super are independent flags, not a state machine, so four
+/// booleans are the honest shape here.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     /// Control.
@@ -63,21 +67,21 @@ pub enum KeyPress {
 
 /// Encodes one key press, or `None` when the key has no meaning for a terminal.
 #[must_use]
-pub fn encode_key(key: KeyPress, mods: Modifiers, modes: InputModes) -> Option<Vec<u8>> {
-    let base = base_bytes(key, mods, modes)?;
+pub fn encode_key(key: KeyPress, modifiers: Modifiers, input_modes: InputModes) -> Option<Vec<u8>> {
+    let base = base_bytes(key, modifiers, input_modes)?;
     let mut out = Vec::with_capacity(base.len() + 1);
-    if mods.alt {
+    if modifiers.alt {
         out.push(0x1b);
     }
     out.extend_from_slice(&base);
     Some(out)
 }
 
-fn base_bytes(key: KeyPress, mods: Modifiers, modes: InputModes) -> Option<Vec<u8>> {
+fn base_bytes(key: KeyPress, modifiers: Modifiers, input_modes: InputModes) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match key {
         KeyPress::Char(character) => {
-            if mods.ctrl
+            if modifiers.ctrl
                 && let Some(byte) = control_byte(character)
             {
                 out.push(byte);
@@ -91,12 +95,12 @@ fn base_bytes(key: KeyPress, mods: Modifiers, modes: InputModes) -> Option<Vec<u
         KeyPress::Tab => out.push(b'\t'),
         KeyPress::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyPress::Escape => out.push(0x1b),
-        KeyPress::Up => cursor_key(&mut out, modes, b'A'),
-        KeyPress::Down => cursor_key(&mut out, modes, b'B'),
-        KeyPress::Right => cursor_key(&mut out, modes, b'C'),
-        KeyPress::Left => cursor_key(&mut out, modes, b'D'),
-        KeyPress::Home => cursor_key(&mut out, modes, b'H'),
-        KeyPress::End => cursor_key(&mut out, modes, b'F'),
+        KeyPress::Up => cursor_key(&mut out, input_modes, b'A'),
+        KeyPress::Down => cursor_key(&mut out, input_modes, b'B'),
+        KeyPress::Right => cursor_key(&mut out, input_modes, b'C'),
+        KeyPress::Left => cursor_key(&mut out, input_modes, b'D'),
+        KeyPress::Home => cursor_key(&mut out, input_modes, b'H'),
+        KeyPress::End => cursor_key(&mut out, input_modes, b'F'),
         KeyPress::Insert => out.extend_from_slice(b"\x1b[2~"),
         KeyPress::Delete => out.extend_from_slice(b"\x1b[3~"),
         KeyPress::PageUp => out.extend_from_slice(b"\x1b[5~"),
@@ -123,8 +127,8 @@ fn base_bytes(key: KeyPress, mods: Modifiers, modes: InputModes) -> Option<Vec<u
     Some(out)
 }
 
-fn cursor_key(out: &mut Vec<u8>, modes: InputModes, final_byte: u8) {
-    if modes.application_cursor {
+fn cursor_key(out: &mut Vec<u8>, input_modes: InputModes, final_byte: u8) {
+    if input_modes.application_cursor {
         out.extend_from_slice(&[0x1b, b'O', final_byte]);
     } else {
         out.extend_from_slice(&[0x1b, b'[', final_byte]);

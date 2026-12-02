@@ -2951,3 +2951,61 @@ same-second
 length before stripping padding, and two misleading test names are gone. Two advisories are recorded
 rather than changed (divergences 6 and 7), plus one residual: two simultaneous *cold* history reads of the
 same agent can both replay a child's rows.
+
+
+### Daemon hardening, Claude transport audit, provider-subagent residuals and old advisories (`55c75b51b..1d8acb43d`)
+
+Feature ledger: `odd/tasks/daemon-hardening-and-residuals.md`. Closed on `rust-rewrite` with
+`cargo fmt --all --check` clean, `cargo clippy --workspace --all-targets` 0 warnings,
+`cargo test --workspace --no-fail-fast` **1196 passed / 0 failed / 0 ignored** (+25 over the 1171
+baseline), and all five parity probes passing (`codex-subagents` 9/9, `hooks` 10/10, `p2` 17/17,
+`p41` 17/17, `p42` 14/14).
+
+1. **Official-tools-only audit of the Claude transport (S2)**: read-only audit confirmed
+   `paseo-daemon` only spawns the user's installed `claude` binary directly without a shell
+   (`crates/paseo-daemon/src/runner.rs:523-544`), never reads or injects `ANTHROPIC_*`, OAuth
+   tokens, keychains, or provider credentials, has no outbound HTTP dependency
+   (`crates/paseo-daemon/Cargo.toml:11-37`), and treats `~/.claude/projects/**/*.jsonl` transcripts
+   strictly read-only (`history/claude.rs:81-98`, `removal.rs:136-138`). Two opt-in, non-transcript
+   writes under `$CLAUDE_CONFIG_DIR` / `~/.claude` are accepted and documented (both default
+   `false`): per-turn ephemeral MCP config JSON (`runner.rs:431-520`) and marker-scoped `hooks`
+   entries in `settings.json` (`agent_hooks.rs:227-318`).
+2. **Provider-subagent residuals closed (S3–S5)**:
+   - `ProviderSubagents::delete_parent` (`crates/paseo-daemon/src/provider_subagents.rs:200-224`)
+     atomically clears a deleted/archived parent's descriptors, timelines, and order entries under
+     `inner -> timelines -> order` and emits `remove` updates in list order via
+     `DaemonState::forget_provider_subagents` from `removal::delete`, `removal::archive`, and
+     `worktrees::archived_agents` (`7e274cf2f`, hardened in `1d8acb43d`).
+   - `codex/session.rs` routes non-root `threadId` notifications in both `drain_queued` (removing
+     `for_this_thread`) and `drain` while keeping root and unthreaded late notices dropped
+     (`3570241a4`). Idle-time emissions without an active turn remain flushed on the next `drain`
+     (accepted tradeoff, no background task added).
+   - `DaemonState::codex_history_locks` serializes concurrent cold `codex::history::snapshot_for`
+     reads per agent without holding a `StdMutex` across `.await`, preventing duplicate
+     `thread/read` RPCs and duplicate child rows; cleaned up in `codex::history::forget` (wired
+     from `removal::archive`, `removal::delete`, and `worktrees::archived_agents`) and
+     `DaemonState::forget_bookkeeping` (`e56975126`, hardened in `1d8acb43d`).
+3. **Five open advisories closed (S6–S10)**:
+   - Terminal activity token comparison at `crates/paseo-daemon/src/server.rs:447` now uses
+     `crate::ws::constant_time_eq` (`cb33756f4`).
+   - `stripAnsi` contract pinned with real SGR bytes (`\x1b[31mstrip-marker\x1b[0m`) crossing a real
+     PTY, verified on the live binary `TerminalOpcode::Output` stream, and asserted through
+     `ws::capture_terminal` for both `stripAnsi: true` and `false` (`c8baeaf75`, `1d8acb43d`).
+   - `Projection::page_where` in `crates/paseo-daemon/src/history/projection.rs` replaces
+     `projection.clone()` in `ws::visible_page`, also fixing leading-notification `Before`
+     underflow/inverted cursors, trailing-notification `has_newer`, and interleaved-notification
+     `After` contiguity (`945eee933`).
+   - `crates/paseo-daemon/src/agent_hooks.rs` uses a local `OrderedObject`/`OrderedValue` so
+     installing/uninstalling hooks preserves user JSON key order with zero new crates (`1edd18f42`).
+   - `worktrees::run_archive` now runs `archived_agents` and `remove_directory` (with
+     `spawn_blocking` fallback) before emitting `remove`, and `ws::spawn_archive` offloads both
+     `paseo_worktree_archive_request` and `archive_workspace_request` via `DeferredReply` +
+     `BroadcastOnDrop`, keeping the socket loop responsive to `ping` while preserving `!path.exists()`
+     on response and disconnect-safe broadcasts (`799c81cdd`).
+
+The independent read-only review of `bd178f507..799c81cdd` reported **2 blockers and 5 advisories**.
+Both blockers (the integration `stripAnsi` test bypassing `ws::capture_terminal` with plain text,
+and `worktrees::archived_agents` not calling `codex::session::forget` to drop `codex_history_locks`)
+plus Advisories 1 and 2 (`delete_parent` atomicity and `archived_at.is_some()` test synchronization)
+were fixed in one bounded correction batch (`1d8acb43d`), and the scoped recheck closed with
+**0 blockers remaining**.

@@ -134,6 +134,42 @@ Verification for the terminal slice: 138 tests in `crates/paseo-ui` (132 unit, 4
 workspace suite clean, and `paseo-ui.exe --scene terminal` rendering 174 layout nodes,
 527 glyphs and 584 instances into a 153,003-byte PNG.
 
+### 3.3 Shipped files, diff and git slice (2026-12-02)
+
+What the fourth phase added on top of 3.2, and where it diverges from section 7:
+
+```text
+crates/paseo-ui/src/data/{explorer,files,diff,git}.rs   wire: requests, answers, pushes, diff frame assembly
+crates/paseo-ui/src/explorer/state.rs   listings, lazy expansion, 200-entry pages, hidden toggle, refresh
+crates/paseo-ui/src/files/state.rs      open file, highlight budget, text/image/binary, version subscription
+crates/paseo-ui/src/diff/state.rs       comparison subscription, revision ordering, rune-kit files
+crates/paseo-ui/src/diff/patch.rs       rebuilds the unified patch the daemon never sends
+crates/paseo-ui/src/git/state.rs        repository status, branch, dirt, forge checks
+crates/paseo-ui/src/ui/{explorer,file_view,diff,git}.rs   the four panes
+crates/paseo-ui/tests/e2e_panes.rs      a real repository through a real daemon
+```
+
+Divergences from the original plan, recorded rather than absorbed:
+
+- The daemon sends no highlight runs and ignores the `highlight` field, so highlighting is
+  client-side through `rune-kit`'s syntax highlighter, capped at 1 MiB and 100 000 characters.
+- There is no file search request in the daemon; the explorer is list-only and the tree is lazy.
+- The explorer has no server pagination, so the client pages at 200 entries per directory.
+- The diff arrives as structured hunks in binary frames (`0x40`-`0x42`); the client rebuilds the
+  unified patch and parses it with `rune_kit::diff::parse`, because `FileDiff` cannot be built
+  outside its crate.
+- The explorer draws flattened rows instead of `rune_kit::Tree`: the tree needs a model owned by
+  the shell state, and the 200-entry page bounds the rows anyway.
+- Images draw through `El::pixels_fit` over `rune::ImageCache`; Rune has no image element, and a
+  decode that fails after starting falls back to the text notice.
+- Every surface is read-only: no file write, no git commit/push/switch, no review comments.
+- A scene probe renders each pane deterministically: `--scene files`, `--scene diff`, `--scene git`.
+
+Verification for the slice: 247 tests in `crates/paseo-ui` (237 unit, 7 loopback, 1 e2e headless,
+1 e2e terminal, 1 e2e panes), `fmt --check` clean, `clippy --all-targets` 0 warnings, and the three
+scene probes exit 0 with their content asserted from `--tree` (PNGs of 125,007 / 151,535 / 128,299
+bytes). Deferred advisories live in the feature ledger's S10 7-13.
+
 ## 4. Design token mapping
 
 Paseo's design system (`guidelines/17-app-ui-architecture.md`, section "Design system") is
@@ -247,7 +283,7 @@ alternative above.
 2. Timeline and composer; a full agent conversation is readable and sendable.
 3. Terminal widget with parity fixtures. The widget shipped (3.2); the captured-session parity
    corpus remains open.
-4. Panes: files, diff, git, review.
+4. Panes: files, diff and git shipped (3.3); review comments and in-diff commenting remain.
 5. Command palette, shortcuts, menus, sheets.
 6. Settings, schedules, usage, onboarding.
 7. Web build, then iPad, then iPhone.

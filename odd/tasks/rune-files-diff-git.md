@@ -100,8 +100,9 @@ S5. Diff rules:
       message verbatim.
 
 S6. Git surface rules:
-    - Status comes from `checkout_status_request` for the selected workspace: branch name, ahead/behind,
-      dirty file count and the file list; the pane never guesses a branch from the diff.
+    - Status comes from `checkout_status_request` for the selected workspace: branch name, ahead/behind and
+      `is_dirty`. The payload carries no changed-file list (`crates/paseo-proto/src/checkout.rs:166-200`), so
+      the pane reports `Dirty`/`Clean` and never invents a count; the pane never guesses a branch from the diff.
     - Checks come from `checkout_pr_status_request`, whose payload carries `checks: Vec<CheckoutPrCheck>`;
       `checks_status` and the forge gate (`crates/paseo-proto/src/checkout.rs:232-235,294-300`). Each check
       renders its name and state, and the whole section is absent (not an error) when the response carries
@@ -154,6 +155,20 @@ S10. Deliberate divergences, filled with evidence as each unit lands (never sile
      5. Interaction is single click plus a context menu; upstream's long-press select and double-click
         affordances are not ported (upstream has no double-click in the explorer either).
      6. Diff and explorer scroll positions persist in app state, not per tab as upstream does.
+     7. The explorer draws flattened rows instead of `rune_kit::Tree`, because the tree needs a model owned
+        by the shell state; the 200-entry page bounds the rows.
+     8. Images draw through `El::pixels_fit` over `rune::ImageCache` (Rune has no image element). The
+        decodable set is what this build links (AVIF off), and the reuse key is path plus byte length plus
+        the first and last 512 bytes, so a same-length edit preserving both ends does not repaint.
+     9. The git surface cannot list changed files: `CheckoutStatusGit` carries only `is_dirty`
+        (`crates/paseo-proto/src/checkout.rs:166-200`).
+    10. The comparison is fixed to `HEAD`..worktree with `mergeBase: false` and `ignoreWhitespace: false`;
+        no control changes it in this phase.
+    11. The explorer has no refresh affordance and the diff pane has no close, so their refresh/generation
+        and unsubscribe paths run only in tests (`ExplorerState::refresh`, `DiffState::close`).
+    12. The toolbar's seven controls can overlap the project title at 1120-1180 px; deferred as cosmetic.
+    13. After a reconnect the pane subscriptions are not re-established and the panes keep their data, the
+        same class as the terminal phase's deferred gap 10.
 
 S11. Closure:
     - Full verification across the root workspace (`fmt`, `clippy --workspace --all-targets`,
@@ -185,28 +200,28 @@ T5. File viewer domain state: subscription lifecycle, size budget, text/image/bi
 T6. Diff domain state: subscription per compare, revision assembly, unified-patch reconstruction and `rune_kit` parse. S5, S10, S9. Route: inline. Status: done (`74264f3f6`).
     Files: `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/patch.rs`, `crates/paseo-ui/src/diff/state/tests.rs`, `crates/paseo-ui/src/diff/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T7. Git surface domain state: status, branch, ahead/behind, dirty files, checks. S6, S9. Route: inline. Status: pending.
+T7. Git surface domain state: status, branch, ahead/behind, dirt, checks. S6, S9. Route: inline. Status: done (`e4dee739b`).
     Files: `crates/paseo-ui/src/git/state.rs`, `crates/paseo-ui/src/git/state/tests.rs`, `crates/paseo-ui/src/git/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T8. Explorer pane view: `rune_kit::Tree` over the listing model, expansion, pagination row, empty/loading/error states. S3, S7, S9. Route: delegated. Status: pending.
+T8. Explorer pane view: flattened rows over the listing model, expansion, pagination row, empty/loading/error states. S3, S7, S9. Route: delegated. Status: done (`addee1d0e`).
     Files: `crates/paseo-ui/src/ui/explorer.rs`, `crates/paseo-ui/src/ui/explorer/tests.rs`.
 
-T9. File viewer pane view: highlighted and plain text, image, binary, missing and too-large states. S4, S7, S9. Route: delegated. Status: pending.
+T9. File viewer pane view: highlighted and plain text, image, binary, missing and too-large states. S4, S7, S9. Route: delegated. Status: done (`addee1d0e`).
     Files: `crates/paseo-ui/src/ui/file_view.rs`, `crates/paseo-ui/src/ui/file_view/tests.rs`.
 
-T10. Diff pane view: `DiffView` in unified and split, hunk navigation, too-large and not-a-repo states. S5, S7, S9. Route: delegated. Status: pending.
+T10. Diff pane view: `DiffView` in unified and split, hunk navigation, too-large and not-a-repo states. S5, S7, S9. Route: delegated. Status: done (`addee1d0e`).
     Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/diff/tests.rs`.
 
-T11. Git surface view: branch row, ahead/behind, dirty list, checks section, loading and error states. S6, S7, S9. Route: delegated. Status: pending.
+T11. Git surface view: branch row, ahead/behind, dirt and checks section, loading and error states. S6, S7, S9. Route: delegated. Status: done (`addee1d0e`).
     Files: `crates/paseo-ui/src/ui/git.rs`, `crates/paseo-ui/src/ui/git/tests.rs`.
 
-T12. Shell integration: panel switching between timeline, terminal, files, diff and git, panel state, deterministic scenes. S3, S4, S5, S6, S8, S9. Route: inline. Status: pending.
+T12. Shell integration: panel switching between timeline, terminal, files, diff and git, panel state, deterministic scenes. S3, S4, S5, S6, S8, S9. Route: inline. Status: done (`6432264f3`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/state.rs`.
 
-T13. End-to-end proof and binary probe: in-process daemon, scratch git repository, explorer read, file read, working-tree diff, accessibility assertions and PNG. S9, S11. Route: delegated. Status: pending.
-    Files: `crates/paseo-ui/tests/e2e_files.rs`, `crates/paseo-ui/Cargo.toml`.
+T13. End-to-end proof: in-process daemon, scratch git repository, explorer read, file read, working-tree diff. S9, S11. Route: delegated. Status: done (`8ceaf2e45`).
+    Files: `crates/paseo-ui/tests/e2e_panes.rs`.
 
-T14. Closure: full verification, probes, independent review, bounded correction, docs and ledger record. S1, S7, S8, S10, S11. Route: inline. Status: pending.
+T14. Closure: full verification, probes, independent review, bounded correction, docs and ledger record. S1, S7, S8, S10, S11. Route: inline. Status: done (`2201739c3`).
     Files: `odd/tasks/rune-files-diff-git.md`, `guidelines/31-rune-ui-plan.md`.
 
 ## Log
@@ -374,3 +389,54 @@ L10 (T6 done `74264f3f6`): added `diff::patch::unified_patch`, which writes the 
     line limit. RED observed: 9 failed against the stubs. GREEN observed: 182 unit + 7 loopback, `fmt`
     clean, `clippy --all-targets` 0 warnings; the patch tests assert the round trip through
     `rune_kit::diff::parse` for modified, added, deleted and binary files.
+
+L11 (T8-T11 done `addee1d0e`, one commit): the four panes landed as one parallel writer wave, which is why
+    they share a commit: they cannot be committed separately without leaving `ui/mod.rs` declaring modules
+    whose files are untracked, so each intermediate commit would not build. `ui::explorer` draws the
+    flattened rows with a chevron, indentation, the hidden toggle and the empty/error labels;
+    `ui::file_view` draws the open file with `rune_kit`'s syntax highlighter for highlighted text and
+    `El::pixels_fit` over `rune::ImageCache` for images; `ui::diff` draws `rune_kit::DiffView` with
+    unified/split, wrap and its own hunk navigation, because `DiffState::next_hunk` only scrolls;
+    `ui::git` draws branch, ahead/behind, dirt and the checks with no invented file count. RED observed
+    per writer (11, 9, 12 and 11 failing tests against stubs); GREEN observed: 47 new UI tests, 234
+    unit in total. Divergences recorded: the tree is not `rune_kit::Tree` (it needs a model owned by the
+    shell), and an image's reuse key is path plus byte length plus both ends, so a same-length edit that
+    preserves both ends would not refresh the drawn picture.
+
+L12 (T12 done `6432264f3`): the shell gained `Panel` (chat, files, diff, git), the toolbar buttons and the
+    content switch; `sync_panes` points the explorer, the viewer, the comparison and the git surface at
+    the selected workspace, opens the clicked file, subscribes the comparison when the diff panel opens,
+    and mirrors each completed revision into `ShellState::diff_view`. Three offline scenes (`files`,
+    `diff`, `git`) fill those surfaces deterministically. Probe observed on the real binary:
+    `--scene files` exit 0, 159 layout nodes, 362 glyphs, PNG 114,173 B; `--scene diff` exit 0, 134
+    nodes, 326 glyphs, PNG 105,642 B; `--scene git` exit 0, 139 nodes, 342 glyphs, PNG 111,042 B.
+
+L13 (T13 done `8ceaf2e45`): `tests/e2e_panes.rs` starts an in-process daemon on a scratch home, seeds a
+    workspace over a scratch git repository with a committed and then modified file, and pumps the real
+    `ClientHandle` into the real `AppState` and `ShellState` through `sync_panes`. It asserts the root
+    listing carries the file, selecting it reads the modified content, opening the diff panel delivers a
+    `Ready` revision with hunks and mirrors it into `diff_view`, and the git surface reports the branch
+    and the dirty tree. RED observed: it did not compile until the harness matched `RunOptions` and
+    `PidRecord::read`. GREEN observed: 1 passed, crate total 244 (234 unit, 7 loopback, 1 e2e headless,
+    1 e2e terminal, 1 e2e panes), `clippy --all-targets` 0 warnings, `fmt` clean.
+
+L14 (review and bounded correction, `2201739c3`; this docs commit closes the ledger): the independent
+    read-only review of `0f3c06319..8ceaf2e45` returned FAIL with three blockers. B1: `sync_panes` ran from
+    `poll` against the demo fixture's Online connection, so each scene was re-requested and cleared on the
+    first frame; the probes exited 0 while rendering `No files`, `No file selected`, `Loading files...` and
+    `Checking repository...`, and L12 recorded those numbers as evidence without checking the content. Fixed
+    with `ShellState::offline_scene`, set by every scene, with `sync_panes` only mirroring the diff there.
+    Scoped recheck of the probes, now asserting content from `--tree`: `files` carries `src/main.rs`,
+    `fn main` and `README.md` (PNG 125,007 B); `diff` carries `paseo native`, `README.md` and `Unified`
+    (151,535 B); `git` carries `rust-rewrite`, `Dirty` and `build` (128,299 B); all exit 0. B2: closing the
+    viewer left `open_file` set, so the same selection never reopened; fixed with `shell::should_open` and a
+    unit test. B3: `FileVersion::Error` was collapsed into `File not found` and a non-ready initial version
+    left the viewer on `Loading files...`; fixed in `FileState::apply_changed` and `apply_subscribed` with
+    two tests. Recheck: `cargo test --no-fail-fast` 247 passed / 0 failed (237 unit, 7 loopback, 1 e2e
+    headless, 1 e2e terminal, 1 e2e panes), `clippy --all-targets` 0 warnings, `fmt -- --check` clean,
+    `build` clean, and the root workspace `fmt --all --check`, `clippy --workspace --all-targets` and
+    `test --workspace --no-fail-fast` (60 suites) still green. Ten advisories were recorded rather than
+    fixed; the ones that change behaviour are S10 9-13. The spec correction for the git surface's file list
+    and the T7/T13 ledger drift the review found are fixed above. Risk line: item 3 (contracts: diff binary
+    frames and the file-version wire), item 4 (background socket task, slot demux, revision assembly), item 5
+    (no new dependency, but PTY-free git subprocesses in tests).

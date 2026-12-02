@@ -144,9 +144,7 @@ pub fn derive_agent_bucket(agent: &AgentSnapshot) -> StatusBucket {
     if !agent.pending_permissions.is_empty() || reason.as_deref() == Some("permission") {
         return StatusBucket::NeedsInput;
     }
-    if (agent.requires_attention && reason.as_deref() == Some("error"))
-        || status.as_deref() == Some("error")
-    {
+    if agent.requires_attention && reason.as_deref() == Some("error") {
         return StatusBucket::Failed;
     }
     if status.as_deref() == Some("running") {

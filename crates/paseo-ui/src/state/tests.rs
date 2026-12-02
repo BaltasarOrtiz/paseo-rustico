@@ -241,7 +241,11 @@ fn derive_agent_bucket_covers_all_five_buckets_and_precedence() {
 
     entry.agent.status = parse_enum("error");
     entry.agent.requires_attention = false;
-    assert_eq!(derive_agent_bucket(&entry.agent), StatusBucket::Failed);
+    assert_eq!(
+        derive_agent_bucket(&entry.agent),
+        StatusBucket::Done,
+        "an acknowledged error is no longer an unread failure"
+    );
 
     entry.agent.status = parse_enum("idle");
     entry.agent.requires_attention = true;

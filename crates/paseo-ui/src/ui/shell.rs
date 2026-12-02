@@ -31,8 +31,6 @@ pub struct ShellState {
     pub client: Option<ClientHandle>,
     /// Agent whose live timeline stream is currently requested.
     pub subscribed_agent: Option<String>,
-    /// Monotonic counter for optimistic message correlation ids.
-    pub next_local_id: u64,
     /// Reasoning rows the user expanded.
     pub reasoning_open: BTreeSet<String>,
 }
@@ -48,7 +46,6 @@ impl ShellState {
             outbox: Vec::new(),
             client: None,
             subscribed_agent: None,
-            next_local_id: 0,
             reasoning_open: BTreeSet::new(),
         }
     }
@@ -136,23 +133,15 @@ impl ShellState {
         if text.is_empty() {
             return;
         }
-        let Some(agent_id) = self.app.selected_agent_id.clone() else {
+        self.app.set_draft(text);
+        let commands = self.app.submit_draft();
+        if commands.is_empty() {
             return;
-        };
-        let client_message_id = format!("ui-{}", self.next_local_id);
-        self.next_local_id = self.next_local_id.saturating_add(1);
-        self.app.composer.draft.clone_from(&text);
-        self.app.composer.sending = true;
-        if let Some(state_timeline) = self.app.timelines.get_mut(&agent_id) {
-            state_timeline.push_optimistic_user_message(text.clone(), client_message_id.clone());
         }
         self.draft.clear();
-        self.dispatch(ClientCommand::SendMessage {
-            agent_id,
-            text,
-            client_message_id,
-            active_turn_behavior: None,
-        });
+        for command in commands {
+            self.dispatch(command);
+        }
     }
 
     /// Requests cancellation of the selected agent's running turn.

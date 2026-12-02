@@ -8,6 +8,8 @@ use crate::state::is_agent_running;
 
 /// Key of the composer container.
 pub const COMPOSER_KEY: &str = "paseo_composer";
+/// Key of the centered composer column.
+pub const COMPOSER_COLUMN_KEY: &str = "paseo_composer_column";
 /// Key of the send button.
 pub const SEND_KEY: &str = "paseo_send";
 /// Key of the stop/cancel button.
@@ -39,22 +41,28 @@ pub fn composer(state: &ShellState, kit: &Kit) -> El {
                 .key(STOP_KEY),
         );
     }
-    let mut dock = col().key(COMPOSER_KEY).w_full().gap(6.0);
+    let mut column = col()
+        .key(COMPOSER_COLUMN_KEY)
+        .w_full()
+        .max_w(820.0)
+        .gap(6.0);
     if let Some(error) = &state.app.composer.error {
-        dock = dock.child(
+        column = column.child(
             text(error.as_str())
                 .key(COMPOSER_ERROR_KEY)
                 .font(kit.ty.small)
                 .color(kit.c.danger.fg),
         );
     }
-    dock.child(
-        TextArea::new(&state.draft)
-            .placeholder("Message the agent…")
-            .auto_grow(1, 6)
-            .width(None)
-            .on_submit(|state: &mut ShellState, _tx: &mut rune::Tx| state.send_prompt())
-            .trailing(controls)
-            .build(kit),
+    col().key(COMPOSER_KEY).w_full().items_center().child(
+        column.child(
+            TextArea::new(&state.draft)
+                .placeholder("Message the agent…")
+                .auto_grow(1, 6)
+                .width(None)
+                .on_submit(|state: &mut ShellState, _tx: &mut rune::Tx| state.send_prompt())
+                .trailing(controls)
+                .build(kit),
+        ),
     )
 }

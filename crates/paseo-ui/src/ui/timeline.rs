@@ -10,6 +10,8 @@ use crate::state::{AgentTimelineState, StreamingHead, TimelineRow, TimelineRowKi
 
 /// Key of the scrollable timeline body.
 pub const TIMELINE_KEY: &str = "paseo_timeline";
+/// Key of the centered conversation column inside the timeline.
+pub const TIMELINE_COLUMN_KEY: &str = "paseo_timeline_column";
 /// Key of the streaming head block.
 pub const TIMELINE_HEAD_KEY: &str = "paseo_timeline_head";
 /// Key of the empty/loading placeholder.
@@ -28,37 +30,49 @@ pub fn row_key(id: &str) -> String {
 
 /// Builds the scrollable projected timeline for the selected agent.
 pub fn timeline(state: &ShellState, kit: &Kit) -> El {
-    let body = col()
-        .key(TIMELINE_KEY)
+    let mut column = col()
+        .key(TIMELINE_COLUMN_KEY)
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+        .max_w(820.0)
         .gap(12.0)
-        .padding(16.0)
-        .scroll(rune::ScrollSpec::stick_bottom());
+        .padding(16.0);
     let Some(agent_id) = state.app.selected_agent_id.as_deref() else {
-        return body.child(placeholder("Select an agent to read its timeline.", kit));
+        return scroll(column.child(placeholder("Select an agent to read its timeline.", kit)));
     };
     if let Some(entry) = state.app.agents.get(agent_id)
         && !entry.agent.pending_permissions.is_empty()
     {
-        let banner = row()
-            .key(PERMISSION_BANNER_KEY)
-            .w_full()
-            .padding(8.0)
-            .radius(kit.radius.sm)
-            .fill(kit.c.warning.bg)
-            .child(
-                text("This agent is waiting on a permission decision.")
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.warning.fg),
-            );
-        return body.child(banner);
+        column = column.child(permission_banner(kit));
     }
     let Some(state_timeline) = state.app.timelines.get(agent_id) else {
-        return body.child(placeholder("Loading timeline…", kit));
+        return scroll(column.child(placeholder("Loading timeline…", kit)));
     };
-    body_children(body, state_timeline, kit)
+    scroll(body_children(column, state_timeline, kit))
+}
+
+fn scroll(column: El) -> El {
+    col()
+        .key(TIMELINE_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .scroll(rune::ScrollSpec::stick_bottom())
+        .child(column)
+}
+
+fn permission_banner(kit: &Kit) -> El {
+    row()
+        .key(PERMISSION_BANNER_KEY)
+        .w_full()
+        .padding(8.0)
+        .radius(kit.radius.sm)
+        .fill(kit.c.warning.bg)
+        .child(
+            text("This agent is waiting on a permission decision.")
+                .font(kit.ty.small_medium)
+                .color(kit.c.warning.fg),
+        )
 }
 
 fn body_children(body: El, state_timeline: &AgentTimelineState, kit: &Kit) -> El {
@@ -175,11 +189,23 @@ fn tool_card(name: &str, status: &str, detail: &Value, error: Option<&Value>, ki
         .radius(kit.radius.sm)
         .fill(kit.c.layer_02)
         .child(
-            row().items_center().gap(8.0).child(
-                text(name.to_string())
-                    .font(theme::mono(kit))
-                    .color(kit.c.text_base),
-            ),
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(name.to_string())
+                        .font(theme::mono(kit))
+                        .color(kit.c.text_base),
+                )
+                .child(
+                    text(status.to_string())
+                        .font(kit.ty.small)
+                        .color(match status {
+                            "failed" | "canceled" => kit.c.danger.fg,
+                            "running" => kit.c.info.fg,
+                            _ => kit.c.text_faint,
+                        }),
+                ),
         );
     if let Some(summary) = tool_detail(detail) {
         card = card.child(

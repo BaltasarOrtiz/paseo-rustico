@@ -2,11 +2,13 @@
 
 use rune::{App, Env, Runtime};
 
+use super::composer::COMPOSER_COLUMN_KEY;
 use super::composer::{SEND_KEY, STOP_KEY};
 use super::shell::{ShellState, app_spec, view};
 use super::theme;
 use super::timeline::{
-    LOAD_OLDER_KEY, PERMISSION_BANNER_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY, row_key,
+    LOAD_OLDER_KEY, PERMISSION_BANNER_KEY, TIMELINE_COLUMN_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY,
+    row_key,
 };
 use super::{
     CONNECTION_PILL_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY,
@@ -328,10 +330,7 @@ fn composer_send_queues_prompt_and_optimistic_row() {
         .expect("a send_agent_message command is queued");
     assert_eq!(sent.0, "agt_ui");
     assert_eq!(sent.1, "Ship the timeline");
-    assert!(
-        sent.2.starts_with("ui-"),
-        "correlation id is client assigned"
-    );
+    assert_eq!(sent.2.len(), 36, "correlation id is a uuid");
     assert!(rt.state.app.composer.sending, "submission is optimistic");
     assert!(rt.state.draft.text.is_empty(), "the draft is cleared");
 
@@ -346,6 +345,46 @@ fn composer_send_queues_prompt_and_optimistic_row() {
             })
         });
     assert!(optimistic, "the optimistic user row is appended");
+}
+
+#[test]
+fn prompt_ids_are_unique_across_shell_instances() {
+    let send = |state: AppState| {
+        let mut rt = runtime(state);
+        rt.state.draft.replace_text("hola");
+        rt.frame(0.0);
+        click(&mut rt, SEND_KEY);
+        rt.state
+            .outbox
+            .iter()
+            .find_map(|command| match command {
+                ClientCommand::SendMessage {
+                    client_message_id, ..
+                } => Some(client_message_id.clone()),
+                _ => None,
+            })
+            .expect("a send command is queued")
+    };
+    let first = send(build_demo_scene());
+    let second = send(build_demo_scene());
+    assert_ne!(first, second, "a fresh process must not reuse a message id");
+    assert_eq!(first.len(), 36, "ids are uuids, not a per-process counter");
+}
+
+#[test]
+fn timeline_and_composer_columns_are_centered_at_820() {
+    let rt = runtime(build_demo_scene());
+    for key in [TIMELINE_COLUMN_KEY, COMPOSER_COLUMN_KEY] {
+        let width = rt
+            .elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .map_or(0.0, |element| element.rect[2]);
+        assert!(
+            (width - 820.0).abs() < 1.0,
+            "{key} is an 820pt column, got {width}"
+        );
+    }
 }
 
 #[test]

@@ -82,6 +82,10 @@ pub fn poll(state: &mut ShellState, _now: f64, tx: &mut rune::Tx) -> bool {
         changed = true;
     }
     state.sync_selection();
+    if state.draft.text.is_empty() && !state.app.composer.draft.is_empty() {
+        state.draft.replace_text(state.app.composer.draft.clone());
+        changed = true;
+    }
     if changed {
         tx.instant();
     }

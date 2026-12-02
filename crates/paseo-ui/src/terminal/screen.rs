@@ -198,5 +198,18 @@ impl TerminalScreen {
     }
 }
 
+impl core::fmt::Debug for TerminalScreen {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TerminalScreen")
+            .field("parser", &"<vt100 parser>")
+            .field("size", &self.size)
+            .field("generation", &self.generation)
+            .field("scroll_offset", &self.scroll_offset())
+            .field("scrollback_len", &self.scrollback_len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests;

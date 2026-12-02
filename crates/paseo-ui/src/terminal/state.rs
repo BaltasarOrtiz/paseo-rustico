@@ -1,0 +1,532 @@
+//! Terminal directory and per-terminal session state owned by the UI.
+
+use std::collections::BTreeMap;
+
+use paseo_proto::terminal::{TerminalInfo, TerminalSize};
+
+use super::Size;
+use super::screen::TerminalScreen;
+use crate::data::client::ClientCommand;
+use crate::data::terminal::{ReplayStep, TerminalEvent};
+
+/// Bytes fed to the parser per terminal on one poll before the rest waits for the next frame.
+pub const DEFAULT_FLUSH_BUDGET: usize = 256 * 1024;
+
+/// Most output held for one terminal while the pane is busy, before the oldest bytes are dropped.
+pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Terminals the daemon reported for one scope.
+#[derive(Debug, Default)]
+pub struct TerminalList {
+    /// Workspace the scope named, when it named one.
+    pub workspace_id: Option<String>,
+    /// Root directory the scope named, when it named one.
+    pub cwd: Option<String>,
+    /// The whole matching directory, sorted the way the daemon sorts it.
+    pub terminals: Vec<TerminalInfo>,
+    /// Last failure reported for this scope, shown verbatim.
+    pub last_error: Option<String>,
+}
+
+/// One attached terminal: its parser, its slot and its queued output.
+#[derive(Debug)]
+pub struct TerminalSession {
+    /// The parser and scrollback window for this terminal.
+    pub screen: TerminalScreen,
+    /// Slot its binary frames carry while attached.
+    pub slot: Option<u8>,
+    /// Output received but not yet fed to the parser.
+    pub pending: Vec<u8>,
+    /// Whether a daemon replay is still arriving.
+    pub replaying: bool,
+    /// Whether the attachment ended or the terminal disappeared.
+    pub exited: bool,
+    /// Why the attach failed, when it did.
+    pub error: Option<String>,
+    /// Last attention reason reported for this terminal.
+    pub attention: Option<String>,
+    /// The size the pane last measured for this terminal.
+    pub desired_size: Size,
+}
+
+/// The whole terminal half of the domain state.
+#[derive(Debug, Default)]
+pub struct TerminalState {
+    /// Directory per scope key.
+    pub lists: BTreeMap<String, TerminalList>,
+    /// Attached terminals by id.
+    pub sessions: BTreeMap<String, TerminalSession>,
+    /// Terminal the pane is showing, when any.
+    pub active: Option<String>,
+    /// Titles requested by rename, applied when the daemon confirms.
+    pending_titles: BTreeMap<String, String>,
+}
+
+/// Key of the directory slice for one scope.
+#[must_use]
+pub fn scope_key(workspace_id: Option<&str>, cwd: Option<&str>) -> String {
+    format!(
+        "{}::{}",
+        workspace_id.unwrap_or_default(),
+        cwd.unwrap_or_default()
+    )
+}
+
+impl TerminalState {
+    /// Applies one terminal event and returns any follow-up commands.
+    pub fn apply(&mut self, event: TerminalEvent) -> Vec<ClientCommand> {
+        match event {
+            TerminalEvent::Directory {
+                workspace_id,
+                cwd,
+                terminals,
+            }
+            | TerminalEvent::Listed {
+                workspace_id,
+                cwd,
+                terminals,
+            } => self.replace_directory(workspace_id, cwd, terminals),
+            TerminalEvent::Attached { terminal_id, slot } => self.on_attached(&terminal_id, slot),
+            TerminalEvent::AttachFailed { terminal_id, error } => {
+                self.on_attach_failed(&terminal_id, error);
+            }
+            TerminalEvent::Output { terminal_id, bytes } => {
+                self.on_output(&terminal_id, &bytes);
+            }
+            TerminalEvent::Replay { terminal_id, step } => self.on_replay(&terminal_id, step),
+            TerminalEvent::Exit { terminal_id, error } => self.on_exit(&terminal_id, error),
+            TerminalEvent::Created {
+                workspace_id,
+                cwd,
+                terminal,
+                error,
+            } => self.on_created(workspace_id, cwd, terminal, error),
+            TerminalEvent::Renamed {
+                terminal_id,
+                success,
+                error,
+            } => self.on_renamed(&terminal_id, success, error),
+            TerminalEvent::Killed {
+                terminal_id,
+                success,
+                error,
+            } => self.on_killed(&terminal_id, success, error),
+            TerminalEvent::Attention {
+                terminal_id,
+                reason,
+                ..
+            } => self.on_attention(&terminal_id, reason),
+            TerminalEvent::Captured { .. } => {}
+        }
+        Vec::new()
+    }
+
+    fn on_attached(&mut self, terminal_id: &str, slot: u8) {
+        let size = self.active_size();
+        let session = self.session_mut(terminal_id, size);
+        session.slot = Some(slot);
+        session.error = None;
+        session.exited = false;
+    }
+
+    fn on_attach_failed(&mut self, terminal_id: &str, error: String) {
+        let size = self.active_size();
+        let session = self.session_mut(terminal_id, size);
+        session.slot = None;
+        session.error = Some(error);
+    }
+
+    fn on_output(&mut self, terminal_id: &str, bytes: &[u8]) {
+        let Some(session) = self.sessions.get_mut(terminal_id) else {
+            return;
+        };
+        if session.exited || session.replaying {
+            return;
+        }
+        session.pending.extend_from_slice(bytes);
+        if session.pending.len() > MAX_PENDING_BYTES {
+            let excess = session.pending.len() - MAX_PENDING_BYTES;
+            session.pending.drain(..excess);
+        }
+    }
+
+    fn on_replay(&mut self, terminal_id: &str, step: ReplayStep) {
+        let Some(session) = self.sessions.get_mut(terminal_id) else {
+            return;
+        };
+        if session.exited {
+            return;
+        }
+        match step {
+            ReplayStep::Begin { rows, cols } => {
+                session.pending.clear();
+                session.screen.reset();
+                if rows > 0 && cols > 0 {
+                    session.screen.resize(Size::new(rows, cols));
+                }
+                session.replaying = true;
+            }
+            ReplayStep::Data(bytes) => session.screen.feed(&bytes),
+            ReplayStep::End => {
+                session.replaying = false;
+                session.screen.resize(session.desired_size);
+            }
+        }
+    }
+
+    fn on_exit(&mut self, terminal_id: &str, error: Option<String>) {
+        if let Some(session) = self.sessions.get_mut(terminal_id) {
+            session.slot = None;
+            session.pending.clear();
+            session.replaying = false;
+            session.exited = true;
+            session.error = error;
+        }
+        if self.active.as_deref() == Some(terminal_id) {
+            self.active = None;
+        }
+    }
+
+    fn on_created(
+        &mut self,
+        workspace_id: Option<String>,
+        cwd: Option<String>,
+        terminal: Option<Box<TerminalInfo>>,
+        error: Option<String>,
+    ) {
+        if let Some(error) = error {
+            self.record_error(workspace_id.as_deref(), cwd.as_deref(), error);
+        }
+        if let Some(terminal) = terminal {
+            self.upsert(*terminal, workspace_id, cwd);
+        }
+    }
+
+    fn on_renamed(&mut self, terminal_id: &str, success: bool, error: Option<String>) {
+        let title = self.pending_titles.remove(terminal_id);
+        if success && let Some(title) = title {
+            for list in self.lists.values_mut() {
+                if let Some(terminal) = list
+                    .terminals
+                    .iter_mut()
+                    .find(|terminal| terminal.id == terminal_id)
+                {
+                    terminal.title = Some(title.clone());
+                }
+            }
+        }
+        if let Some(error) = error {
+            self.record_error(None, None, error);
+        }
+    }
+
+    fn on_killed(&mut self, terminal_id: &str, success: bool, error: Option<String>) {
+        if success {
+            self.forget(terminal_id);
+        }
+        if let Some(error) = error {
+            self.record_error(None, None, error);
+        }
+    }
+
+    fn on_attention(&mut self, terminal_id: &str, reason: String) {
+        if let Some(session) = self.sessions.get_mut(terminal_id) {
+            session.attention = Some(reason);
+        }
+    }
+
+    fn active_size(&self) -> Size {
+        self.active
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .map_or_else(|| Size::new(24, 80), |session| session.desired_size)
+    }
+
+    fn session_mut(&mut self, terminal_id: &str, size: Size) -> &mut TerminalSession {
+        self.sessions
+            .entry(terminal_id.to_string())
+            .or_insert_with(|| TerminalSession {
+                screen: TerminalScreen::new(size),
+                slot: None,
+                pending: Vec::new(),
+                replaying: false,
+                exited: false,
+                error: None,
+                attention: None,
+                desired_size: size,
+            })
+    }
+
+    fn replace_directory(
+        &mut self,
+        workspace_id: Option<String>,
+        cwd: Option<String>,
+        terminals: Vec<TerminalInfo>,
+    ) {
+        let key = scope_key(workspace_id.as_deref(), cwd.as_deref());
+        let mut terminals = terminals;
+        sort_terminals(&mut terminals);
+        for terminal in &terminals {
+            self.pending_titles.remove(&terminal.id);
+        }
+        let present: std::collections::BTreeSet<&str> = terminals
+            .iter()
+            .map(|terminal| terminal.id.as_str())
+            .collect();
+        let vanished: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(id, session)| !session.exited && !present.contains(id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in vanished {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.slot = None;
+                session.exited = true;
+                session.pending.clear();
+            }
+            if self.active.as_deref() == Some(id.as_str()) {
+                self.active = None;
+            }
+        }
+        self.lists.insert(
+            key,
+            TerminalList {
+                workspace_id,
+                cwd,
+                terminals,
+                last_error: None,
+            },
+        );
+    }
+
+    fn upsert(
+        &mut self,
+        terminal: TerminalInfo,
+        workspace_id: Option<String>,
+        cwd: Option<String>,
+    ) {
+        let Some(key) = self.list_key_for(workspace_id.as_deref(), cwd.as_deref()) else {
+            let key = scope_key(workspace_id.as_deref(), cwd.as_deref());
+            self.lists.insert(
+                key,
+                TerminalList {
+                    workspace_id,
+                    cwd,
+                    terminals: vec![terminal],
+                    last_error: None,
+                },
+            );
+            return;
+        };
+        if let Some(list) = self.lists.get_mut(&key) {
+            list.terminals.retain(|existing| existing.id != terminal.id);
+            list.terminals.push(terminal);
+            sort_terminals(&mut list.terminals);
+        }
+    }
+
+    fn list_key_for(&self, workspace_id: Option<&str>, cwd: Option<&str>) -> Option<String> {
+        let exact = scope_key(workspace_id, cwd);
+        if self.lists.contains_key(&exact) {
+            return Some(exact);
+        }
+        workspace_id?;
+        self.lists
+            .iter()
+            .find(|(_, list)| list.workspace_id.as_deref() == workspace_id)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn record_error(&mut self, workspace_id: Option<&str>, cwd: Option<&str>, error: String) {
+        let key = scope_key(workspace_id, cwd);
+        self.lists.entry(key).or_default().last_error = Some(error);
+    }
+
+    fn forget(&mut self, terminal_id: &str) {
+        self.sessions.remove(terminal_id);
+        for list in self.lists.values_mut() {
+            list.terminals.retain(|terminal| terminal.id != terminal_id);
+        }
+        if self.active.as_deref() == Some(terminal_id) {
+            self.active = None;
+        }
+    }
+
+    /// Feeds queued output to the parsers, at most `budget` bytes per terminal.
+    pub fn flush_output(&mut self, budget: usize) -> bool {
+        let mut changed = false;
+        for session in self.sessions.values_mut() {
+            if session.pending.is_empty() || session.exited {
+                continue;
+            }
+            let take = session.pending.len().min(budget);
+            if take == 0 {
+                continue;
+            }
+            let bytes: Vec<u8> = session.pending.drain(..take).collect();
+            session.screen.feed(&bytes);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Attaches one terminal at the measured size, detaching the previous one.
+    pub fn select(&mut self, terminal_id: &str, size: Size) -> Vec<ClientCommand> {
+        if self.active.as_deref() == Some(terminal_id) {
+            return Vec::new();
+        }
+        let mut commands = self.detach();
+        let session = self.session_mut(terminal_id, size);
+        session.desired_size = size;
+        session.screen.resize(size);
+        session.exited = false;
+        session.error = None;
+        self.active = Some(terminal_id.to_string());
+        commands.push(ClientCommand::AttachTerminal {
+            terminal_id: terminal_id.to_string(),
+            size: wire_size(size),
+        });
+        commands
+    }
+
+    /// Detaches the active terminal, if any.
+    pub fn detach(&mut self) -> Vec<ClientCommand> {
+        let Some(active) = self.active.take() else {
+            return Vec::new();
+        };
+        if let Some(session) = self.sessions.get_mut(&active) {
+            session.slot = None;
+            session.pending.clear();
+            session.replaying = false;
+        }
+        vec![ClientCommand::DetachTerminal {
+            terminal_id: active,
+        }]
+    }
+
+    /// Requests a new terminal in a workspace at the measured size.
+    pub fn create(&mut self, workspace_id: &str, cwd: &str, size: Size) -> Vec<ClientCommand> {
+        vec![ClientCommand::CreateTerminal {
+            workspace_id: workspace_id.to_string(),
+            cwd: cwd.to_string(),
+            name: None,
+            size: wire_size(size),
+        }]
+    }
+
+    /// Kills one terminal and its local session.
+    pub fn kill(&mut self, terminal_id: &str) -> Vec<ClientCommand> {
+        vec![ClientCommand::KillTerminal {
+            terminal_id: terminal_id.to_string(),
+        }]
+    }
+
+    /// Renames one terminal, remembering the title until the daemon confirms.
+    pub fn rename(&mut self, terminal_id: &str, title: &str) -> Vec<ClientCommand> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Vec::new();
+        }
+        self.pending_titles
+            .insert(terminal_id.to_string(), title.to_string());
+        vec![ClientCommand::RenameTerminal {
+            terminal_id: terminal_id.to_string(),
+            title: title.to_string(),
+        }]
+    }
+
+    /// Sends already-encoded keystrokes to the active terminal.
+    pub fn send_input(&mut self, bytes: &[u8]) -> Vec<ClientCommand> {
+        let Some(active) = self.active.as_ref() else {
+            return Vec::new();
+        };
+        let Some(session) = self.sessions.get(active) else {
+            return Vec::new();
+        };
+        if !session.attached() {
+            return Vec::new();
+        }
+        let Ok(data) = String::from_utf8(bytes.to_vec()) else {
+            return Vec::new();
+        };
+        vec![ClientCommand::TerminalInput {
+            terminal_id: active.clone(),
+            data,
+        }]
+    }
+
+    /// Records the measured size and tells the daemon, claiming ownership when asked.
+    pub fn resize(&mut self, terminal_id: &str, size: Size, claim: bool) -> Vec<ClientCommand> {
+        let Some(session) = self.sessions.get_mut(terminal_id) else {
+            return Vec::new();
+        };
+        session.desired_size = size;
+        session.screen.resize(size);
+        vec![ClientCommand::ResizeTerminal {
+            terminal_id: terminal_id.to_string(),
+            size: wire_size(size),
+            claim,
+        }]
+    }
+
+    /// Scrolls one terminal's window by a signed number of rows.
+    pub fn scroll_by(&mut self, terminal_id: &str, delta: i32) -> bool {
+        self.sessions
+            .get_mut(terminal_id)
+            .is_some_and(|session| session.screen.scroll_by(delta))
+    }
+
+    /// One session, when it exists.
+    #[must_use]
+    pub fn session(&self, terminal_id: &str) -> Option<&TerminalSession> {
+        self.sessions.get(terminal_id)
+    }
+
+    /// The directory slice for one workspace, empty when unknown.
+    #[must_use]
+    pub fn terminals_for(&self, workspace_id: Option<&str>) -> &[TerminalInfo] {
+        self.lists
+            .values()
+            .find(|list| list.workspace_id.as_deref() == workspace_id)
+            .map_or(&[], |list| list.terminals.as_slice())
+    }
+
+    /// The active terminal's session, when one is attached.
+    #[must_use]
+    pub fn active_session(&self) -> Option<&TerminalSession> {
+        self.active.as_ref().and_then(|id| self.sessions.get(id))
+    }
+}
+
+impl TerminalSession {
+    /// Whether the daemon stream for this terminal is live.
+    #[must_use]
+    pub const fn attached(&self) -> bool {
+        self.slot.is_some() && !self.exited
+    }
+
+    /// The wire size for this session.
+    #[must_use]
+    pub const fn wire_size(&self) -> TerminalSize {
+        wire_size(self.desired_size)
+    }
+}
+
+const fn wire_size(size: Size) -> TerminalSize {
+    TerminalSize {
+        rows: size.rows,
+        cols: size.cols,
+    }
+}
+
+fn sort_terminals(terminals: &mut [TerminalInfo]) {
+    terminals.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+#[cfg(test)]
+mod tests;

@@ -13,6 +13,7 @@ use paseo_proto::timeline::{AgentStreamEvent, TimelineCursor, TimelineDirection}
 use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdatePayload};
 
 use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
+use crate::terminal::state::TerminalState;
 
 pub use self::timeline::{
     AgentTimelineState, StreamingHead, TimelineFreshness, TimelineRow, TimelineRowKind,
@@ -246,7 +247,7 @@ pub struct ComposerState {
 }
 
 /// Root deterministic UI state machine.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct AppState {
     /// Current daemon connection state.
     pub connection: ConnectionStatus,
@@ -266,6 +267,8 @@ pub struct AppState {
     pub composer: ComposerState,
     /// Last general daemon/RPC error.
     pub last_error: Option<String>,
+    /// Terminal directory, sessions and the active attachment.
+    pub terminal: TerminalState,
 }
 
 impl AppState {
@@ -351,7 +354,7 @@ impl AppState {
                 self.apply_permission_resolved(&agent_id, &request_id);
                 Vec::new()
             }
-            DaemonEvent::Terminal(_) => Vec::new(),
+            DaemonEvent::Terminal(event) => self.terminal.apply(event),
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

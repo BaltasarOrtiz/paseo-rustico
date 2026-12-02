@@ -22,3 +22,5 @@ Thumbs.db
 *.exe
 *.dll
 *.lib
+# Local Pi runtime state
+.atl/

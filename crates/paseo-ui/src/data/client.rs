@@ -403,24 +403,8 @@ pub enum DaemonEvent {
         /// The stream that was released.
         subscription_id: String,
     },
-    /// A diff stream started, on the slot its frames will carry.
-    DiffSubscribed {
-        /// The stream's id.
-        subscription_id: String,
-        /// The slot its frames will carry.
-        slot: u8,
-    },
-    /// A diff subscription was refused before it started.
-    DiffRefused {
-        /// Request identifier that was refused.
-        request_id: String,
-        /// The daemon's machine code for the refusal.
-        code: paseo_proto::diff_frame::DiffErrorCode,
-        /// The human-readable reason.
-        message: String,
-    },
-    /// One complete diff revision.
-    DiffRevision(Box<crate::data::diff::Revision>),
+    /// One diff subscription, refusal or complete revision.
+    Diff(crate::data::diff::DiffEvent),
     /// One workspace's repository status.
     CheckoutStatus(Box<CheckoutStatusPayload>),
     /// One workspace's pull request and its checks.
@@ -1375,7 +1359,9 @@ async fn handle_ws_message(
             } else if let Ok(frame) = paseo_proto::diff_frame::decode(bytes.as_ref())
                 && let Some(revision) = session.diff_frames.push(frame)
             {
-                ctx.emit(DaemonEvent::DiffRevision(Box::new(revision)));
+                ctx.emit(DaemonEvent::Diff(crate::data::diff::DiffEvent::Revision(
+                    revision,
+                )));
             }
             None
         }
@@ -2652,11 +2638,11 @@ mod tests {
             })),
         )
         .expect("a diff event");
-        let DaemonEvent::DiffRefused {
+        let DaemonEvent::Diff(crate::data::diff::DiffEvent::Refused {
             request_id,
             code,
             message,
-        } = event
+        }) = event
         else {
             panic!("expected a refusal");
         };
@@ -2680,10 +2666,10 @@ mod tests {
             })),
         )
         .expect("a diff event");
-        let DaemonEvent::DiffSubscribed {
+        let DaemonEvent::Diff(crate::data::diff::DiffEvent::Subscribed {
             subscription_id,
             slot,
-        } = event
+        }) = event
         else {
             panic!("expected a started subscription");
         };

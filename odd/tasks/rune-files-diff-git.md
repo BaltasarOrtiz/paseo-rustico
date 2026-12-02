@@ -179,7 +179,7 @@ T3. Git wire: checkout status and check details, error surfacing. S2, S6, S8, S9
 T4. Explorer domain state: listing cache, lazy expansion, client pagination, hidden toggle, generation refresh, selection. S3, S9. Route: inline. Status: done (`161a9b4a1`).
     Files: `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/explorer/state/tests.rs`, `crates/paseo-ui/src/explorer/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T5. File viewer domain state: subscription lifecycle, size budget, text/image/binary/missing/error, revision. S4, S9. Route: inline. Status: pending.
+T5. File viewer domain state: subscription lifecycle, size budget, text/image/binary/missing/error, revision. S4, S9. Route: inline. Status: done (`7c4561c82`).
     Files: `crates/paseo-ui/src/files/state.rs`, `crates/paseo-ui/src/files/state/tests.rs`, `crates/paseo-ui/src/files/mod.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/lib.rs`.
 
 T6. Diff domain state: subscription per compare, revision assembly, unified-patch reconstruction and `rune_kit` parse. S5, S10, S9. Route: inline. Status: pending.
@@ -353,3 +353,13 @@ L8 (T4 done `161a9b4a1`): added `explorer::state::ExplorerState`: one workspace'
     because a generation alone cannot tell the answer of a replaced request from the current one; this is
     the only change to T1's committed surface. RED observed: 8 failed against the stubs. GREEN observed:
     164 unit + 7 loopback passed, `fmt` clean, `clippy --all-targets` 0 warnings.
+
+L9 (T5 done `7c4561c82`): added `files::state::FileState`: `open` releases the previous stream, reads with
+    `maxBytes` clamped to the daemon cap and subscribes the version; the read maps to `Loading`, `Text`
+    (highlighted only under 1 MiB and 100 000 characters), `Image` (base64 decoded in-crate, no new
+    dependency) or `Unavailable` with the daemon's own message (`Binary preview unavailable` and
+    `File not found` for the client-side cases); a revision change re-reads, and `close` releases the
+    stream. `AppState` now routes explorer answers to both the tree and the viewer, and file version
+    events to the viewer. RED observed: 9 failed against the stubs. GREEN observed: 173 unit + 7
+    loopback, `fmt` clean, `clippy --all-targets` 0 warnings after extracting `view_of` and
+    `apply_connection_loss` to keep the pedantic line limit.

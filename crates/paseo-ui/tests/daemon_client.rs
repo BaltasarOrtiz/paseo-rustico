@@ -16,6 +16,7 @@ use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
 use paseo_ui::data::client::{
     ClientCommand, ClientHandle, DaemonEvent, ReconnectPolicy, WakeCallback,
 };
+use paseo_ui::data::diff::DiffEvent;
 use paseo_ui::data::discovery::{EndpointConfig, EndpointSource, resolve_endpoint};
 use paseo_ui::data::explorer::ExplorerOutcome;
 use paseo_ui::data::terminal::TerminalEvent;
@@ -615,11 +616,13 @@ async fn diff_subscription_delivers_a_worktree_revision_as_binary_frames() {
         ignore_whitespace: false,
     }));
     let subscribed = next_matching(&mut client, |ev| match ev {
-        DaemonEvent::DiffSubscribed {
+        DaemonEvent::Diff(DiffEvent::Subscribed {
             subscription_id,
             slot,
-        } => Some((subscription_id, slot)),
-        DaemonEvent::DiffRefused { message, .. } => panic!("diff refused: {message}"),
+        }) => Some((subscription_id, slot)),
+        DaemonEvent::Diff(DiffEvent::Refused { message, .. }) => {
+            panic!("diff refused: {message}")
+        }
         _ => None,
     })
     .await;
@@ -629,7 +632,7 @@ async fn diff_subscription_delivers_a_worktree_revision_as_binary_frames() {
     );
 
     let revision = next_matching(&mut client, |ev| match ev {
-        DaemonEvent::DiffRevision(revision) => Some(revision),
+        DaemonEvent::Diff(DiffEvent::Revision(revision)) => Some(revision),
         _ => None,
     })
     .await;

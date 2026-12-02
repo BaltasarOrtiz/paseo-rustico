@@ -13,6 +13,7 @@ use paseo_proto::timeline::{AgentStreamEvent, TimelineCursor, TimelineDirection}
 use paseo_proto::workspaces::{WorkspaceDescriptor, WorkspaceUpdatePayload};
 
 use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
+use crate::diff::state::DiffState;
 use crate::explorer::state::ExplorerState;
 use crate::files::state::FileState;
 use crate::terminal::state::TerminalState;
@@ -275,6 +276,8 @@ pub struct AppState {
     pub explorer: ExplorerState,
     /// The open file, its content and its version stream.
     pub files: FileState,
+    /// The open comparison and its latest revision.
+    pub diff: DiffState,
 }
 
 impl AppState {
@@ -387,10 +390,11 @@ impl AppState {
                 subscription_id,
                 version,
             } => self.files.apply_changed(&subscription_id, &version),
+            DaemonEvent::Diff(event) => {
+                self.diff.apply(event);
+                Vec::new()
+            }
             DaemonEvent::FileUnsubscribed { .. }
-            | DaemonEvent::DiffSubscribed { .. }
-            | DaemonEvent::DiffRefused { .. }
-            | DaemonEvent::DiffRevision(_)
             | DaemonEvent::CheckoutStatus(_)
             | DaemonEvent::CheckoutPrStatus(_) => Vec::new(),
             DaemonEvent::RpcError { error, .. } => {

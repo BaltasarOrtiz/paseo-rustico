@@ -44,7 +44,30 @@ impl Revision {
     }
 }
 
-#[derive(Default)]
+/// One diff event, as the socket emits it.
+#[derive(Debug, Clone)]
+pub enum DiffEvent {
+    /// The subscription started, on the slot its frames will carry.
+    Subscribed {
+        /// The stream's id, named by the daemon.
+        subscription_id: String,
+        /// The slot its frames will carry.
+        slot: u8,
+    },
+    /// The subscription was refused before it started.
+    Refused {
+        /// Request identifier that was refused.
+        request_id: String,
+        /// The daemon's machine code for the refusal.
+        code: paseo_proto::diff_frame::DiffErrorCode,
+        /// The human-readable reason.
+        message: String,
+    },
+    /// One complete revision.
+    Revision(Revision),
+}
+
+#[derive(Debug, Clone, Default)]
 struct Partial {
     revision: u64,
     entries: Vec<Entry>,
@@ -53,7 +76,7 @@ struct Partial {
 
 /// Folds frames into revisions, one slot at a time. Frames of a revision that is not the open one
 /// are ignored, and an End without its Begin emits nothing.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Assembler {
     partials: HashMap<u8, Partial>,
 }
@@ -159,14 +182,14 @@ pub fn unsubscribe_request(subscription_id: &str) -> KnownMessage {
 #[must_use]
 pub fn subscribed(payload: DiffSubscribePayload) -> DaemonEvent {
     match payload.error {
-        Some(error) => DaemonEvent::DiffRefused {
+        Some(error) => DaemonEvent::Diff(DiffEvent::Refused {
             request_id: payload.request_id,
             code: error.code,
             message: error.message,
-        },
-        None => DaemonEvent::DiffSubscribed {
+        }),
+        None => DaemonEvent::Diff(DiffEvent::Subscribed {
             subscription_id: payload.subscription_id,
             slot: payload.slot,
-        },
+        }),
     }
 }

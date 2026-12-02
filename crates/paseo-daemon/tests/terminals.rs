@@ -757,6 +757,24 @@ async fn the_activity_route_refuses_a_foreign_token_an_unknown_terminal_and_a_ba
     .await;
     assert_eq!(wrong_token, 403);
 
+    let mut same_length = token.clone();
+    let last = same_length.pop().expect("token is not empty");
+    same_length.push(if last == 'x' { 'y' } else { 'x' });
+    let equal_length_wrong = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": same_length, "state": "running" }),
+    )
+    .await;
+    assert_eq!(equal_length_wrong, 403);
+
+    let shorter = &token[..token.len() - 1];
+    let shorter_wrong = post_activity(
+        &harness.addr,
+        json!({ "terminalId": id, "token": shorter, "state": "running" }),
+    )
+    .await;
+    assert_eq!(shorter_wrong, 403);
+
     let unknown_terminal = post_activity(
         &harness.addr,
         json!({ "terminalId": "term_unknown", "token": token, "state": "running" }),

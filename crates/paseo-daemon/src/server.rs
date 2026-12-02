@@ -444,7 +444,10 @@ async fn terminal_activity(
     let Some(terminal) = state.terminals.get(&report.terminal_id) else {
         return forbidden_activity();
     };
-    if terminal.activity_token() != report.token {
+    if !crate::ws::constant_time_eq(
+        terminal.activity_token().as_bytes(),
+        report.token.as_bytes(),
+    ) {
         return forbidden_activity();
     }
     match terminal.set_activity(report.state.into()) {

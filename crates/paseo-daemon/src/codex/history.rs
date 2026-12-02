@@ -65,7 +65,24 @@ pub fn cached_snapshot(state: &DaemonState, agent_id: &str) -> Option<Arc<Timeli
         .map(|cached| Arc::clone(&cached.snapshot))
 }
 
+/// Returns the per-agent async lock that serializes cold Codex history reads.
+fn history_lock_for(state: &DaemonState, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = state
+        .codex_history_locks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        locks
+            .entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 pub async fn snapshot_for(state: &Arc<DaemonState>, agent: &StoredAgent) -> Arc<TimelineSnapshot> {
+    // Serialize cold reads per agent so a second concurrent reader waits here and hits the warm
+    // cache below instead of issuing a second `thread/read` or replaying child rows twice.
+    let history_lock = history_lock_for(state, &agent.id);
+    let _history_guard = history_lock.lock().await;
     let previous = state
         .codex_timelines
         .lock()
@@ -156,6 +173,11 @@ pub fn invalidate(state: &DaemonState, agent_id: &str) {
 pub fn forget(state: &DaemonState, agent_id: &str) {
     state
         .codex_timelines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(agent_id);
+    state
+        .codex_history_locks
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(agent_id);
@@ -1188,6 +1210,66 @@ mod tests {
             window_of(&state, "agt_codex").is_some(),
             "a read ran again and recorded a new window"
         );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn history_locks_are_per_agent_and_cleaned_up_on_forget() {
+        use paseo_store::{DaemonConfig, PaseoHome};
+
+        let home = std::env::temp_dir().join(format!("paseo-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("home");
+        let state = DaemonState::new_with_codex(
+            PaseoHome::at(home.clone()),
+            DaemonConfig::default(),
+            "127.0.0.1:0".to_string(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let agent_b: StoredAgent = serde_json::from_value(json!({
+            "id": "agt_b",
+            "provider": "codex",
+            "cwd": "/tmp/project",
+            "createdAt": "2026-11-30T00:00:00Z",
+            "updatedAt": "2026-11-30T00:00:00Z"
+        }))
+        .expect("codex agent");
+
+        // Holding agent A's history lock must not block a concurrent read on agent B.
+        let lock_a = history_lock_for(&state, "agt_a");
+        let guard_a = lock_a.lock().await;
+        let snapshot_b =
+            tokio::time::timeout(Duration::from_secs(1), snapshot_for(&state, &agent_b))
+                .await
+                .expect("a different agent must not wait on agt_a's history lock");
+        assert!(
+            snapshot_b.rows.is_empty(),
+            "an agent with no thread serves no rows"
+        );
+        drop(guard_a);
+
+        assert!(state
+            .codex_history_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key("agt_a"));
+        assert!(state
+            .codex_history_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key("agt_b"));
+
+        forget(&state, "agt_a");
+        state.forget_bookkeeping("agt_b");
+
+        assert!(state
+            .codex_history_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&home);
     }

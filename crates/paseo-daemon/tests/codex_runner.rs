@@ -1319,3 +1319,97 @@ async fn a_reloaded_agent_rebuilds_its_children_from_history() {
         "rows = {rows:?}"
     );
 }
+
+#[tokio::test]
+async fn concurrent_cold_history_reads_do_not_duplicate_child_rows_or_thread_reads() {
+    let fixture = start_with_history(DaemonConfig::default(), Some("subagents")).await;
+    let gate = std::env::temp_dir().join(format!("paseo-hold-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&gate).expect("create the hold directory");
+    std::env::set_var("FAKE_CODEX_HOLD_HISTORY", &gate);
+
+    let mut capable = fixture.harness.connect().await;
+    handshake_with(
+        &mut capable,
+        json!({ "provider_subagents": true, "projected_subagent_timeline": true }),
+    )
+    .await;
+    let agent_id = create_codex(&mut capable, &fixture, &json!({})).await;
+    subscribe(&mut capable, &agent_id).await;
+    send_prompt(&mut capable, &agent_id, "a prompt").await;
+    collect_until_settled(&mut capable, &agent_id).await;
+
+    fs::write(gate.join("arm"), b"1").expect("arm the hold");
+    capable
+        .send(json!({ "type": "session", "message": {
+            "type": "fetch_agent_timeline_request",
+            "requestId": "cold-1",
+            "agentId": agent_id,
+        }}))
+        .await;
+    let started = gate.join("started");
+    let hold_deadline = Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            Instant::now() < hold_deadline,
+            "the fake never started the held read"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Send a second cold read while the first is in flight, then flush the socket so its
+    // spawned task is already running before the hold is released.
+    capable
+        .send(json!({ "type": "session", "message": {
+            "type": "fetch_agent_timeline_request",
+            "requestId": "cold-2",
+            "agentId": agent_id,
+        }}))
+        .await;
+    let _ = request(
+        &mut capable,
+        json!({ "type": "daemon.get_status.request", "requestId": "flush-cold-2" }),
+        "daemon.get_status.response",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    fs::write(gate.join("release"), b"1").expect("release the read");
+
+    let mut answered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while answered.len() < 2 {
+        assert!(Instant::now() < deadline, "answered = {answered:?}");
+        let message = capable.next_json().await["message"].clone();
+        if message["type"] == "fetch_agent_timeline_response" {
+            let id = message["payload"]["requestId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            answered.push(id);
+        }
+    }
+    std::env::remove_var("FAKE_CODEX_HOLD_HISTORY");
+    let _ = fs::remove_dir_all(&gate);
+
+    answered.sort();
+    assert_eq!(answered, vec!["cold-1", "cold-2"]);
+
+    let page = request(
+        &mut capable,
+        json!({
+            "type": "agent.provider_subagents.timeline.get.request",
+            "requestId": "sub-timeline",
+            "parentAgentId": agent_id,
+            "subagentId": "child-h1"
+        }),
+        "agent.provider_subagents.timeline.get.response",
+    )
+    .await;
+    assert_eq!(page["payload"]["error"], json!(null), "page = {page}");
+    let rows = page["payload"]["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "child rows duplicated: {rows:?}");
+    assert_eq!(rows[0]["item"]["text"], "the child from history");
+
+    let reads = fixture.events("thread_read");
+    assert_eq!(reads.len(), 4, "duplicate thread/read RPCs: {reads:?}");
+}

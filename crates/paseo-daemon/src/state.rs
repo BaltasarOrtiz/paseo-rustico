@@ -224,6 +224,9 @@ pub struct DaemonState {
     pub timelines: Mutex<HashMap<String, CachedTimeline>>,
     /// Codex thread readings, by agent id. A reading is served until the agent's thread changes.
     pub codex_timelines: Mutex<HashMap<String, CachedCodexHistory>>,
+    /// Per-agent async locks that serialize cold Codex history reads so concurrent readers share
+    /// one `thread/read` sequence without duplicating child rows.
+    pub codex_history_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The PTYs this daemon owns, and the events their changes produce.
     pub terminals: crate::terminal::TerminalManager,
     /// The password, when one is configured. `None` means the daemon is open, which is only
@@ -329,6 +332,7 @@ impl DaemonState {
             codex_permissions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
             codex_timelines: Mutex::new(HashMap::new()),
+            codex_history_locks: Mutex::new(HashMap::new()),
             terminals: crate::terminal::TerminalManager::at(terminal_scripts),
             password: password.filter(|value| !value.is_empty()),
             downloads: crate::transfer::DownloadTokens::new(),
@@ -494,15 +498,21 @@ impl DaemonState {
 
     /// Forgets the per-agent bookkeeping an agent that no longer exists cannot use.
     pub fn forget_bookkeeping(&self, agent_id: &str) {
-        let mut messages = self
-            .sent_messages
+        {
+            let mut messages = self
+                .sent_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut receipts = self
+                .message_receipts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            forget_agent_bookkeeping(&mut messages, &mut receipts, agent_id);
+        }
+        self.codex_history_locks
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut receipts = self
-            .message_receipts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        forget_agent_bookkeeping(&mut messages, &mut receipts, agent_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
     }
 }
 

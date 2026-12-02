@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use paseo_proto::agents::AgentUpdatePayload;
+use paseo_proto::explorer::ExplorerMode;
 use paseo_proto::hello::RejectReason;
 use paseo_proto::timeline::TimelineDirection;
 use paseo_store::{DaemonConfig, PaseoHome, PidRecord};
@@ -15,6 +16,7 @@ use paseo_ui::data::client::{
     ClientCommand, ClientHandle, DaemonEvent, ReconnectPolicy, WakeCallback,
 };
 use paseo_ui::data::discovery::{EndpointConfig, EndpointSource, resolve_endpoint};
+use paseo_ui::data::explorer::ExplorerOutcome;
 use paseo_ui::data::terminal::TerminalEvent;
 use serde_json::json;
 
@@ -483,4 +485,79 @@ async fn reconnects_cleanly_after_daemon_restart() {
     .await;
     // Drain any remaining queued events via try_recv and confirm channel closes cleanly.
     while client.try_recv().is_some() {}
+}
+
+#[tokio::test]
+async fn explorer_lists_a_directory_and_reads_a_file_over_the_socket() {
+    let home = DaemonHarness::scratch_home();
+    let cwd = seed_registry(&home);
+    std::fs::write(
+        std::path::Path::new(&cwd).join("notes.txt"),
+        "hello from the daemon",
+    )
+    .expect("write the file to read");
+    let daemon = DaemonHarness::start(home.clone(), None, "127.0.0.1:0").await;
+
+    let endpoint = resolve_endpoint(&EndpointConfig {
+        home: Some(home.clone()),
+        ..EndpointConfig::default()
+    })
+    .expect("discover pid endpoint");
+    assert_eq!(endpoint.ws_url, format!("ws://{}/ws", daemon.addr));
+
+    let (_, wake_cb) = wake_counter();
+    let mut client = ClientHandle::spawn(endpoint, wake_cb);
+    next_matching(&mut client, |ev| match ev {
+        DaemonEvent::Connected(_) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert!(client.send(ClientCommand::ReadDirectory {
+        cwd: cwd.clone(),
+        path: None,
+    }));
+    let listing = next_matching(&mut client, |ev| {
+        let DaemonEvent::Explorer(answer) = ev else {
+            return None;
+        };
+        if answer.mode != ExplorerMode::List {
+            return None;
+        }
+        match answer.outcome {
+            Ok(ExplorerOutcome::Directory(directory)) => Some(directory),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "notes.txt"),
+        "the listing must carry the file that was written"
+    );
+
+    assert!(client.send(ClientCommand::ReadFile {
+        cwd: cwd.clone(),
+        path: "notes.txt".into(),
+        max_bytes: None,
+    }));
+    let file = next_matching(&mut client, |ev| {
+        let DaemonEvent::Explorer(answer) = ev else {
+            return None;
+        };
+        if answer.mode != ExplorerMode::File {
+            return None;
+        }
+        match answer.outcome {
+            Ok(ExplorerOutcome::File(file)) => Some(file),
+            Err(error) => panic!("the file read failed: {error}"),
+            Ok(ExplorerOutcome::Directory(_)) => None,
+        }
+    })
+    .await;
+    assert_eq!(file.content.as_deref(), Some("hello from the daemon"));
+
+    assert!(client.send(ClientCommand::Disconnect));
 }

@@ -361,6 +361,11 @@ impl AppState {
                 self.terminal.apply(event);
                 Vec::new()
             }
+            // Consumed by the explorer and files domain state from ledger T4 and T5 on.
+            DaemonEvent::Explorer(_)
+            | DaemonEvent::FileSubscribed(_)
+            | DaemonEvent::FileChanged { .. }
+            | DaemonEvent::FileUnsubscribed { .. } => Vec::new(),
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

@@ -11,6 +11,7 @@ use paseo_proto::agents::{
 };
 use paseo_proto::envelope::{InboundFrame, OutboundFrame, SessionFrame};
 use paseo_proto::events::SessionEventsSetSubscriptionRequest;
+use paseo_proto::files::FileVersion;
 use paseo_proto::hello::{Auth, Capabilities, ClientType, Hello, RejectReason};
 use paseo_proto::lifecycle::{CancelAgentRequest, SendAgentMessageRequest};
 use paseo_proto::limits::{HELLO_TIMEOUT_MS, MAX_WEBSOCKET_MESSAGE_BYTES};
@@ -228,6 +229,34 @@ pub enum ClientCommand {
         /// Last line, counting from the end when negative.
         end: Option<i64>,
     },
+    /// List one directory of the selected workspace.
+    ReadDirectory {
+        /// Workspace root.
+        cwd: String,
+        /// Directory relative to `cwd`; the root when absent.
+        path: Option<String>,
+    },
+    /// Read one file inline.
+    ReadFile {
+        /// Workspace root.
+        cwd: String,
+        /// File relative to `cwd`.
+        path: String,
+        /// Refuse anything larger; clamped to the daemon's inline cap.
+        max_bytes: Option<u64>,
+    },
+    /// Watch one file's version.
+    SubscribeFile {
+        /// Workspace root.
+        cwd: String,
+        /// File relative to `cwd`.
+        path: String,
+    },
+    /// Release one file version stream.
+    UnsubscribeFile {
+        /// Stream to release.
+        subscription_id: String,
+    },
     /// Gracefully close the socket and stop reconnecting.
     Disconnect,
 }
@@ -324,6 +353,22 @@ pub enum DaemonEvent {
     },
     /// One terminal directory, stream, lifecycle or attention event.
     Terminal(TerminalEvent),
+    /// One file explorer answer: a directory listing or a file's content.
+    Explorer(Box<crate::data::explorer::ExplorerAnswer>),
+    /// A file version stream started.
+    FileSubscribed(Box<crate::data::files::FileSubscribed>),
+    /// A watched file's version changed.
+    FileChanged {
+        /// The stream the change belongs to.
+        subscription_id: String,
+        /// The file as it is now.
+        version: FileVersion,
+    },
+    /// A file version stream was released.
+    FileUnsubscribed {
+        /// The stream that was released.
+        subscription_id: String,
+    },
     /// Unmatched RPC failure returned by the daemon.
     RpcError {
         /// Request identifier that failed.
@@ -482,7 +527,11 @@ impl ClientContext {
             | ClientCommand::DetachTerminal { .. }
             | ClientCommand::TerminalInput { .. }
             | ClientCommand::ResizeTerminal { .. }
-            | ClientCommand::CaptureTerminal { .. } => {}
+            | ClientCommand::CaptureTerminal { .. }
+            | ClientCommand::ReadDirectory { .. }
+            | ClientCommand::ReadFile { .. }
+            | ClientCommand::SubscribeFile { .. }
+            | ClientCommand::UnsubscribeFile { .. } => {}
         }
         true
     }
@@ -900,8 +949,49 @@ async fn handle_command(
         | ClientCommand::CaptureTerminal { .. }) => {
             handle_terminal_stream(ctx, session, ws, command).await
         }
+        command @ (ClientCommand::ReadDirectory { .. }
+        | ClientCommand::ReadFile { .. }
+        | ClientCommand::SubscribeFile { .. }
+        | ClientCommand::UnsubscribeFile { .. }) => handle_files(ctx, ws, command).await,
         command => handle_agent_command(ctx, session, ws, command).await,
     }
+}
+
+/// Sends one explorer or file-version command. Their answers echo what they answer, so no request
+/// context is kept here.
+async fn handle_files(
+    ctx: &mut ClientContext,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let message = match command {
+        ClientCommand::ReadDirectory { cwd, path } => crate::data::explorer::list_request(
+            ctx.next_request_id("explorer"),
+            &cwd,
+            path.as_deref(),
+        ),
+        ClientCommand::ReadFile {
+            cwd,
+            path,
+            max_bytes,
+        } => crate::data::explorer::read_request(
+            ctx.next_request_id("explorer-file"),
+            &cwd,
+            &path,
+            max_bytes,
+        ),
+        ClientCommand::SubscribeFile { cwd, path } => {
+            crate::data::files::subscribe_request(ctx.next_request_id("file-sub"), &cwd, &path)
+        }
+        ClientCommand::UnsubscribeFile { subscription_id } => {
+            crate::data::files::unsubscribe_request(
+                ctx.next_request_id("file-unsub"),
+                &subscription_id,
+            )
+        }
+        _ => return Ok(()),
+    };
+    send_session(ws, message).await
 }
 
 /// Sends one agent or directory command.
@@ -1240,6 +1330,16 @@ fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<
         known @ (KnownMessage::TerminalsChanged(_)
         | KnownMessage::TerminalStreamExit(_)
         | KnownMessage::TerminalAttentionRequired(_)) => map_terminal_push(session, known),
+        KnownMessage::FileExplorerResponse(response) => {
+            Some(crate::data::explorer::answer(response.payload))
+        }
+        KnownMessage::FileSubscribeResponse(response) => {
+            Some(crate::data::files::subscribed(response.payload))
+        }
+        KnownMessage::FileUnsubscribeResponse(response) => {
+            Some(crate::data::files::unsubscribed(response.payload))
+        }
+        KnownMessage::FileUpdate(update) => Some(crate::data::files::changed(update.payload)),
         other => map_agent_message(session, other),
     }
 }
@@ -2115,5 +2215,180 @@ mod tests {
 
         assert!(session.terminal_slots.is_empty());
         assert!(session.terminal_requests.is_empty());
+    }
+
+    #[test]
+    fn a_list_request_asks_for_list_mode_without_a_path_when_rooted() {
+        assert_eq!(
+            serde_json::to_value(crate::data::explorer::list_request(
+                "explorer-1".to_string(),
+                "H:/w",
+                None
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "file_explorer_request",
+                "requestId": "explorer-1",
+                "cwd": "H:/w",
+                "mode": "list"
+            })
+        );
+    }
+
+    #[test]
+    fn a_read_request_clamps_its_budget_to_the_daemon_cap() {
+        assert_eq!(
+            serde_json::to_value(crate::data::explorer::read_request(
+                "explorer-file-1".to_string(),
+                "H:/w",
+                "big.bin",
+                Some(u64::MAX)
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "file_explorer_request",
+                "requestId": "explorer-file-1",
+                "cwd": "H:/w",
+                "path": "big.bin",
+                "mode": "file",
+                "maxBytes": crate::data::explorer::MAX_INLINE_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn a_directory_answer_maps_to_its_listing() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "file_explorer_response",
+                "payload": {
+                    "cwd": "H:/w", "path": ".", "mode": "list",
+                    "directory": { "path": ".", "entries": [
+                        { "name": "a.txt", "path": "a.txt", "kind": "file", "size": 3,
+                          "modifiedAt": "2026-12-02T00:00:00Z" }
+                    ] },
+                    "file": null, "error": null, "requestId": "explorer-1"
+                }
+            })),
+        )
+        .expect("an explorer event");
+        let DaemonEvent::Explorer(answer) = event else {
+            panic!("expected an explorer event");
+        };
+        assert_eq!(answer.cwd, "H:/w");
+        assert_eq!(answer.mode, paseo_proto::explorer::ExplorerMode::List);
+        let Ok(crate::data::explorer::ExplorerOutcome::Directory(directory)) = answer.outcome
+        else {
+            panic!("expected a directory");
+        };
+        assert_eq!(directory.entries.len(), 1);
+        assert_eq!(directory.entries[0].name, "a.txt");
+    }
+
+    #[test]
+    fn a_file_answer_keeps_its_text() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "file_explorer_response",
+                "payload": {
+                    "cwd": "H:/w", "path": "a.txt", "mode": "file",
+                    "directory": null,
+                    "file": { "path": "a.txt", "kind": "text", "encoding": "utf-8",
+                              "content": "hello", "mimeType": "text/plain", "size": 5,
+                              "modifiedAt": "2026-12-02T00:00:00Z" },
+                    "error": null, "requestId": "explorer-2"
+                }
+            })),
+        )
+        .expect("an explorer event");
+        let DaemonEvent::Explorer(answer) = event else {
+            panic!("expected an explorer event");
+        };
+        let Ok(crate::data::explorer::ExplorerOutcome::File(file)) = answer.outcome else {
+            panic!("expected a file");
+        };
+        assert_eq!(file.content.as_deref(), Some("hello"));
+        assert_eq!(file.encoding, paseo_proto::explorer::ContentEncoding::Utf8);
+    }
+
+    #[test]
+    fn an_explorer_failure_keeps_the_daemon_message() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "file_explorer_response",
+                "payload": {
+                    "cwd": "H:/w", "path": "huge.bin", "mode": "file",
+                    "directory": null, "file": null,
+                    "error": "File is too large to display", "requestId": "explorer-3"
+                }
+            })),
+        )
+        .expect("an explorer event");
+        let DaemonEvent::Explorer(answer) = event else {
+            panic!("expected an explorer event");
+        };
+        assert_eq!(answer.outcome.unwrap_err(), "File is too large to display");
+    }
+
+    #[test]
+    fn a_file_subscribe_answer_carries_its_baseline_version() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "fs.file.subscribe.response",
+                "payload": {
+                    "subscriptionId": "file-sub-1",
+                    "initial": {
+                        "status": "ready", "cwd": "H:/w", "path": "a.txt", "size": 5,
+                        "modifiedAt": "2026-12-02T00:00:00Z", "revision": "5:1",
+                        "kind": "text", "mimeType": "text/plain"
+                    },
+                    "requestId": "file-sub-req-1"
+                }
+            })),
+        )
+        .expect("a file subscription event");
+        let DaemonEvent::FileSubscribed(subscribed) = event else {
+            panic!("expected a file subscription event");
+        };
+        assert_eq!(subscribed.subscription_id, "file-sub-1");
+        assert!(matches!(
+            subscribed.version,
+            paseo_proto::files::FileVersion::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn a_file_update_push_carries_its_subscription_and_new_revision() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "fs.file.update",
+                "payload": {
+                    "subscriptionId": "file-sub-1",
+                    "version": {
+                        "status": "ready", "cwd": "H:/w", "path": "a.txt", "size": 9,
+                        "modifiedAt": "2026-12-02T00:01:00Z", "revision": "9:2",
+                        "kind": "text", "mimeType": "text/plain"
+                    }
+                }
+            })),
+        )
+        .expect("a file change event");
+        let DaemonEvent::FileChanged {
+            subscription_id,
+            version,
+        } = event
+        else {
+            panic!("expected a file change event");
+        };
+        assert_eq!(subscription_id, "file-sub-1");
+        let paseo_proto::files::FileVersion::Ready { revision, .. } = version else {
+            panic!("expected a ready version");
+        };
+        assert_eq!(revision, "9:2");
     }
 }

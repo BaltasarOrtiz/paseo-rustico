@@ -101,8 +101,10 @@ S5. Diff rules:
 S6. Git surface rules:
     - Status comes from `checkout_status_request` for the selected workspace: branch name, ahead/behind,
       dirty file count and the file list; the pane never guesses a branch from the diff.
-    - Checks come from `checkout.forge.get_check_details.request`; each check renders its name and its state,
-      and the section is absent (not an error) when the response has none.
+    - Checks come from `checkout_pr_status_request`, whose payload carries `checks: Vec<CheckoutPrCheck>`;
+      `checks_status` and the forge gate (`crates/paseo-proto/src/checkout.rs:232-235,294-300`). Each check
+      renders its name and state, and the whole section is absent (not an error) when the response carries
+      none or when no forge answers.
     - Refusals and missing remotes render the daemon's message verbatim; while the first status is in flight
       the pane shows `Checking repository...` (`git/diff-pane.tsx:1850`).
     - The pane is read-only: no commit, push, pull, merge, branch switch or discard is issued (S7).
@@ -312,3 +314,8 @@ L3 (exploration, read-only; four parallel explorers):
     - Rune at the pinned rev already ships the hard parts: `rune_kit::Tree`/`TreeModel` with expansion, filter, reveal and `context_menu`; `DiffView`/`DiffState` with Unified and Split modes, fold/expand, word changes, annotations and line selection; `syntax::highlight` with `lang_for_path`; `El::virtual_rows` with heights keyed by row key. `rune-kit`'s `syntax` feature is on by default (`rune-kit/Cargo.toml:32`).
     - Contradiction to reconcile: `guidelines/31-rune-ui-plan.md` section 6 assumes `mermaid` and `math` features are available; they are not enabled in `crates/paseo-ui/Cargo.toml`, and this phase does not need them.
     - Frames carry structured hunks, not patch text, and `FileDiff` is `#[non_exhaustive]` with private text fields (`rune-kit/src/diff/model.rs:137-152`), so the client must rebuild a patch and call `rune_kit::diff::parse` (`rune-kit/src/diff/mod.rs:19`).
+
+L4 (exploration correction, recorded the moment it was found): this daemon has no
+    `checkout.forge.get_check_details` family, unlike upstream. Checks are part of
+    `checkout_pr_status_response` (`crates/paseo-proto/src/checkout.rs:294-300`), gated on the forge CLI
+    having answered (`checkout.rs:232-235`). S6 rewritten to match; nothing else changes.

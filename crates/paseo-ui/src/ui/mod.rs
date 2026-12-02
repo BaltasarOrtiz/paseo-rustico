@@ -4,6 +4,7 @@ pub mod app;
 pub mod composer;
 pub mod shell;
 pub mod sidebar;
+pub mod terminal_palette;
 pub mod theme;
 pub mod timeline;
 

@@ -163,6 +163,13 @@ S11. Deliberate divergences, filled with evidence as each unit lands (never sile
         left edge without centring or scale-to-fit.
      5. The daemon replays only the visible screen, so the pane cannot show daemon-side scrollback; its own
         scrollback starts empty after every reattach.
+     6. `RowModel` carries no width flag, so `GridRow::cell` is never used: a wide glyph stays in the row text
+        and lands on its column only while its advance is exactly two cells, although the fills still cover both
+        columns.
+     7. A session scrolled back does not auto-follow new output; the offset stays until the user returns to the
+        bottom, which the pane offers as an explicit control.
+     8. The viewport size comes from `El::on_layout_tx` and is applied by `poll`, so the first resize claim can
+        lag one frame behind layout.
 
 S12. Closure:
     - Full verification across the root workspace (`fmt`, `clippy --workspace --all-targets`, `test --workspace
@@ -191,7 +198,7 @@ T4. Wire layer: capability negotiation, terminal commands and events, binary fra
 T5. Terminal domain state: terminal directory per workspace, attach/detach on selection, create/kill/rename results, exit and attention, scrollback offset, resize claim state. S6, S7, S10. Route: inline. Status: done (`841c968ec`).
     Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`, `crates/paseo-ui/src/state.rs`.
 
-T6. Terminal pane view: grid rendering, focus and key handling, scrollbar and scroll offset, header with title and lifecycle, empty and exited states, split into the main pane, deterministic scene. S4, S5, S7, S8, S10. Route: delegated. Status: pending.
+T6. Terminal pane view: grid rendering, focus and key handling, scrollbar and scroll offset, header with title and lifecycle, empty and exited states, split into the main pane, deterministic scene. S4, S5, S7, S8, S10. Route: delegated. Status: done (`d6a250159`).
     Files: `crates/paseo-ui/src/ui/terminal.rs`, `crates/paseo-ui/src/ui/terminal/tests.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/ui/mod.rs`.
 
 T7. End-to-end headless proof and binary probe: in-process daemon with a real PTY command, real client and Rune runtime, grid assertions and PNG, plus the `--scene terminal` probe. S10, S12. Route: delegated. Status: pending.
@@ -335,3 +342,5 @@ L8 (T4 done `3f28854f1`, delegated writer): added `data::terminal` with `decode_
 L9 (correction, `73cc86b2d`): the T3 entry claimed `clippy --all-targets` reported 0 warnings; it did not. `src/terminal/keys.rs` produced eight pedantic warnings (`struct_excessive_bools` on `Modifiers`, `similar_names` on the `mods`/`modes` bindings, `doc_markdown`) that a narrow log filter hid. Fixed by renaming the bindings, justifying the four independent modifier flags and correcting the module docs. The Ledger keeps the wrong claim above so the miss stays visible.
 
 L10 (T5 done `841c968ec`): added `terminal::state` with `TerminalState`: directory slices keyed by workspace scope, sessions with their own parser and desired size, output buffered per terminal and flushed under a per-poll budget (256 KiB default, 8 MiB hard cap), replay begin resetting the parser and replay end restoring the layout size, legacy restore keeping the current geometry, vanished terminals retired, rename titles applied only on confirmation, attention recorded, and select/detach/create/kill/rename/input/resize/scroll returning `ClientCommand`s. `AppState` gained the `terminal` field and routes `DaemonEvent::Terminal` into it. RED observed: 0 passed / 13 failed against the stub module. GREEN observed: 13 passed; full crate 125 library + 4 loopback + 1 e2e passed; `clippy --all-targets` 0 warnings. `AppState` lost its `Clone` derive because a live terminal parser is not cheaply cloneable and nothing in the crate cloned it.
+
+L11 (T6 done `d6a250159`, delegated writer): added `ui::terminal` with `TerminalPane` (row `Rc<GridRow>` cache keyed by the projected `RowModel` plus the cursor row, cell metrics from `advance("M", mono)` and the mono line height, viewport size recorded from `El::on_layout_tx`) and the pane itself: one `rune::grid` for the screen, header with title and lifecycle, empty and exited states, keyboard and paste translated from `rune::KeyEvent` through `terminal::keys`, wheel and page scrolling with a Bottom control, and `rune_kit::SplitPane` sharing the main pane with the timeline behind a toolbar toggle. `ShellState` gained `terminal_open`, `terminal_ratio` and `terminal_pane`; `poll` now flushes terminal output once per frame and dispatches the resulting commands; the `terminal` scene is built through the real `TerminalState` API. RED observed by the writer: 126 passed / 5 failed (grid mounted, key queues input, page up, exited state, empty state); a colour test was strengthened until it also failed on the rendered row. GREEN observed: 131 library tests, 4 loopback, 1 e2e. The parent then closed the S6 gap the writer left open (closing the pane only toggled a flag): `toggle_terminal` now dispatches `TerminalState::detach`, with `closing_the_pane_detaches_the_stream`; final counts 132 library + 4 loopback + 1 e2e passed, `fmt --check` clean, `clippy --all-targets` 0 warnings, `cargo build` clean, and a `--scene terminal` probe rendered a 152,216-byte PNG with 174 layout nodes and 584 instances. Framework gaps recorded in S11 entries 6-8.

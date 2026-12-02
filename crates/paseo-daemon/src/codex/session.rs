@@ -519,10 +519,18 @@ async fn setup_request(
     }
 }
 
-/// Throws away what the child wrote after a settlement: those notices belong to no turn, and
-/// reading them here would put them inside the next one.
-fn drain(session: &mut CodexSession) {
-    while session.events.try_recv().is_ok() {}
+/// Routes child-thread notifications queued outside a turn and throws away late root or
+/// unthreaded notices so they never enter the next turn.
+fn drain(session: &mut CodexSession, state: &DaemonState, agent_id: &str) {
+    let root = session.thread_id.as_deref();
+    while let Ok(note) = session.events.try_recv() {
+        let Some(named) = note.params.get("threadId").and_then(Value::as_str) else {
+            continue;
+        };
+        if root.is_some_and(|root| named != root) {
+            route_child_note(state, agent_id, &mut session.children, &note);
+        }
+    }
 }
 
 /// The turn itself, with the per-turn buffers dropped around it whatever happens.
@@ -534,7 +542,7 @@ async fn drive(
     cancelled: oneshot::Receiver<()>,
 ) -> TurnResult {
     let result = drive_turn(session, state, agent, prompt, cancelled).await;
-    drain(session);
+    drain(session, state, &agent.id);
     session.buffers.end_turn();
     result
 }
@@ -548,7 +556,7 @@ async fn drive_turn(
     cancelled: oneshot::Receiver<()>,
 ) -> TurnResult {
     let mut cancelled = cancelled;
-    drain(session);
+    drain(session, state, &agent.id);
     if cancelled.try_recv().is_ok() {
         return TurnResult::Canceled;
     }
@@ -784,7 +792,7 @@ impl TurnFlow<'_> {
         match interrupt(self.transport, self.thread_id, &turn_id).await {
             Interrupt::Accepted => self.phase = CancelPhase::Sent,
             Interrupt::AlreadyIdle => {
-                drain_queued(events, pending, self.thread_id);
+                drain_queued(events, pending);
                 self.phase = CancelPhase::Confirmed;
             }
             Interrupt::Failed(error) => tracing::warn!(%error, "codex interrupt failed"),
@@ -927,16 +935,14 @@ async fn handle_note(
     None
 }
 
-/// Moves the notifications already waiting for this thread out of the channel.
+/// Moves every queued notification out of the channel so the event loop routes child notices and
+/// applies any root completion before settling the cancel.
 fn drain_queued(
     events: &mut UnboundedReceiver<CodexNotification>,
     pending: &mut VecDeque<CodexNotification>,
-    thread_id: &str,
 ) {
     while let Ok(note) = events.try_recv() {
-        if for_this_thread(&note.params, thread_id) {
-            pending.push_back(note);
-        }
+        pending.push_back(note);
     }
 }
 
@@ -1016,17 +1022,6 @@ fn settle_turn(params: &Value, usage: Option<AgentUsage>) -> TurnResult {
         "interrupted" => TurnResult::Canceled,
         _ => TurnResult::Completed(usage),
     }
-}
-
-/// Whether a notification belongs to this session's thread.
-///
-/// A notification without a `threadId` keeps the old behaviour and is ours; one naming another
-/// thread belongs to a child thread and must not touch this turn.
-fn for_this_thread(params: &Value, thread_id: &str) -> bool {
-    params
-        .get("threadId")
-        .and_then(Value::as_str)
-        .is_none_or(|named| named == thread_id)
 }
 
 fn emit_event(state: &DaemonState, agent_id: &str, event: AgentStreamEvent) {
@@ -1997,6 +1992,29 @@ mod tests {
         turn
     }
 
+    fn child_timeline_items(
+        state: &DaemonState,
+        agent_id: &str,
+        child_id: &str,
+    ) -> Vec<TimelineItem> {
+        state
+            .provider_subagents
+            .timeline_page(
+                &paseo_proto::provider_subagents::ProviderSubagentTimelineRequest {
+                    request_id: "r".to_string(),
+                    parent_agent_id: agent_id.to_string(),
+                    subagent_id: child_id.to_string(),
+                    direction: None,
+                    cursor: None,
+                    limit: None,
+                },
+            )
+            .rows
+            .into_iter()
+            .map(|row| row.item)
+            .collect()
+    }
+
     #[test]
     fn the_legacy_channel_only_establishes_a_child_route() {
         let (state, _scratch) = temp_state(None);
@@ -2622,6 +2640,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn already_idle_interrupt_routes_queued_child_notifications() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let (cancel, handle) = spawn_turn(
+            &state,
+            &agent,
+            shared(transport, events, Some("thr_1")),
+            "hello",
+        );
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/started",
+            json!({ "threadId": "thr_1", "turn": { "id": "turn_1" } }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "threadId": "thr_1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "act_1",
+                    "kind": "started",
+                    "agentThreadId": "child_1",
+                    "agentPath": "/root/research"
+                }
+            }),
+        );
+        match next_event(&mut notices).await {
+            AgentStreamEvent::Timeline {
+                item: TimelineItem::ToolCall(card),
+                ..
+            } => assert_eq!(card.call_id, "act_1"),
+            other => panic!("expected child registration card, got {other:?}"),
+        }
+        assert_eq!(
+            state.provider_subagents.list(&agent.id)[0].status,
+            ProviderSubagentStatus::Running
+        );
+
+        cancel.send(()).expect("cancel");
+        let interrupt = expect(&mut server, "turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn_1");
+        server.notify(
+            "item/completed",
+            json!({
+                "threadId": "child_1",
+                "item": { "type": "agentMessage", "id": "msg_1", "text": "child finished" }
+            }),
+        );
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "child_1", "turn": { "status": "completed" } }),
+        );
+        server.send(json!({
+            "id": interrupt["id"].clone(),
+            "error": { "code": -32600, "message": "no active turn to interrupt" },
+        }));
+        assert_eq!(handle.await.unwrap(), TurnResult::Canceled);
+
+        let listed = state.provider_subagents.list(&agent.id);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "child_1");
+        assert_eq!(listed[0].status, ProviderSubagentStatus::Completed);
+        let rows = child_timeline_items(&state, &agent.id, "child_1");
+        assert_eq!(rows.len(), 1, "child rows = {rows:?}");
+        match &rows[0] {
+            TimelineItem::AssistantMessage { text, .. } => assert_eq!(text, "child finished"),
+            other => panic!("expected child assistant message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_server_request_resolution_cancels_the_pending_elicitation() {
         use paseo_proto::permissions::{PermissionRequest, PermissionResponse};
 
@@ -3089,6 +3183,87 @@ mod tests {
             notices.try_recv().is_err(),
             "a notification queued after a settle must not be processed in the next turn"
         );
+    }
+
+    #[tokio::test]
+    async fn child_notifications_queued_between_turns_are_routed_by_drain() {
+        let (state, _scratch) = temp_state(None);
+        let agent = codex_agent();
+        state.agents.write().await.push(agent.clone());
+        let mut notices = state.agent_events.subscribe();
+        let (client, mut server) = FakeServer::start();
+        let (transport, events) = open(client, &mut server).await;
+        let session = shared(transport.clone(), events, Some("thr_1"));
+
+        let (_cancel, first) = spawn_turn(&state, &agent, Arc::clone(&session), "one");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "item/completed",
+            json!({
+                "threadId": "thr_1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "act_1",
+                    "kind": "started",
+                    "agentThreadId": "child_1",
+                    "agentPath": "/root/research"
+                }
+            }),
+        );
+        let _ = next_event(&mut notices).await;
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_1", "turn": { "status": "completed" } }),
+        );
+        assert_eq!(first.await.unwrap(), TurnResult::Completed(None));
+
+        // Queue a late root delta (must stay dropped) alongside child notifications (must route).
+        server.notify(
+            "item/agentMessage/delta",
+            json!({ "threadId": "thr_1", "itemId": "stale", "delta": "late root" }),
+        );
+        server.notify(
+            "item/agentMessage/delta",
+            json!({ "itemId": "stale_unthreaded", "delta": "late unthreaded" }),
+        );
+        server.notify(
+            "item/completed",
+            json!({
+                "threadId": "child_1",
+                "item": { "type": "agentMessage", "id": "msg_between", "text": "between turns" }
+            }),
+        );
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "child_1", "turn": { "status": "completed" } }),
+        );
+        let (probe, ()) = tokio::join!(transport.request("thread/loaded/list", json!({})), async {
+            let request = expect(&mut server, "thread/loaded/list").await;
+            server.respond(&request, json!({}));
+        });
+        probe.expect("probe request");
+
+        let (_cancel, second) = spawn_turn(&state, &agent, session, "two");
+        start_turn_on_thread(&mut server, json!({ "data": ["thr_1"] })).await;
+        server.notify(
+            "turn/completed",
+            json!({ "threadId": "thr_1", "turn": { "status": "completed" } }),
+        );
+        assert_eq!(second.await.unwrap(), TurnResult::Completed(None));
+
+        assert!(
+            notices.try_recv().is_err(),
+            "late root and unthreaded deltas must stay dropped"
+        );
+        let listed = state.provider_subagents.list(&agent.id);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, ProviderSubagentStatus::Completed);
+        let rows = child_timeline_items(&state, &agent.id, "child_1");
+        assert_eq!(rows.len(), 1, "child rows = {rows:?}");
+        match &rows[0] {
+            TimelineItem::AssistantMessage { text, .. } => assert_eq!(text, "between turns"),
+            other => panic!("expected child assistant message, got {other:?}"),
+        }
     }
 
     #[tokio::test]

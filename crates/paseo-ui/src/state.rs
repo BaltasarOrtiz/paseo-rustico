@@ -1,6 +1,6 @@
 //! Pure, Rune-independent domain state machine and projected timeline reducer.
 
-mod fixtures;
+pub(crate) mod fixtures;
 mod timeline;
 
 use std::cmp::Ordering;

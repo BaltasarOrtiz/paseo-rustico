@@ -9,6 +9,7 @@ use paseo_proto::WS_PROTOCOL_VERSION;
 use paseo_proto::agents::{
     AgentDirectoryEntry, AgentSnapshot, AgentUpdatePayload, FetchAgentsRequest, Subscribe,
 };
+use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::envelope::{InboundFrame, OutboundFrame, SessionFrame};
 use paseo_proto::events::SessionEventsSetSubscriptionRequest;
 use paseo_proto::files::FileVersion;
@@ -257,6 +258,24 @@ pub enum ClientCommand {
         /// Stream to release.
         subscription_id: String,
     },
+    /// Watch one comparison; its patch follows as binary frames.
+    SubscribeDiff {
+        /// Workspace root the comparison runs in.
+        cwd: String,
+        /// The old side.
+        base: DiffEndpoint,
+        /// The new side.
+        head: DiffEndpoint,
+        /// Compare from the merge base of the two sides.
+        merge_base: bool,
+        /// Ignore whitespace changes.
+        ignore_whitespace: bool,
+    },
+    /// Release one diff stream.
+    UnsubscribeDiff {
+        /// Stream to release.
+        subscription_id: String,
+    },
     /// Gracefully close the socket and stop reconnecting.
     Disconnect,
 }
@@ -369,6 +388,24 @@ pub enum DaemonEvent {
         /// The stream that was released.
         subscription_id: String,
     },
+    /// A diff stream started, on the slot its frames will carry.
+    DiffSubscribed {
+        /// The stream's id.
+        subscription_id: String,
+        /// The slot its frames will carry.
+        slot: u8,
+    },
+    /// A diff subscription was refused before it started.
+    DiffRefused {
+        /// Request identifier that was refused.
+        request_id: String,
+        /// The daemon's machine code for the refusal.
+        code: paseo_proto::diff_frame::DiffErrorCode,
+        /// The human-readable reason.
+        message: String,
+    },
+    /// One complete diff revision.
+    DiffRevision(Box<crate::data::diff::Revision>),
     /// Unmatched RPC failure returned by the daemon.
     RpcError {
         /// Request identifier that failed.
@@ -531,7 +568,9 @@ impl ClientContext {
             | ClientCommand::ReadDirectory { .. }
             | ClientCommand::ReadFile { .. }
             | ClientCommand::SubscribeFile { .. }
-            | ClientCommand::UnsubscribeFile { .. } => {}
+            | ClientCommand::UnsubscribeFile { .. }
+            | ClientCommand::SubscribeDiff { .. }
+            | ClientCommand::UnsubscribeDiff { .. } => {}
         }
         true
     }
@@ -541,6 +580,7 @@ impl ClientContext {
 struct SessionState {
     pending_sends: HashMap<String, (String, String)>,
     active_timeline_sub_id: Option<String>,
+    diff_frames: crate::data::diff::Assembler,
     /// Slot to terminal id, as `subscribe_terminal_response` reported them.
     terminal_slots: HashMap<u8, String>,
     /// In-flight terminal requests, so an answer carries the scope it was asked for.
@@ -590,6 +630,7 @@ impl SessionState {
     fn begin_session(&mut self) {
         self.terminal_slots.clear();
         self.terminal_requests.clear();
+        self.diff_frames.clear();
     }
 
     /// Maps an unmatched terminal `RpcError` to the failure event of the request it answers.
@@ -953,8 +994,40 @@ async fn handle_command(
         | ClientCommand::ReadFile { .. }
         | ClientCommand::SubscribeFile { .. }
         | ClientCommand::UnsubscribeFile { .. }) => handle_files(ctx, ws, command).await,
+        command @ (ClientCommand::SubscribeDiff { .. } | ClientCommand::UnsubscribeDiff { .. }) => {
+            handle_diff(ctx, ws, command).await
+        }
         command => handle_agent_command(ctx, session, ws, command).await,
     }
+}
+
+/// Sends one diff command. The subscription answer is mapped like any other session message.
+async fn handle_diff(
+    ctx: &mut ClientContext,
+    ws: &mut WsStream,
+    command: ClientCommand,
+) -> Result<(), String> {
+    let message = match command {
+        ClientCommand::SubscribeDiff {
+            cwd,
+            base,
+            head,
+            merge_base,
+            ignore_whitespace,
+        } => crate::data::diff::subscribe_request(
+            ctx.next_request_id("diff-sub"),
+            &cwd,
+            base,
+            head,
+            merge_base,
+            ignore_whitespace,
+        ),
+        ClientCommand::UnsubscribeDiff { subscription_id } => {
+            crate::data::diff::unsubscribe_request(&subscription_id)
+        }
+        _ => return Ok(()),
+    };
+    send_session(ws, message).await
 }
 
 /// Sends one explorer or file-version command. Their answers echo what they answer, so no request
@@ -1262,6 +1335,10 @@ async fn handle_ws_message(
                 for event in frame_events(&session.terminal_slots, frame) {
                     ctx.emit(event);
                 }
+            } else if let Ok(frame) = paseo_proto::diff_frame::decode(bytes.as_ref())
+                && let Some(revision) = session.diff_frames.push(frame)
+            {
+                ctx.emit(DaemonEvent::DiffRevision(Box::new(revision)));
             }
             None
         }
@@ -1340,6 +1417,9 @@ fn map_known_message(session: &mut SessionState, known: KnownMessage) -> Option<
             Some(crate::data::files::unsubscribed(response.payload))
         }
         KnownMessage::FileUpdate(update) => Some(crate::data::files::changed(update.payload)),
+        KnownMessage::DiffSubscribeResponse(response) => {
+            Some(crate::data::diff::subscribed(response.payload))
+        }
         other => map_agent_message(session, other),
     }
 }
@@ -2390,5 +2470,215 @@ mod tests {
             panic!("expected a ready version");
         };
         assert_eq!(revision, "9:2");
+    }
+    fn entry(path: &str) -> paseo_proto::diff_frame::Entry {
+        paseo_proto::diff_frame::Entry {
+            path: path.to_string(),
+            old_path: None,
+            change: paseo_proto::diff_frame::Change::Modified,
+            content: paseo_proto::diff_frame::Content::Text,
+            additions: 1,
+            deletions: 0,
+            body: true,
+        }
+    }
+
+    fn body(path: &str, text: &str) -> paseo_proto::diff_frame::Body {
+        paseo_proto::diff_frame::Body {
+            path: path.to_string(),
+            hunks: vec![paseo_proto::diff_frame::Hunk {
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 2,
+                lines: vec![paseo_proto::diff_frame::Line {
+                    kind: paseo_proto::diff_frame::LineKind::Add,
+                    content: text.to_string(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_revision_folds_begin_bodies_and_end() {
+        let mut assembler = crate::data::diff::Assembler::new();
+        assert!(
+            assembler
+                .push(paseo_proto::diff_frame::DiffFrame::Begin {
+                    slot: 3,
+                    revision: 1,
+                    base_revision: 0,
+                    base_sha: "aaa".into(),
+                    head_sha: String::new(),
+                    merge_base_sha: String::new(),
+                    entries: vec![entry("a.txt")],
+                })
+                .is_none(),
+            "a Begin only opens the revision"
+        );
+        assert!(
+            assembler
+                .push(paseo_proto::diff_frame::DiffFrame::Bodies {
+                    slot: 3,
+                    revision: 1,
+                    files: vec![body("a.txt", "+hello")],
+                })
+                .is_none(),
+            "Bodies only accumulate"
+        );
+        let revision = assembler
+            .push(paseo_proto::diff_frame::DiffFrame::End {
+                slot: 3,
+                revision: 1,
+                diff_too_large: false,
+                omitted: Vec::new(),
+                error: None,
+            })
+            .expect("the End commits the revision");
+        assert_eq!(revision.slot, 3);
+        assert_eq!(revision.revision, 1);
+        assert_eq!(revision.entries.len(), 1);
+        assert_eq!(
+            revision
+                .hunks("a.txt")
+                .map(<[paseo_proto::diff_frame::Hunk]>::len),
+            Some(1)
+        );
+        assert!(!revision.diff_too_large);
+    }
+
+    #[test]
+    fn bodies_of_another_revision_are_ignored() {
+        let mut assembler = crate::data::diff::Assembler::new();
+        assembler.push(paseo_proto::diff_frame::DiffFrame::Begin {
+            slot: 1,
+            revision: 2,
+            base_revision: 0,
+            base_sha: String::new(),
+            head_sha: String::new(),
+            merge_base_sha: String::new(),
+            entries: vec![entry("a.txt")],
+        });
+        assembler.push(paseo_proto::diff_frame::DiffFrame::Bodies {
+            slot: 1,
+            revision: 1,
+            files: vec![body("a.txt", "+stale")],
+        });
+        let revision = assembler
+            .push(paseo_proto::diff_frame::DiffFrame::End {
+                slot: 1,
+                revision: 2,
+                diff_too_large: true,
+                omitted: vec!["huge.bin".into()],
+                error: None,
+            })
+            .expect("the matching End commits the revision");
+        assert!(revision.hunks("a.txt").is_none());
+        assert!(revision.diff_too_large);
+        assert_eq!(revision.omitted, vec!["huge.bin".to_string()]);
+    }
+
+    #[test]
+    fn an_end_without_a_begin_emits_nothing() {
+        let mut assembler = crate::data::diff::Assembler::new();
+        assert!(
+            assembler
+                .push(paseo_proto::diff_frame::DiffFrame::End {
+                    slot: 9,
+                    revision: 1,
+                    diff_too_large: false,
+                    omitted: Vec::new(),
+                    error: None,
+                })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_refused_subscribe_answer_keeps_the_code_and_message() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "diff.subscribe.response",
+                "payload": {
+                    "requestId": "diff-sub-1",
+                    "subscriptionId": "",
+                    "slot": 0,
+                    "error": { "code": "NOT_GIT_REPO", "message": "not a repository" }
+                }
+            })),
+        )
+        .expect("a diff event");
+        let DaemonEvent::DiffRefused {
+            request_id,
+            code,
+            message,
+        } = event
+        else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(request_id, "diff-sub-1");
+        assert_eq!(code, paseo_proto::diff_frame::DiffErrorCode::NotGitRepo);
+        assert_eq!(message, "not a repository");
+    }
+
+    #[test]
+    fn a_started_subscribe_answer_carries_its_slot() {
+        let event = map_known_message(
+            &mut SessionState::default(),
+            known(serde_json::json!({
+                "type": "diff.subscribe.response",
+                "payload": {
+                    "requestId": "diff-sub-1",
+                    "subscriptionId": "diff-sub-1",
+                    "slot": 7,
+                    "error": null
+                }
+            })),
+        )
+        .expect("a diff event");
+        let DaemonEvent::DiffSubscribed {
+            subscription_id,
+            slot,
+        } = event
+        else {
+            panic!("expected a started subscription");
+        };
+        assert_eq!(subscription_id, "diff-sub-1");
+        assert_eq!(slot, 7);
+    }
+
+    #[test]
+    fn a_diff_request_serializes_both_endpoints() {
+        assert_eq!(
+            serde_json::to_value(crate::data::diff::subscribe_request(
+                "diff-sub-1".to_string(),
+                "H:/w",
+                paseo_proto::diff::DiffEndpoint::Rev { rev: "HEAD".into() },
+                paseo_proto::diff::DiffEndpoint::Worktree,
+                false,
+                true,
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "type": "diff.subscribe.request",
+                "requestId": "diff-sub-1",
+                "cwd": "H:/w",
+                "base": { "kind": "rev", "rev": "HEAD" },
+                "head": { "kind": "worktree" },
+                "ignoreWhitespace": true
+            })
+        );
+    }
+
+    #[test]
+    fn unsubscribing_a_diff_carries_no_request_id() {
+        assert_eq!(
+            serde_json::to_value(crate::data::diff::unsubscribe_request("diff-sub-1")).unwrap(),
+            serde_json::json!({
+                "type": "diff.unsubscribe.request",
+                "subscriptionId": "diff-sub-1"
+            })
+        );
     }
 }

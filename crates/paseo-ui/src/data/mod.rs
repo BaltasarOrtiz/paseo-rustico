@@ -1,6 +1,7 @@
 //! Local daemon discovery and non-TLS WebSocket client.
 
 pub mod client;
+pub mod diff;
 pub mod discovery;
 pub mod explorer;
 pub mod files;

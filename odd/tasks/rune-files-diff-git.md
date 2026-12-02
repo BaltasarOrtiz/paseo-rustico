@@ -166,7 +166,7 @@ S11. Closure:
 
 ## Tasks
 
-T1. Explorer and file-version wire: typed requests, answers and pushes, subscription ids, revision, caps. S2, S8, S9. Route: inline. Status: pending.
+T1. Explorer and file-version wire: typed requests, answers and pushes, subscription ids, revision, caps. S2, S8, S9. Route: inline. Status: done (`7787d4c77`).
     Files: `crates/paseo-ui/src/data/explorer.rs`, `crates/paseo-ui/src/data/files.rs`, `crates/paseo-ui/src/data/client.rs`, `crates/paseo-ui/src/data/mod.rs`, `crates/paseo-ui/tests/daemon_client.rs`.
 
 T2. Diff wire and binary frame decode: subscribe/unsubscribe, slot map, LEB128 revision, Begin/Bodies/End assembly, too-large and omitted. S2, S5, S8, S9. Route: inline. Status: pending.
@@ -319,3 +319,12 @@ L4 (exploration correction, recorded the moment it was found): this daemon has n
     `checkout.forge.get_check_details` family, unlike upstream. Checks are part of
     `checkout_pr_status_response` (`crates/paseo-proto/src/checkout.rs:294-300`), gated on the forge CLI
     having answered (`checkout.rs:232-235`). S6 rewritten to match; nothing else changes.
+
+L5 (T1 done `7787d4c77`): added `data::explorer` (list and read requests with the read clamped to
+    `MAX_INLINE_BYTES`, and the answer mapped to an outcome carrying cwd, path and mode) and
+    `data::files` (subscribe/unsubscribe requests, plus the subscription, change and release events),
+    four `ClientCommand` variants with a `handle_files` dispatcher, and four `DaemonEvent` variants
+    routed from `map_known_message`. RED observed: 138 passed / 7 failed, each new unit test panicking
+    in its stub. GREEN observed: 145 unit + 5 loopback passed, where the new loopback test lists a real
+    directory and reads a real file through an in-process daemon; `fmt` clean, `clippy --all-targets`
+    0 warnings.

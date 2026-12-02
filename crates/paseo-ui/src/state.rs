@@ -365,7 +365,10 @@ impl AppState {
             DaemonEvent::Explorer(_)
             | DaemonEvent::FileSubscribed(_)
             | DaemonEvent::FileChanged { .. }
-            | DaemonEvent::FileUnsubscribed { .. } => Vec::new(),
+            | DaemonEvent::FileUnsubscribed { .. }
+            | DaemonEvent::DiffSubscribed { .. }
+            | DaemonEvent::DiffRefused { .. }
+            | DaemonEvent::DiffRevision(_) => Vec::new(),
             DaemonEvent::RpcError { error, .. } => {
                 self.last_error = Some(error);
                 Vec::new()

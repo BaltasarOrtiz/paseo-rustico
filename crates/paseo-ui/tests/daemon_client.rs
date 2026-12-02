@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use paseo_proto::agents::AgentUpdatePayload;
+use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::explorer::ExplorerMode;
 use paseo_proto::hello::RejectReason;
 use paseo_proto::timeline::TimelineDirection;
@@ -558,6 +559,88 @@ async fn explorer_lists_a_directory_and_reads_a_file_over_the_socket() {
     })
     .await;
     assert_eq!(file.content.as_deref(), Some("hello from the daemon"));
+
+    assert!(client.send(ClientCommand::Disconnect));
+}
+
+fn run_git(cwd: &str, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Paseo Test")
+        .env("GIT_AUTHOR_EMAIL", "test@paseo.invalid")
+        .env("GIT_COMMITTER_NAME", "Paseo Test")
+        .env("GIT_COMMITTER_EMAIL", "test@paseo.invalid")
+        .status()
+        .expect("git must be runnable");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+#[tokio::test]
+async fn diff_subscription_delivers_a_worktree_revision_as_binary_frames() {
+    let home = DaemonHarness::scratch_home();
+    let cwd = seed_registry(&home);
+    std::fs::write(std::path::Path::new(&cwd).join("tracked.txt"), "one\n")
+        .expect("write the tracked file");
+    run_git(&cwd, &["init"]);
+    run_git(&cwd, &["add", "tracked.txt"]);
+    run_git(&cwd, &["commit", "-m", "init"]);
+
+    std::fs::write(std::path::Path::new(&cwd).join("tracked.txt"), "two\n")
+        .expect("modify the tracked file");
+
+    let daemon = DaemonHarness::start(home.clone(), None, "127.0.0.1:0").await;
+    let endpoint = resolve_endpoint(&EndpointConfig {
+        home: Some(home.clone()),
+        ..EndpointConfig::default()
+    })
+    .expect("discover pid endpoint");
+    assert_eq!(endpoint.ws_url, format!("ws://{}/ws", daemon.addr));
+
+    let (_, wake_cb) = wake_counter();
+    let mut client = ClientHandle::spawn(endpoint, wake_cb);
+    next_matching(&mut client, |ev| match ev {
+        DaemonEvent::Connected(_) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert!(client.send(ClientCommand::SubscribeDiff {
+        cwd: cwd.clone(),
+        base: DiffEndpoint::Rev { rev: "HEAD".into() },
+        head: DiffEndpoint::Worktree,
+        merge_base: false,
+        ignore_whitespace: false,
+    }));
+    let subscribed = next_matching(&mut client, |ev| match ev {
+        DaemonEvent::DiffSubscribed {
+            subscription_id,
+            slot,
+        } => Some((subscription_id, slot)),
+        DaemonEvent::DiffRefused { message, .. } => panic!("diff refused: {message}"),
+        _ => None,
+    })
+    .await;
+    assert!(
+        !subscribed.0.is_empty(),
+        "the daemon names the stream itself, so the answer must carry a non-empty id"
+    );
+
+    let revision = next_matching(&mut client, |ev| match ev {
+        DaemonEvent::DiffRevision(revision) => Some(revision),
+        _ => None,
+    })
+    .await;
+    assert_eq!(revision.slot, subscribed.1);
+    assert_eq!(revision.entries.len(), 1);
+    assert_eq!(revision.entries[0].path, "tracked.txt");
+    assert!(
+        revision
+            .hunks("tracked.txt")
+            .is_some_and(|hunks| !hunks.is_empty()),
+        "the revision must carry the hunks of the modified file"
+    );
+    assert!(!revision.diff_too_large);
 
     assert!(client.send(ClientCommand::Disconnect));
 }

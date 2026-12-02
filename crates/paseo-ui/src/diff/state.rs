@@ -142,6 +142,12 @@ impl DiffState {
     pub fn update(&self) -> &DiffUpdate {
         &self.update
     }
+
+    /// The number of the last completed revision, `0` before the first one lands.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 #[cfg(test)]

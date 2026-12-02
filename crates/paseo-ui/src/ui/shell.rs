@@ -7,19 +7,40 @@ use rune_kit::{Button, Kit, PaneState, SplitPane, SplitView, Toolbar};
 
 use super::app;
 use super::composer::composer;
+use super::diff::diff_pane;
+use super::explorer::explorer_pane;
+use super::file_view::file_view_pane;
+use super::git::git_pane;
 use super::sidebar::sidebar;
 use super::terminal::{TerminalPane, terminal_pane};
 use super::theme;
 use super::timeline::timeline;
 use super::{
-    MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY, TERMINAL_SPLIT_KEY,
+    FILES_SPLIT_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, PANEL_DIFF_KEY, PANEL_FILES_KEY,
+    PANEL_GIT_KEY, PANEL_TIMELINE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY, TERMINAL_SPLIT_KEY,
     TERMINAL_TOGGLE_KEY, THEME_TOGGLE_KEY,
 };
 use crate::data::client::{ClientCommand, ClientHandle};
+use crate::diff::state::DiffUpdate;
 use crate::state::{AppState, DEFAULT_TIMELINE_LIMIT, agent_display_title};
 use crate::terminal::Size;
 use crate::terminal::keys::{InputModes, KeyPress, Modifiers, encode_key, encode_paste};
+use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
+
+/// Which surface the main pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Panel {
+    /// The agent conversation.
+    #[default]
+    Timeline,
+    /// The workspace's file tree and the open file.
+    Files,
+    /// The working-tree comparison.
+    Diff,
+    /// The repository status and its checks.
+    Git,
+}
 
 /// Application state owned by the Rune runtime.
 pub struct ShellState {
@@ -47,6 +68,20 @@ pub struct ShellState {
     pub terminal_pane: TerminalPane,
     /// The diff view model `rune_kit` renders, kept in sync from `app.diff`.
     pub diff_view: rune_kit::diff::DiffState,
+    /// Surface shown in the main pane.
+    pub panel: Panel,
+    /// Share of the files panel the explorer takes.
+    pub files_ratio: f32,
+    /// Workspace whose explorer root was already requested.
+    subscribed_explorer: Option<String>,
+    /// Workspace whose repository status was already requested.
+    subscribed_git: Option<String>,
+    /// Workspace whose comparison was already subscribed.
+    subscribed_diff: Option<String>,
+    /// File the viewer was last asked to open.
+    open_file: Option<String>,
+    /// Revision mirrored into `diff_view`.
+    synced_diff_revision: u64,
     /// Workspace whose terminal directory was already requested.
     pub subscribed_terminals: Option<Option<String>>,
     /// Resize waiting for the debounce window.
@@ -76,6 +111,13 @@ impl ShellState {
             terminal_ratio: 0.62,
             terminal_pane: TerminalPane::default(),
             diff_view: rune_kit::diff::DiffState::new(Vec::new()),
+            panel: Panel::Timeline,
+            files_ratio: 0.32,
+            subscribed_explorer: None,
+            subscribed_git: None,
+            subscribed_diff: None,
+            open_file: None,
+            synced_diff_revision: 0,
             subscribed_terminals: None,
             pending_terminal_resize: None,
             terminal_resize_due: 0.0,
@@ -341,6 +383,87 @@ impl ShellState {
         true
     }
 
+    /// Switches the surface the main pane shows.
+    pub fn show_panel(&mut self, panel: Panel) {
+        self.panel = panel;
+    }
+
+    /// Keeps the explorer, the viewer, the comparison and the git surface pointed at the selected
+    /// workspace, and mirrors each completed revision into the `rune_kit` view model.
+    pub fn sync_panes(&mut self) -> bool {
+        if !self.app.connection.is_online() {
+            return false;
+        }
+        let Some(cwd) = self
+            .app
+            .selected_workspace()
+            .map(|workspace| workspace.workspace_directory.clone())
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if self.subscribed_explorer.as_deref() != Some(cwd.as_str()) {
+            self.subscribed_explorer = Some(cwd.clone());
+            self.open_file = None;
+            for command in self.app.files.close() {
+                self.dispatch(command);
+            }
+            for command in self.app.explorer.open_scope(&cwd) {
+                self.dispatch(command);
+            }
+            changed = true;
+        }
+        if self.subscribed_git.as_deref() != Some(cwd.as_str()) {
+            self.subscribed_git = Some(cwd.clone());
+            for command in self.app.git.refresh(&cwd) {
+                self.dispatch(command);
+            }
+            changed = true;
+        }
+        if let Some(path) = self.app.explorer.selected().map(str::to_string)
+            && self.open_file.as_deref() != Some(path.as_str())
+        {
+            self.open_file = Some(path.clone());
+            for command in self.app.files.open(&cwd, &path, None) {
+                self.dispatch(command);
+            }
+            changed = true;
+        }
+        if self.panel == Panel::Diff && self.subscribed_diff.as_deref() != Some(cwd.as_str()) {
+            self.subscribed_diff = Some(cwd.clone());
+            for command in self.app.diff.open(
+                &cwd,
+                DiffEndpoint::Rev {
+                    rev: "HEAD".to_string(),
+                },
+                DiffEndpoint::Worktree,
+                false,
+            ) {
+                self.dispatch(command);
+            }
+            changed = true;
+        }
+        if self.sync_diff_view() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Mirrors the latest completed revision into the `rune_kit` view model.
+    pub fn sync_diff_view(&mut self) -> bool {
+        let revision = self.app.diff.revision();
+        if revision == self.synced_diff_revision {
+            return false;
+        }
+        let files = match self.app.diff.update() {
+            DiffUpdate::Ready { files, .. } => files.clone(),
+            DiffUpdate::Idle | DiffUpdate::Loading | DiffUpdate::Failed { .. } => Vec::new(),
+        };
+        self.synced_diff_revision = revision;
+        self.diff_view.set_files(files);
+        true
+    }
+
     /// Requests the terminal directory for the selected workspace once per scope.
     pub fn sync_terminals(&mut self) -> bool {
         let mut changed = false;
@@ -472,6 +595,30 @@ pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
                 .key(THEME_TOGGLE_KEY),
         )
         .child(
+            Button::new("Files")
+                .on_press(|state: &mut ShellState| state.show_panel(Panel::Files))
+                .build(k)
+                .key(PANEL_FILES_KEY),
+        )
+        .child(
+            Button::new("Diff")
+                .on_press(|state: &mut ShellState| state.show_panel(Panel::Diff))
+                .build(k)
+                .key(PANEL_DIFF_KEY),
+        )
+        .child(
+            Button::new("Git")
+                .on_press(|state: &mut ShellState| state.show_panel(Panel::Git))
+                .build(k)
+                .key(PANEL_GIT_KEY),
+        )
+        .child(
+            Button::new("Chat")
+                .on_press(|state: &mut ShellState| state.show_panel(Panel::Timeline))
+                .build(k)
+                .key(PANEL_TIMELINE_KEY),
+        )
+        .child(
             Button::new("Terminal")
                 .on_press(|state: &mut ShellState| state.toggle_terminal())
                 .build(k)
@@ -500,6 +647,21 @@ pub fn view(state: &ShellState, cx: &mut Cx<ShellState>) -> El {
 }
 
 fn main_pane(state: &ShellState, k: &Kit, dark: bool) -> El {
+    let body = match state.panel {
+        Panel::Timeline => timeline(state, k),
+        Panel::Files => SplitPane::horizontal(
+            state.files_ratio,
+            explorer_pane(state, k, dark),
+            file_view_pane(state, k, dark),
+        )
+        .key(FILES_SPLIT_KEY)
+        .min_sizes(180.0, 260.0)
+        .label("Resize the explorer and the file viewer")
+        .on_change(|state: &mut ShellState, ratio| state.files_ratio = ratio)
+        .build(k),
+        Panel::Diff => diff_pane(state, k, dark),
+        Panel::Git => git_pane(state, k, dark),
+    };
     let conversation = col()
         .w_full()
         .h_full()
@@ -523,8 +685,8 @@ fn main_pane(state: &ShellState, k: &Kit, dark: bool) -> El {
                         .color(k.c.text_muted),
                 ),
         )
-        .child(timeline(state, k));
-    let panes = if state.terminal_open {
+        .child(body);
+    let panes = if state.terminal_open && state.panel == Panel::Timeline {
         SplitPane::vertical(
             state.terminal_ratio,
             conversation,

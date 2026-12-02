@@ -37,6 +37,16 @@ pub const MAIN_TITLE_KEY: &str = "paseo_main_title";
 pub const MAIN_FACTS_KEY: &str = "paseo_main_facts";
 /// Key of the timeline and terminal split.
 pub const TERMINAL_SPLIT_KEY: &str = "paseo_terminal_split";
+/// Key of the explorer and file viewer split.
+pub const FILES_SPLIT_KEY: &str = "paseo_files_split";
+/// Key of the toolbar's chat panel button.
+pub const PANEL_TIMELINE_KEY: &str = "paseo_panel_timeline";
+/// Key of the toolbar's files panel button.
+pub const PANEL_FILES_KEY: &str = "paseo_panel_files";
+/// Key of the toolbar's diff panel button.
+pub const PANEL_DIFF_KEY: &str = "paseo_panel_diff";
+/// Key of the toolbar's git panel button.
+pub const PANEL_GIT_KEY: &str = "paseo_panel_git";
 /// Key of the terminal title in the pane header.
 pub const TERMINAL_HEADER_KEY: &str = "paseo_terminal_header";
 /// Key of the terminal lifecycle line in the pane header.

@@ -61,7 +61,11 @@ S10. Tests (RED-first) and headless verification:
      - Binary consumer probe invokes compiled `paseo-ui.exe` with `--snap`, `--tree`, and `--script` (output to `%TEMP%`, verified and cleaned up).
 
 S11. Deliberate divergences, filled with evidence as each unit lands (never silently):
-     1. None yet.
+     1. The shell is exposed through `crates/paseo-ui/src/ui/shell.rs::app_spec()`; `src/main.rs` still boots the T1 placeholder because the ledger assigns `src/main.rs` to T5.
+     2. Toolbar controls live in the trailing group: a control placed with `Toolbar::leading` sits in the Windows titlebar drag region and never receives the press (observed: `find` resolved the button, state never toggled).
+     3. Headless shell tests live in `crates/paseo-ui/src/ui/tests.rs` behind `#[cfg(test)]` instead of inline test modules, so the four production files stay the review surface.
+     4. `crate::state::fixtures` became `pub(crate)` so the UI tests reuse the deterministic `demo`/`streaming`/`offline`/`empty` scenes instead of duplicating fixtures.
+     5. The shell's main pane is a facts + placeholder pane; the projected timeline and composer are T5's files.
 
 S12. Closure: full verification across both the root workspace (`fmt`, `clippy`, `test --workspace`) and `crates/paseo-ui` (`fmt`, `clippy`, `test`, `build`), real headless binary probe (`--snap`, `--tree`, `--script`), independent read-only review of the complete diff, one bounded correction batch, scoped recheck, docs update (`guidelines/31-rune-ui-plan.md`), and Engram closure summary. High-risk items expected to fire: (3) contracts others consume (daemon WS wire protocol), (4) concurrency (background tokio WS loop + Rune `Waker`/channel bridge), (5) delivery/environment (new standalone crate with pinned Rune git rev, OpenMono binary font assets + OFL license).
 
@@ -76,8 +80,8 @@ T2. Local daemon endpoint discovery and non-TLS WebSocket client. S2, S4, S5, S9
 T3. Pure UI domain state and projected timeline stream reducer. S4, S6, S9, S10. Route: delegated. Status: done (`52f899dd1`).
     Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/state/timeline.rs`, `crates/paseo-ui/src/state/fixtures.rs`, `crates/paseo-ui/src/state/tests.rs`, `crates/paseo-ui/src/lib.rs`.
 
-T4. Opencode + OpenMono theme adapter and desktop split shell with workspaces/agents sidebar. S2, S3, S4, S7, S9, S10. Route: delegated. Status: pending.
-    Files: `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/ui/theme.rs`, `crates/paseo-ui/src/ui/sidebar.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/lib.rs`.
+T4. Opencode + OpenMono theme adapter and desktop split shell with workspaces/agents sidebar. S2, S3, S4, S7, S9, S10. Route: inline (single unit, no parallel writer reason). Status: done (`8a53c9d51`).
+    Files: `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/ui/theme.rs`, `crates/paseo-ui/src/ui/sidebar.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/lib.rs`, `crates/paseo-ui/src/state.rs`.
 
 T5. Live projected timeline view, prompt composer, and Rune `AppSpec` live bridge. S2, S3, S4, S8, S9, S10. Route: delegated. Status: pending.
     Files: `crates/paseo-ui/src/ui/timeline.rs`, `crates/paseo-ui/src/ui/composer.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/ui/mod.rs`, `crates/paseo-ui/src/main.rs`, `crates/paseo-ui/src/lib.rs`.
@@ -89,6 +93,7 @@ T7. Closure: full verification, binary headless probe, independent read-only rev
     Files: `odd/tasks/rune-ui-vertical-slice.md`, `guidelines/31-rune-ui-plan.md`.
 
 ## Log
+
 
 L1 (user request, verbatim):
 # Handoff — Paseo Rust rewrite, fase siguiente (Interfaz nativa en Rune + OpenMono contra el daemon local)
@@ -228,3 +233,7 @@ L4 (T1 done `376a6a530`): Bundled OpenMono `v1.001` (`OpenMono-Regular.ttf` 1,18
 L5 (T2 done `94ccdb160`): Implemented `data::discovery` (explicit URL -> `PASEO_DAEMON_URL` -> live `paseo.pid` -> `PASEO_LISTEN` -> `config.json` -> `127.0.0.1:6767`, rejecting `wss://`/`https://`) and `data::client` (`ClientHandle`, `ClientCommand`, `DaemonEvent`, `owned_subscriptions` + `session.events.set_subscription.request`, `fetch_workspaces_request`/`fetch_agents_request` with `subscribe: {}`, timeline subscription release on switch, pending send correlation, auth-rejection stop, reconnect backoff). RED observed: 8 unit + 4 integration failures on stubs. GREEN observed: `fmt` clean, `clippy --all-targets -- -D warnings` 0 warnings, `cargo test` 19 passed / 0 failed / 0 ignored (15 unit + 4 loopback daemon integration).
 
 L6 (T3 done `52f899dd1`, session checkpoint): Implemented pure domain `AppState` (`src/state.rs`, `src/state/timeline.rs`, `src/state/fixtures.rs`, `src/state/tests.rs`): `ConnectionStatus`, five-bucket `StatusBucket` (`NeedsInput > Failed > Running > Attention > Done`), project-grouped workspaces + unassigned agent fallback, `tail`/`head` projected timeline reducer with delta concatenation, in-place `tool_call` upsert, seq dedup/gap `After` catch-up, epoch/replacement recovery, optimistic `user_message` echo reconciliation & rejection rollback, and deterministic headless scene fixtures (`demo`, `streaming`, `offline`, `empty`). RED observed: `0 passed; 22 failed` on stubs. GREEN observed: `fmt` clean, `clippy --all-targets -- -D warnings` 0 warnings, `cargo test --no-fail-fast` 45 passed / 0 failed / 0 ignored (41 unit + 4 integration). Paused here at user's request before T4 due to session limit; resume at T4.
+
+L7 (T4 done `8a53c9d51`): Implemented `ui::{theme,sidebar,shell}` plus `ui::tests`. Theme adapter maps `rune_theme_opencode::kit(dark)` to Paseo semantics (`status_dot_color`: needs-input `warning.fg`, failed `danger.fg`, running `info.fg`, attention `success.fg`, done `border_muted`; `connection_dot_color`; mono `TextStyle`; dot primitive). Shell: `ShellState { app, sidebar: PaneState, dark: Option<bool> }` with system-following theme, explicit `set_dark`, workspace/agent selection syncing both ids, active title and `provider · model · mode` facts line; `ShellState::view` composes `SplitView` (sidebar + toolbar + main pane) with `Toolbar` trailing controls (sidebar toggle, dark/light toggle) and `app_spec()` wiring `fonts::FONTS`/`FAMILIES`. Sidebar: connection pill with state dot and host/version detail, one `SidebarSection` per `ProjectGroup`, workspace rows with directory subtitle + bucket dot + selection, indented agent rows with provider · lifecycle subtitle + derived bucket dot, empty-project placeholder.
+RED observed (mutation check on the semantic core): with `status_dot_color` collapsed to one palette colour and `select_agent` made a no-op, `cargo test --lib` reported `44 passed; 4 failed` (`status_dots_follow_paseo_bucket_colors`, `theme_toggle_flips_between_dark_and_light`, `selecting_an_agent_updates_selection_and_toolbar_title`, `sidebar_toggle_collapses_the_sidebar`). Two tests then needed real-behaviour corrections rather than implementation changes: the theme assertion settles the palette cross-fade (~120 frames), and the collapse assertion measures the row's clipped visible width because Rune keeps collapsed pane children mounted.
+GREEN observed: `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` 0 warnings, `cargo test --no-fail-fast` 52 passed / 0 failed / 0 ignored (48 unit + 4 integration), `cargo build` clean.

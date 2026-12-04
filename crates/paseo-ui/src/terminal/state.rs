@@ -44,6 +44,8 @@ pub struct TerminalSession {
     pub pending: Vec<u8>,
     /// Whether a daemon replay is still arriving.
     pub replaying: bool,
+    /// Whether the socket that owned this attachment went away, so a fresh one owes it a re-attach.
+    pub stale: bool,
     /// Whether the attachment ended or the terminal disappeared.
     pub exited: bool,
     /// Why the attach failed, when it did.
@@ -129,6 +131,7 @@ impl TerminalState {
         let size = self.session_size(terminal_id);
         let session = self.session_mut(terminal_id, size);
         session.slot = Some(slot);
+        session.stale = false;
         session.error = None;
         session.exited = false;
     }
@@ -137,6 +140,7 @@ impl TerminalState {
         let size = self.session_size(terminal_id);
         let session = self.session_mut(terminal_id, size);
         session.slot = None;
+        session.stale = false;
         session.error = Some(error);
     }
 
@@ -186,6 +190,7 @@ impl TerminalState {
     fn on_exit(&mut self, terminal_id: &str, error: Option<String>) {
         if let Some(session) = self.sessions.get_mut(terminal_id) {
             session.slot = None;
+            session.stale = false;
             session.pending.clear();
             session.replaying = false;
             session.exited = true;
@@ -258,6 +263,7 @@ impl TerminalState {
                 slot: None,
                 pending: Vec::new(),
                 replaying: false,
+                stale: false,
                 exited: false,
                 error: None,
                 attention: None,
@@ -300,6 +306,7 @@ impl TerminalState {
         for id in vanished {
             if let Some(session) = self.sessions.get_mut(&id) {
                 session.slot = None;
+                session.stale = false;
                 session.exited = true;
                 session.pending.clear();
             }
@@ -378,7 +385,34 @@ impl TerminalState {
         for session in self.sessions.values_mut() {
             session.slot = None;
             session.replaying = false;
+            session.stale = true;
         }
+    }
+
+    /// Re-attaches the terminal the pane is showing after the socket that owned it went away.
+    ///
+    /// The fresh attachment makes the daemon replay the visible screen, which replaces what this
+    /// pane parsed rather than being appended to it, so the stale screen is dropped here. A
+    /// terminal that exited or lost the directory keeps its exit state and is left alone.
+    pub fn reattach(&mut self, size: Size) -> Vec<ClientCommand> {
+        let Some(terminal_id) = self.active.clone() else {
+            return Vec::new();
+        };
+        let Some(session) = self.sessions.get_mut(&terminal_id) else {
+            return Vec::new();
+        };
+        if !session.stale || session.exited {
+            return Vec::new();
+        }
+        session.stale = false;
+        session.desired_size = size;
+        session.screen.resize(size);
+        session.screen.reset();
+        session.pending.clear();
+        vec![ClientCommand::AttachTerminal {
+            terminal_id,
+            size: wire_size(size),
+        }]
     }
 
     /// Last failure reported for one workspace scope, when any.
@@ -416,6 +450,7 @@ impl TerminalState {
         let mut commands = self.detach();
         let session = self.session_mut(terminal_id, size);
         session.desired_size = size;
+        session.stale = false;
         session.screen.resize(size);
         session.exited = false;
         session.error = None;

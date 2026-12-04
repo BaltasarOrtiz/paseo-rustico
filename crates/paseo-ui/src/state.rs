@@ -255,6 +255,9 @@ pub struct ComposerState {
 pub struct AppState {
     /// Current daemon connection state.
     pub connection: ConnectionStatus,
+    /// Monotonic counter bumped every time a daemon session comes online, so consumers holding
+    /// a handle from an earlier socket can tell it apart from the current one.
+    pub socket_epoch: u64,
     /// Known workspaces keyed by workspace id.
     pub workspaces: BTreeMap<String, WorkspaceDescriptor>,
     /// Projects that currently have zero workspaces.
@@ -343,6 +346,7 @@ impl AppState {
                     hostname: info.hostname,
                     version: info.version,
                 };
+                self.socket_epoch += 1;
                 self.last_error = None;
                 self.commands_on_reconnect()
             }

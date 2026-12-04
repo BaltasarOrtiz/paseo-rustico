@@ -92,6 +92,8 @@ pub struct ShellState {
     terminal_resize_due: f64,
     /// Terminals this pane already claimed the PTY size for.
     claimed_terminals: BTreeSet<String>,
+    /// Daemon session the terminal markers above were last reset for.
+    synced_socket_epoch: u64,
 }
 
 /// Delay before a measured terminal size reaches the daemon.
@@ -125,6 +127,7 @@ impl ShellState {
             pending_terminal_resize: None,
             terminal_resize_due: 0.0,
             claimed_terminals: BTreeSet::new(),
+            synced_socket_epoch: 0,
         }
     }
 
@@ -508,8 +511,10 @@ impl ShellState {
         true
     }
 
-    /// Requests the terminal directory for the selected workspace once per scope.
+    /// Requests the terminal directory for the selected workspace once per scope, and again for
+    /// every daemon session the pane has not talked to yet.
     pub fn sync_terminals(&mut self) -> bool {
+        self.note_socket();
         let mut changed = false;
         if !self.app.connection.is_online() {
             return changed;
@@ -525,6 +530,39 @@ impl ShellState {
         });
         changed = true;
         changed
+    }
+
+    /// Forgets the terminal handles a previous daemon session owned, so the current one is asked
+    /// for the directory and takes the viewport back instead of inheriting a dead claim.
+    fn note_socket(&mut self) {
+        if self.synced_socket_epoch == self.app.socket_epoch {
+            return;
+        }
+        self.synced_socket_epoch = self.app.socket_epoch;
+        self.subscribed_terminals = None;
+        self.claimed_terminals.clear();
+        self.pending_terminal_resize = None;
+    }
+
+    /// Re-attaches the terminal pane's terminal once the socket that owned it went away.
+    fn reattach_terminal(&mut self) -> bool {
+        if !self.app.connection.is_online() {
+            return false;
+        }
+        let Some(active) = self.app.terminal.active.clone() else {
+            return false;
+        };
+        let size = self.terminal_pane.measured().or_else(|| {
+            self.app
+                .terminal
+                .session(&active)
+                .map(|session| session.desired_size)
+        });
+        let Some(size) = size else {
+            return false;
+        };
+        let commands = self.app.terminal.reattach(size);
+        self.dispatch_all(commands)
     }
 
     fn flush_terminal_resize(&mut self, now: f64) -> bool {
@@ -544,6 +582,7 @@ impl ShellState {
 
     /// Keeps the pane's shown terminal and its measured size aligned with the domain state.
     pub fn sync_terminal_view(&mut self, now: f64) -> bool {
+        self.note_socket();
         let mut changed = self.flush_terminal_resize(now);
         if let Some(active) = self.app.terminal.active.clone()
             && self.terminal_pane.shown.as_deref() != Some(active.as_str())
@@ -561,6 +600,9 @@ impl ShellState {
                 return true;
             }
             return changed;
+        }
+        if self.reattach_terminal() {
+            changed = true;
         }
         let Some(active) = self.app.terminal.active.clone() else {
             return changed;

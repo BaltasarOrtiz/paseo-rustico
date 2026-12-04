@@ -1694,3 +1694,28 @@ fn send_rejection_preserves_new_draft_when_user_already_typed() {
     assert_eq!(state.composer.draft, "User started typing something else");
     assert_eq!(state.composer.error.as_deref(), Some("rejected"));
 }
+
+#[test]
+fn every_new_daemon_session_bumps_the_socket_epoch() {
+    let mut state = AppState::new();
+    let first = state.socket_epoch;
+
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-1"))));
+    assert_eq!(state.socket_epoch, first + 1, "a session starts an epoch");
+
+    state.apply_event(DaemonEvent::Disconnected {
+        reason: "eof".to_string(),
+    });
+    assert_eq!(
+        state.socket_epoch,
+        first + 1,
+        "a loss alone is no new session"
+    );
+
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-2"))));
+    assert_eq!(
+        state.socket_epoch,
+        first + 2,
+        "a reconnect is a new session"
+    );
+}

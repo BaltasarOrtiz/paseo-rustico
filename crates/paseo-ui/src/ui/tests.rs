@@ -19,6 +19,7 @@ use crate::data::client::{ClientCommand, DaemonEvent};
 use crate::data::diff::{DiffEvent, Revision};
 use crate::data::explorer::{ExplorerAnswer, ExplorerOutcome};
 use crate::data::files::FileSubscribed;
+use crate::data::terminal::{ReplayStep, TerminalEvent};
 use crate::diff::state::DiffUpdate;
 use crate::files::state::FileView;
 use crate::fonts;
@@ -27,6 +28,7 @@ use crate::state::fixtures::{
     build_demo_scene, build_empty_scene, build_offline_scene, build_streaming_scene,
 };
 use crate::state::{AppState, StatusBucket, TimelineRowKind};
+use crate::terminal::state::DEFAULT_FLUSH_BUDGET;
 use paseo_proto::checkout::{CheckoutStatusGit, CheckoutStatusPayload};
 use paseo_proto::diff_frame::{Body, Change, Content, Entry, Hunk, Line as DiffLine, LineKind};
 use paseo_proto::explorer::{
@@ -34,6 +36,7 @@ use paseo_proto::explorer::{
 };
 use paseo_proto::files::{FileKind, FileVersion};
 use paseo_proto::status::ServerInfo;
+use paseo_proto::terminal::{TerminalInfo, TerminalSize};
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 fn runtime(state: AppState) -> Runtime<ShellState> {
@@ -561,6 +564,11 @@ fn describe(command: &ClientCommand) -> String {
         ClientCommand::SubscribeDiff { .. } => String::from("subscribe-diff"),
         ClientCommand::CheckoutStatus { .. } => String::from("checkout-status"),
         ClientCommand::CheckoutPrStatus { .. } => String::from("checkout-pr-status"),
+        ClientCommand::SubscribeTerminals { .. } => String::from("subscribe-terminals"),
+        ClientCommand::AttachTerminal { terminal_id, .. } => {
+            format!("attach-terminal {terminal_id}")
+        }
+        ClientCommand::DetachTerminal { terminal_id } => format!("detach-terminal {terminal_id}"),
         other => format!("{other:?}"),
     }
 }
@@ -715,6 +723,18 @@ fn modified_revision(slot: u8, number: u64) -> Revision {
     }
 }
 
+/// The terminal the reconnect fixture attaches.
+const TERM_ID: &str = "term-reconnect";
+/// The screen the first socket painted.
+const TERM_STALE_ROW: &str = "stale screen";
+/// The row the daemon's replay carries.
+const TERM_REPLAY_ROW: &str = "fresh replay";
+/// Terminal viewport the fixture measures: 800x320 points at 8x16 point cells.
+const TERM_SIZE: TerminalSize = TerminalSize {
+    rows: 20,
+    cols: 100,
+};
+
 /// A shell on a live connection whose four panes already answered once, with the socket's
 /// requests and their correlation ids consumed.
 fn shell_with_pane_data() -> ShellState {
@@ -801,6 +821,108 @@ fn connect(state: &mut ShellState) -> Vec<ClientCommand> {
         state.dispatch(command);
     }
     take_outbox(state)
+}
+
+fn terminal_info(id: &str, workspace_id: &str) -> TerminalInfo {
+    TerminalInfo {
+        id: id.to_string(),
+        name: format!("Terminal {id}"),
+        cwd: PANE_CWD.to_string(),
+        workspace_id: Some(workspace_id.to_string()),
+        title: None,
+        created_at: Some("2026-12-02T00:00:00Z".to_string()),
+        activity: None,
+    }
+}
+
+/// The directory answer the daemon sends for the selected workspace.
+fn terminal_directory(state: &ShellState, ids: &[&str]) -> DaemonEvent {
+    let workspace = state
+        .app
+        .selected_workspace_id
+        .clone()
+        .expect("the fixture selects a workspace");
+    DaemonEvent::Terminal(TerminalEvent::Directory {
+        workspace_id: Some(workspace.clone()),
+        cwd: None,
+        terminals: ids.iter().map(|id| terminal_info(id, &workspace)).collect(),
+    })
+}
+
+fn terminal_replay(state: &mut ShellState, rows: u16, cols: u16) {
+    for step in [
+        ReplayStep::Begin { rows, cols },
+        ReplayStep::Data(TERM_REPLAY_ROW.as_bytes().to_vec()),
+        ReplayStep::End,
+    ] {
+        deliver(
+            state,
+            DaemonEvent::Terminal(TerminalEvent::Replay {
+                terminal_id: TERM_ID.to_string(),
+                step,
+            }),
+        );
+    }
+}
+
+/// A shell showing one terminal on a live socket, painted by output from that socket.
+fn shell_with_attached_terminal() -> ShellState {
+    let mut state = ShellState::new(build_demo_scene());
+    state.terminal_open = true;
+    state.terminal_pane.note_metrics(8.0, 16.0);
+    state.terminal_pane.note_size(800.0, 320.0);
+
+    assert!(
+        state.sync_terminals(),
+        "the first poll asks for the terminal directory"
+    );
+    let commands = take_outbox(&mut state);
+    assert_eq!(described(&commands), vec!["subscribe-terminals"]);
+
+    let directory = terminal_directory(&state, &[TERM_ID]);
+    deliver(&mut state, directory);
+    assert!(
+        state.sync_terminal_view(0.0),
+        "the first poll attaches the newest terminal"
+    );
+    let commands = take_outbox(&mut state);
+    assert_eq!(
+        commands,
+        vec![ClientCommand::AttachTerminal {
+            terminal_id: TERM_ID.to_string(),
+            size: TERM_SIZE,
+        }],
+        "the fixture attaches once"
+    );
+
+    deliver(
+        &mut state,
+        DaemonEvent::Terminal(TerminalEvent::Attached {
+            terminal_id: TERM_ID.to_string(),
+            slot: 2,
+        }),
+    );
+    deliver(
+        &mut state,
+        DaemonEvent::Terminal(TerminalEvent::Output {
+            terminal_id: TERM_ID.to_string(),
+            bytes: TERM_STALE_ROW.as_bytes().to_vec(),
+        }),
+    );
+    state.app.terminal.flush_output(DEFAULT_FLUSH_BUDGET);
+    assert_eq!(
+        state
+            .app
+            .terminal
+            .session(TERM_ID)
+            .expect("session")
+            .screen
+            .row_text(0),
+        TERM_STALE_ROW,
+        "the fixture shows the first socket's screen"
+    );
+    assert!(state.outbox.is_empty(), "the fixture consumed every answer");
+    state
 }
 
 #[test]
@@ -947,5 +1069,188 @@ fn a_reconnect_after_a_workspace_switch_asks_only_for_the_new_scope() {
             .all(|command| workspace_of(command) == Some(OTHER_CWD)),
         "nothing is asked for the workspace the panes left: {:?}",
         state.outbox
+    );
+}
+
+#[test]
+fn the_first_connect_attaches_the_newest_terminal_once() {
+    let mut state = ShellState::new(build_demo_scene());
+    state.terminal_open = true;
+    state.terminal_pane.note_metrics(8.0, 16.0);
+    state.terminal_pane.note_size(800.0, 320.0);
+
+    assert!(
+        state.sync_terminals(),
+        "a fresh connection asks for the terminal directory once"
+    );
+    assert_eq!(
+        described(&take_outbox(&mut state)),
+        vec!["subscribe-terminals"],
+        "only the directory is asked for until it answers"
+    );
+
+    let directory = terminal_directory(&state, &[TERM_ID]);
+    deliver(&mut state, directory);
+    assert!(
+        state.sync_terminal_view(0.0),
+        "the directory's newest terminal is attached"
+    );
+    assert_eq!(
+        take_outbox(&mut state),
+        vec![ClientCommand::AttachTerminal {
+            terminal_id: TERM_ID.to_string(),
+            size: TERM_SIZE,
+        }],
+        "the first attach is the only one"
+    );
+
+    assert!(
+        !state.sync_terminals(),
+        "the settled directory asks nothing again"
+    );
+    assert!(
+        !state.sync_terminal_view(0.05),
+        "the settled attachment asks nothing again"
+    );
+    assert!(state.outbox.is_empty(), "no duplicate on a live socket");
+}
+
+#[test]
+fn a_reconnect_resubscribes_the_directory_and_reattaches_the_visible_terminal_once() {
+    let mut state = shell_with_attached_terminal();
+    drop_socket(&mut state);
+    connect(&mut state);
+    take_outbox(&mut state);
+
+    assert!(
+        state.sync_terminals(),
+        "the reconnect asks for the terminal directory again"
+    );
+    assert!(
+        state.sync_terminal_view(0.0),
+        "the reconnect re-attaches the terminal the pane shows"
+    );
+    let commands = take_outbox(&mut state);
+    assert_eq!(
+        commands,
+        vec![
+            ClientCommand::SubscribeTerminals {
+                workspace_id: state.app.selected_workspace_id.clone(),
+                cwd: None,
+            },
+            ClientCommand::AttachTerminal {
+                terminal_id: TERM_ID.to_string(),
+                size: TERM_SIZE,
+            },
+        ],
+        "one directory request and one re-attach at the viewport size, in that order"
+    );
+    assert_eq!(
+        state.app.terminal.active.as_deref(),
+        Some(TERM_ID),
+        "the pane keeps showing the terminal it had"
+    );
+
+    assert!(
+        !state.sync_terminals(),
+        "the re-subscribed directory settles"
+    );
+    assert!(
+        !state.sync_terminal_view(0.05),
+        "the re-attached terminal settles"
+    );
+    assert!(
+        state.outbox.is_empty(),
+        "a second poll after the reconnect duplicates nothing: {:?}",
+        state.outbox
+    );
+}
+
+#[test]
+fn a_reconnect_replaces_the_kept_screen_with_the_replay() {
+    let mut state = shell_with_attached_terminal();
+    drop_socket(&mut state);
+    connect(&mut state);
+    state.sync_terminals();
+    state.sync_terminal_view(0.0);
+    take_outbox(&mut state);
+
+    assert_eq!(
+        state
+            .app
+            .terminal
+            .session(TERM_ID)
+            .expect("session")
+            .screen
+            .row_text(0),
+        "",
+        "the re-attach drops the stale screen the reconnect kept"
+    );
+
+    deliver(
+        &mut state,
+        DaemonEvent::Terminal(TerminalEvent::Attached {
+            terminal_id: TERM_ID.to_string(),
+            slot: 5,
+        }),
+    );
+    terminal_replay(&mut state, TERM_SIZE.rows, TERM_SIZE.cols);
+
+    assert_eq!(
+        state
+            .app
+            .terminal
+            .session(TERM_ID)
+            .expect("session")
+            .screen
+            .row_text(0),
+        TERM_REPLAY_ROW,
+        "the replay replaces the stale screen instead of appending to it"
+    );
+}
+
+#[test]
+fn a_terminal_the_fresh_directory_no_longer_lists_is_not_reattached() {
+    let mut state = shell_with_attached_terminal();
+    drop_socket(&mut state);
+    connect(&mut state);
+    take_outbox(&mut state);
+
+    assert!(
+        state.sync_terminals(),
+        "the reconnect asks for the directory"
+    );
+    assert_eq!(
+        described(&take_outbox(&mut state)),
+        vec!["subscribe-terminals"]
+    );
+
+    let directory = terminal_directory(&state, &[]);
+    deliver(&mut state, directory);
+    assert!(
+        state.app.terminal.active.is_none(),
+        "a vanished terminal stops being the active one"
+    );
+    assert!(
+        !state.sync_terminal_view(0.0),
+        "nothing is attached for a terminal the directory dropped"
+    );
+    let commands = take_outbox(&mut state);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, ClientCommand::AttachTerminal { .. })),
+        "no re-attach for a vanished terminal: {commands:?}"
+    );
+    let session = state
+        .app
+        .terminal
+        .session(TERM_ID)
+        .expect("the session is kept for its exit state");
+    assert!(session.exited, "a vanished terminal reports its exit");
+    assert_eq!(
+        state.terminal_pane.shown.as_deref(),
+        Some(TERM_ID),
+        "the pane keeps reporting the terminal it showed"
     );
 }

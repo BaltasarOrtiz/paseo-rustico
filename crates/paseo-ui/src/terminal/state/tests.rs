@@ -458,3 +458,102 @@ fn a_push_for_another_scope_does_not_retire_a_live_session() {
     assert!(session.attached());
     assert_eq!(state.active.as_deref(), Some("t1"));
 }
+
+#[test]
+fn a_reattach_asks_for_the_visible_terminal_once_and_drops_the_stale_screen() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.apply(TerminalEvent::Output {
+        terminal_id: "t1".to_string(),
+        bytes: b"stale".to_vec(),
+    });
+    state.flush_output(DEFAULT_FLUSH_BUDGET);
+    assert_eq!(text(&state, "t1"), "stale");
+
+    state.drop_attachments();
+    let commands = state.reattach(Size::new(6, 30));
+    assert_eq!(
+        commands,
+        vec![ClientCommand::AttachTerminal {
+            terminal_id: "t1".to_string(),
+            size: paseo_proto::terminal::TerminalSize { rows: 6, cols: 30 },
+        }],
+        "one re-attach at the measured size, without detaching"
+    );
+    assert_eq!(
+        state.active.as_deref(),
+        Some("t1"),
+        "the pane keeps showing the terminal it had"
+    );
+    let session = state.session("t1").expect("session");
+    assert_eq!(session.desired_size, Size::new(6, 30));
+    assert_eq!(text(&state, "t1"), "", "the stale screen is dropped");
+
+    assert_eq!(
+        state.reattach(Size::new(6, 30)),
+        Vec::<ClientCommand>::new(),
+        "a reconnect re-attaches once"
+    );
+
+    state.apply(TerminalEvent::Attached {
+        terminal_id: "t1".to_string(),
+        slot: 7,
+    });
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::Begin { rows: 5, cols: 20 },
+    });
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::Data(b"fresh".to_vec()),
+    });
+    state.apply(TerminalEvent::Replay {
+        terminal_id: "t1".to_string(),
+        step: ReplayStep::End,
+    });
+    assert_eq!(
+        text(&state, "t1"),
+        "fresh",
+        "the replay replaces the screen instead of appending to it"
+    );
+    assert_eq!(
+        state.session("t1").expect("session").screen.size(),
+        Size::new(6, 30)
+    );
+}
+
+#[test]
+fn a_reattach_leaves_an_exited_terminal_alone() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    state.drop_attachments();
+    state.apply(TerminalEvent::Exit {
+        terminal_id: "t1".to_string(),
+        error: Some("shell exited".to_string()),
+    });
+
+    assert_eq!(
+        state.reattach(Size::new(5, 20)),
+        Vec::<ClientCommand>::new(),
+        "an exited terminal is never re-attached"
+    );
+    let session = state.session("t1").expect("session kept for its exit");
+    assert!(session.exited);
+    assert_eq!(session.error.as_deref(), Some("shell exited"));
+}
+
+#[test]
+fn a_terminal_that_never_lost_its_socket_is_not_reattached() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    assert_eq!(
+        state.reattach(Size::new(5, 20)),
+        Vec::<ClientCommand>::new(),
+        "a live attachment is left alone"
+    );
+    assert_eq!(
+        state.session("t1").expect("session").slot,
+        Some(3),
+        "the live slot is kept"
+    );
+}

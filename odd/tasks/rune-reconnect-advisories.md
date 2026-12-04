@@ -88,11 +88,27 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         per-pane or shell-level reconnecting banner needs new state and a new string, which S5
         assigns to the shell banner unit T7 (`AppState::last_error`); T2 defers it there instead of
         inventing a second string source in `ui::shell`.
-     2. T2's task entry reads `Status: in progress (in review, uncommitted)` rather than "in review":
+     2. A task under review reads `in progress (in review, uncommitted)` rather than "in review":
         the ledger grammar only accepts `pending`, `in progress`, `done`, `blocked` or `dropped`
         (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
         must carry its commit hash, which the parent supplies after the commit. The parenthetical
-        records the real state until then.
+        records the real state until then; T2 carried it until `d92fe342e`, T3 carries it now.
+     3. S4's viewport assumption is verified, and the paths it cites move: the claim lives in
+        `crates/paseo-daemon/src/terminal/session.rs`, not in
+        `crates/paseo-ui/src/terminal/session.rs`, which does not exist (read only, no daemon edit).
+        `owner: Mutex<Option<String>>` (`:49-50`, "The socket that last claimed the viewport"),
+        `resize_claim` replaces it unconditionally (`:249-253`) and `resize_update` applies only
+        while it matches (`:255-265`); the daemon keys it by a per-socket random `socket_key`
+        (`crates/paseo-daemon/src/ws.rs:207,679`) and never claims on attach for an owned socket
+        (`:592-597`). So the viewport is silently replaced by the next claimant, which confirms the
+        assumption and means a re-attach needs a fresh claim: T3 clears `claimed_terminals` for a
+        new daemon session (`crates/paseo-ui/src/ui/shell.rs:537-546`), so the first later resize
+        claims the PTY again. The shell learns about that new session from
+        `AppState::socket_epoch` (`crates/paseo-ui/src/state.rs:260`), bumped on every `Connected`,
+        rather than from a poll that observes the socket going down, because `Disconnected` and
+        `Connected` can land in the same `ui::app::poll` batch and the markers would then never
+        reset. T3 adds no user-visible string: the re-subscribe and the re-attach reuse the
+        existing surfaces and labels.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -101,11 +117,11 @@ S10. Closure: full verification, a probe against a real daemon, an independent r
 T1. Pane state invalidation on connection loss and generation guards. S2, S3, S8. Route: delegated (gentle-ai-worker). Status: done (`696a9ce02`).
     Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/files/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/terminal/state.rs`, their `state/tests.rs` modules.
 
-T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
-    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`, `crates/paseo-ui/src/ui/app.rs`.
+T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: done (`d92fe342e`).
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`.
 
-T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: pending.
-    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/session.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
+T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
 T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: pending.
     Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
@@ -260,3 +276,58 @@ L5 (T2 delivered, uncommitted at the time of writing; the parent supplies the ha
       warning (only the pre-existing manifest warning that `tests/e2e_headless.rs` is in two targets);
       `cargo build`. `client.rs` and every terminal path are untouched, so T3 keeps
       `sync_terminals`/`sync_terminal_view` exactly as they were.
+
+L6 (T3 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first. State: three tests in `crates/paseo-ui/src/terminal/state/tests.rs`
+      (`a_reattach_asks_for_the_visible_terminal_once_and_drops_the_stale_screen`,
+      `a_reattach_leaves_an_exited_terminal_alone`,
+      `a_terminal_that_never_lost_its_socket_is_not_reattached`) plus
+      `crates/paseo-ui/src/state/tests.rs::every_new_daemon_session_bumps_the_socket_epoch`. Shell:
+      four tests in `crates/paseo-ui/src/ui/tests.rs` on the T2 fixture, carried by the new
+      `shell_with_attached_terminal` (`:869-920`): a 20x100 viewport at 8x16 point cells, one
+      directory answer, the first socket's `stale screen` row, then `drop_socket` and `connect`.
+    - RED, observed before the implementation, `cargo test --lib --no-fail-fast ui::tests::` exit
+      101 with 23 passed and 3 failed:
+      `a_reconnect_resubscribes_the_directory_and_reattaches_the_visible_terminal_once` panicked on
+      `assert!(state.sync_terminals(), "the reconnect asks for the terminal directory again")`
+      (`ui/tests.rs:1127`): after `Disconnected` then `Connected` no `SubscribeTerminals` is
+      emitted, because `subscribed_terminals` still names the workspace;
+      `a_reconnect_replaces_the_kept_screen_with_the_replay` panicked on
+      `assert_eq!(..., "", "the re-attach drops the stale screen the reconnect kept")`
+      (`ui/tests.rs:1177`, left `"stale screen"`): no `AttachTerminal` is asked for, so no replay
+      arrives and the stale screen survives; the same missing directory request failed
+      `a_terminal_the_fresh_directory_no_longer_lists_is_not_reattached` (`ui/tests.rs:1218`). The
+      preserve test `the_first_connect_attaches_the_newest_terminal_once` passed before the change,
+      on the same tree with no implementation.
+    - RED, compile, at state level: `cargo test --lib --no-fail-fast` exit 101 with 8 errors, four
+      `error[E0599]: no method named `reattach` found for struct `TerminalState`` and four
+      `error[E0609]: no field `socket_epoch` on type `AppState``.
+    - GREEN, observed after the implementation, in `crates/paseo-ui`: `cargo test --lib
+      --no-fail-fast` 258 unit passed, 0 failed. Full crate `cargo test --no-fail-fast` 258 unit +
+      7 loopback + 1 e2e headless + 1 e2e panes + 1 e2e terminal = 268 passed, 0 failed (T2's 260
+      plus the 8 new tests). `cargo clippy --all-targets` no code warning (only the pre-existing
+      manifest warning that `tests/e2e_headless.rs` is in two targets); `cargo fmt --check` and
+      `cargo build` exit 0.
+    - Delivered: `TerminalSession::stale` (`crates/paseo-ui/src/terminal/state.rs:48`) set by
+      `drop_attachments` and cleared by attach, attach failure, exit and a vanished directory entry;
+      `TerminalState::reattach` (`:390-414`) emits exactly one `AttachTerminal` at the viewport size
+      for the active, non-exited, stale session, drops the parsed screen and the queued bytes, and
+      never detaches, so a second call in the same drop returns nothing. `AppState::socket_epoch`
+      (`crates/paseo-ui/src/state.rs:260`) counts daemon sessions, incremented on `Connected` only.
+      The shell resets `subscribed_terminals`, `claimed_terminals` and the pending resize for a new
+      session (`note_socket`, `crates/paseo-ui/src/ui/shell.rs:537-546`, called from `sync_terminals`
+      and `sync_terminal_view`) and re-attaches through `reattach_terminal` (`:548-568`), which runs
+      only while the connection is online and therefore never burns the re-attach offline.
+    - Preserve: `the_first_connect_attaches_the_newest_terminal_once` (`ui/tests.rs:1076`) pins the
+      untouched first connect (one `SubscribeTerminals`, the directory's newest terminal attached at
+      the measured size, no duplicate on a second poll); the re-attach path returns nothing unless a
+      socket went away, pinned by `a_terminal_that_never_lost_its_socket_is_not_reattached`; the
+      existing `ui::terminal::tests` debounce/claim, open, close and exit tests and the state
+      select/replay/legacy-restore tests pass unchanged, which is the differential evidence for the
+      shared `sync_terminal_view` parse of the measured size.
+    - T4 should know: the pending cap still trims from the front of `TerminalSession::pending`
+      (`crates/paseo-ui/src/terminal/state.rs`, `on_output` and `MAX_PENDING_BYTES`), untouched here.
+      `reattach` clears `pending` and resets the screen before the replay, and bytes that arrive
+      while `replaying` still wait for `ReplayStep::End`, so a boundary-aware trim must not change
+      either invariant; its tests can reuse `attach`/`text` from `terminal/state/tests.rs` and need
+      no shell fixture.

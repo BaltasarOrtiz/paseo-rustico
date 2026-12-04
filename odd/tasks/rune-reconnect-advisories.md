@@ -210,6 +210,43 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         `a_daemon_error_outlives_the_socket_and_clears_when_the_connection_returns`). The diff pane's
         own failure label is a different source (`DiffState::apply_refused` sets
         `DiffUpdate::Failed`), so the banner never repeats it.
+     9. S8's e2e lands as a new integration target, `crates/paseo-ui/tests/e2e_reconnect.rs`, not in
+        `tests/e2e_panes.rs`, and it needs no `[[test]]` entry: `crates/paseo-ui/Cargo.toml` declares
+        only a `[[bin]]` (`fake-claude`, `:56-59`), so Cargo auto-discovers every `tests/*.rs` as its
+        own target and the manifest is unchanged. `tests/e2e_panes.rs` and
+        `tests/daemon_client.rs::reconnects_cleanly_after_daemon_restart` are read as the harness
+        models and stay untouched. The e2e carries two scenarios because the terminal half cannot be
+        the daemon restart: PTYs live in the daemon process (`TerminalManager` is in-memory,
+        `crates/paseo-daemon/src/terminal/manager.rs:86,106`, and nothing under `home` holds them), so
+        a restart destroys them and the re-attach legitimately answers `Terminal not found`
+        (`crates/paseo-daemon/src/ws.rs:576-577`). The terminal scenario therefore drops the socket
+        under a live daemon (`ClientCommand::Disconnect`, then a fresh `ClientHandle` on the same
+        endpoint) and asserts the directory re-subscribe, the single re-attach and the replay that
+        replaces the kept screen. Consequence: the terminal's recovery across a daemon *restart* is a
+        recorded gap, not a passing assertion; what the pane does there is `AttachFailed` with the
+        daemon's message, which the e2e does not exercise because a restarted daemon cannot be
+        expected to replay a screen it no longer holds.
+    10. The e2e asserts no keystroke round-trip on the new socket. The host shell is not a
+        deterministic fixture: the local `fish` answers the attach with terminal queries (`[6n`,
+        `OSC 11;?`, `[0c` right after the replay's `restore_frames`, `crates/paseo-daemon/src/ws.rs:688`),
+        and a keystroke typed before its prompt reaches the line editor is swallowed or delayed -- the
+        same test typed `echo reconnect-ok` immediately after the replay and produced zero output
+        frames for 30 s on one run and the echoed command on another. So the terminal scenario types
+        nothing: after the re-attach it compares the screen against the one the pane held before the
+        drop (equal, and non-empty, which can only come from the daemon's replay because
+        `TerminalState::reattach` resets the parser before it asks,
+        `crates/paseo-ui/src/terminal/state.rs:403-419`). The keystroke round-trip on a first socket
+        stays covered by `crates/paseo-ui/tests/e2e_terminal.rs`. The live-after-reconnect proof for a
+        re-subscription is asserted where it is deterministic: the explorer, the file stream (a
+        mutation on disk answers `FileChanged` on the new subscription id) and the comparison (a
+        revision bump after the same mutation).
+    11. S3's "a stale answer is never merged" stays pinned at unit level only. The e2e can observe the
+        new stream ids (`DaemonEvent::FileSubscribed`, `DiffEvent::Subscribed`) and the panes' public
+        data, but a frame the dead socket would have to resend is not reproducible through the public
+        interface of a real daemon, so the rule keeps T1's guarantee
+        (`crates/paseo-ui/src/state/tests.rs::a_lost_socket_never_merges_its_late_answers_into_the_panes`)
+        and the e2e adds the id-level half: both new sockets name their own file and comparison
+        streams.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -233,10 +270,10 @@ T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai
 T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: done (`a028603cd`).
     Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/state/tests.rs`, `crates/paseo-ui/src/ui/tests.rs`.
 
-T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: done (`e62ce6f9e`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
-T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: pending.
+T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: in progress (e2e done, closure pending, uncommitted).
     Files: `crates/paseo-ui/tests/e2e_panes.rs`, `odd/tasks/rune-reconnect-advisories.md`.
 
 ## Log
@@ -708,3 +745,77 @@ L10 (T7 delivered, uncommitted at the time of writing; the parent supplies the h
       pending" flags are private to modules outside this unit's edit surfaces.
     - T8 should know: `Runtime::invalidate()` is how a directly mutated `rt.state` reaches the tree,
       and the banner needs no new scene to be exercised headlessly.
+
+L11 (T8 e2e delivered, uncommitted at the time of writing; the parent supplies the hash after the
+    commit. Closure is still pending, so this entry has no `Risk:` line):
+    - Tests first, in the new integration target `crates/paseo-ui/tests/e2e_reconnect.rs` (no
+      `[[test]]` entry was needed and `Cargo.toml` is unchanged; S9 item 9 has the reason). Its
+      harness copies the `tests/e2e_panes.rs` one (`Daemon::start` `:59-107`, `pump_until`
+      `:140-166`, `Scratch`, `seed`, `run_git`) because two integration targets share no module
+      without a helper file, and extends it with the restart of `tests/daemon_client.rs:438-480`:
+      `Daemon::stop` returns `(home, addr)` through a `spawn_blocking(runtime.shutdown_timeout)` and
+      the next `Daemon::start` gets that same `addr` as `RunOptions.listen`; `pump_until` and the new
+      `tick` also run `sync_terminals`/`sync_terminal_view`, which is what the terminal test needs.
+      Two tests:
+      `every_pane_resubscribes_and_recovers_when_the_daemon_restarts` (explorer root plus an
+      expanded `pkg`, the open `notes.txt`, a `HEAD`..worktree comparison and the repository status
+      on a real scratch git repository; then stop, observe `Disconnected`, restart on the same
+      address and home, observe `Connected`, and assert one re-subscription per pane, new stream ids,
+      the same visible data, and -- after modifying the file on disk -- a `FileChanged` on the new
+      file stream and a comparison revision bump) and
+      `the_terminal_resubscribes_and_replays_across_a_socket_drop` (a real PTY: the pane creates and
+      attaches the workspace terminal, the socket is dropped under the live daemon, and the new
+      socket re-subscribes the directory once, re-attaches once and replaces the kept screen with the
+      daemon's replay; S9 item 9 explains why this half is not a daemon restart and item 10 why no
+      keystroke is typed).
+    - Everything asserted goes through the public interface: `ShellState`/`AppState` accessors, the
+      emitted `DaemonEvent`s the test records before folding them in (`Wire::absorb`:
+      `Connected`/`Disconnected`, `Explorer` listing paths, `FileSubscribed`/`FileChanged` ids,
+      `DiffEvent::Subscribed`/`Revision`, `CheckoutStatus`, terminal `Directory`/`Attached`/`Replay`),
+      and the public `TerminalSession` screen. No private field, no fake daemon and no invented
+      answer.
+    - RED method, as the task asked: with T1-T7 committed the test is expected to pass, so RED was
+      observed by temporarily neutralizing `reissue_panes` at its one call site in `sync_panes`
+      (`crates/paseo-ui/src/ui/shell.rs:492`, replaced by `let mut changed = false;` for the run only).
+      Observed: `cargo test --test e2e_reconnect` exit 1 with 1 passed and 1 failed in 30.85 s;
+      `every_pane_resubscribes_and_recovers_when_the_daemon_restarts` panicked at
+      `tests/e2e_reconnect.rs:346` on `the panes never reached the expected state: every pane
+      re-subscribed`, and the counters recorded at the deadline were `connected 1`, `explorer []`,
+      `file_subscribed []`, `diff_subscribed []`, `checkout 0`, `revisions []`: the new socket carried
+      `Connected` and nothing else, i.e. no pane had re-subscribed at all. The terminal test passed on
+      that run, which is correct: it pins T3's separate `note_socket`/`reattach_terminal` path. The
+      probe was reverted byte for byte (`cp` back, `git diff` empty, `grep reissue_panes(&cwd)
+      src/ui/shell.rs:492` back in place), and the test file was restored from the pre-probe copy
+      (`cmp` clean), so no neutralizing edit survives.
+    - GREEN, observed after the restore, in `crates/paseo-ui`: `cargo test --test e2e_reconnect` 2
+      passed, 0 failed in 1.94 s; `cargo test --no-fail-fast` 285 unit + 7 loopback + 1 e2e headless +
+      1 e2e panes + 2 e2e reconnect + 1 e2e terminal = 297 passed, 0 failed (baseline 295 plus the two
+      new tests); `cargo fmt --check`, `cargo clippy --all-targets` (no code warning; only the
+      pre-existing manifest warning that `tests/e2e_headless.rs` is in two targets) and `cargo build`
+      exit 0.
+    - Flakiness, observed: three consecutive `cargo test --test e2e_reconnect` runs, each 2 passed and
+      0 failed, 1.94 s of test time and 2.06 s, 2.05 s, 2.05 s wall clock. The single 30 s runs are
+      the RED probes above (the pump's own `TIMEOUT`), never a green run.
+    - Preserve/differential: no production file changed (`git diff` is empty for `crates/paseo-ui/src`
+      and `Cargo.toml`), so `tests/e2e_panes.rs`, `tests/daemon_client.rs` (including
+      `reconnects_cleanly_after_daemon_restart`) and `tests/e2e_terminal.rs` run unchanged and stay
+      green inside the 297. What the new target pins for the untouched paths: the first socket still
+      issues exactly one root listing, one listing for the expanded directory, one `SubscribeFile`,
+      one `SubscribeDiff` and one `CheckoutStatus` (`first_socket_streams`), and the first terminal
+      socket still asks for the directory and attaches once (`attach_terminal`), which is the same
+      shape `the_first_connect_requests_every_pane_resource_once` and
+      `the_first_connect_attaches_the_newest_terminal_once` pin at shell level.
+    - No production defect surfaced: the duplicate and omission classes the test can see (two
+      subscriptions, no subscription, a stale id reused, a screen left stale) are all absent in the
+      runs above. Two daemon behaviors the e2e had to account for, neither a bug: creating a terminal
+      pushes a second directory message on top of the subscribe answer
+      (`TerminalEvent::Changed` -> `terminal_directory_updates`, `crates/paseo-daemon/src/ws.rs`), so
+      the first socket asserts "at least one" directory message while the reconnected one asserts
+      exactly one; and the replay is a snapshot of the daemon's visible screen, so the client's screen
+      can be shifted by one blank row relative to it, which is why the comparison is over the non-blank
+      rows (`active_screen_text`).
+    - Deviations and gaps: S9 items 9, 10 and 11 (new target instead of `e2e_panes.rs` and no
+      `[[test]]` entry; the terminal half is a socket drop because a restart destroys the PTY, and no
+      keystroke is typed into the host shell; the stale-answer rule stays unit-pinned). T8's `Files:`
+      line still names `tests/e2e_panes.rs`, which this unit deliberately did not touch; the parent
+      may correct that line when it writes the closure.

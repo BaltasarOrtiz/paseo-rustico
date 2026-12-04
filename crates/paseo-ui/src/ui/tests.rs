@@ -5,6 +5,8 @@ use rune::{App, Env, Runtime};
 use super::app::SCENE_CWD;
 use super::composer::COMPOSER_COLUMN_KEY;
 use super::composer::{SEND_KEY, STOP_KEY};
+use super::diff::CLOSE_KEY;
+use super::explorer::REFRESH_KEY;
 use super::shell::{Panel, ShellState, app_spec, view};
 use super::theme;
 use super::timeline::{
@@ -12,8 +14,8 @@ use super::timeline::{
     reasoning_body_key, row_key,
 };
 use super::{
-    CONNECTION_PILL_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY,
-    THEME_TOGGLE_KEY, agent_row_key, status_dot_key, workspace_row_key,
+    CONNECTION_PILL_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, PANEL_DIFF_KEY, PANEL_FILES_KEY, ROOT_KEY,
+    SIDEBAR_TOGGLE_KEY, THEME_TOGGLE_KEY, agent_row_key, status_dot_key, workspace_row_key,
 };
 use crate::data::client::{ClientCommand, DaemonEvent};
 use crate::data::diff::{DiffEvent, Revision};
@@ -40,12 +42,11 @@ use paseo_proto::terminal::{TerminalInfo, TerminalSize};
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 fn runtime(state: AppState) -> Runtime<ShellState> {
-    let mut rt = Runtime::new(
-        ShellState::new(state),
-        view,
-        (1180.0, 720.0),
-        Env::new(true, 1.0),
-    );
+    runtime_with(ShellState::new(state))
+}
+
+fn runtime_with(state: ShellState) -> Runtime<ShellState> {
+    let mut rt = Runtime::new(state, view, (1180.0, 720.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt
 }
@@ -1252,5 +1253,159 @@ fn a_terminal_the_fresh_directory_no_longer_lists_is_not_reattached() {
         state.terminal_pane.shown.as_deref(),
         Some(TERM_ID),
         "the pane keeps reporting the terminal it showed"
+    );
+}
+
+#[test]
+fn the_explorer_refresh_control_relists_the_root_and_every_expanded_directory() {
+    let mut state = shell_with_pane_data();
+    state.show_panel(Panel::Files);
+    let mut rt = runtime_with(state);
+    assert!(
+        rt.find(REFRESH_KEY).is_some(),
+        "the open tree offers a refresh control"
+    );
+
+    click(&mut rt, REFRESH_KEY);
+
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        described(&commands),
+        vec!["read-directory .", "read-directory src"],
+        "one request for the root and one for every expanded directory"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|command| workspace_of(command) == Some(PANE_CWD)),
+        "the refresh stays in the workspace the tree shows: {commands:?}"
+    );
+
+    let root = directory_request(&commands, None);
+    let src = directory_request(&commands, Some("src"));
+    deliver(
+        &mut rt.state,
+        listing(
+            &root,
+            ".",
+            &[
+                ("src", EntryKind::Directory),
+                ("README.md", EntryKind::File),
+            ],
+        ),
+    );
+    deliver(
+        &mut rt.state,
+        listing(&src, "src", &[(PANE_FILE, EntryKind::File)]),
+    );
+    assert_eq!(
+        rt.state.app.explorer.rows().len(),
+        3,
+        "the fresh answers rebuild the tree under the expansion the user had"
+    );
+}
+
+#[test]
+fn the_diff_close_control_releases_the_stream_and_keeps_the_pane_closed() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    assert!(
+        rt.find(CLOSE_KEY).is_some(),
+        "the open comparison offers a close control"
+    );
+
+    click(&mut rt, CLOSE_KEY);
+
+    assert_eq!(
+        take_outbox(&mut rt.state),
+        vec![ClientCommand::UnsubscribeDiff {
+            subscription_id: String::from("diff-sub-1"),
+        }],
+        "closing releases the stream the daemon gave the pane"
+    );
+    assert!(
+        matches!(rt.state.app.diff.update(), DiffUpdate::Idle),
+        "the pane forgets the comparison it closed"
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        has_text(&rt, "No comparison open"),
+        "the pane falls back to its idle label"
+    );
+
+    rt.state.sync_panes();
+    rt.state.sync_panes();
+    assert!(
+        rt.state.outbox.is_empty(),
+        "the shell must not subscribe the comparison again on the next polls: {:?}",
+        rt.state.outbox
+    );
+    assert!(
+        matches!(rt.state.app.diff.update(), DiffUpdate::Idle),
+        "the closed pane stays closed while the socket is up"
+    );
+}
+
+#[test]
+fn the_diff_panel_opens_the_comparison_again_after_a_close() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    click(&mut rt, CLOSE_KEY);
+    take_outbox(&mut rt.state);
+    rt.state.sync_panes();
+    assert!(
+        rt.state.outbox.is_empty(),
+        "a closed comparison stays closed until the user asks for it"
+    );
+
+    click(&mut rt, PANEL_FILES_KEY);
+    click(&mut rt, PANEL_DIFF_KEY);
+
+    assert!(
+        rt.state.sync_panes(),
+        "asking for the diff panel subscribes the comparison again"
+    );
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        described(&commands),
+        vec!["subscribe-diff"],
+        "the reopened comparison is the only request"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|command| workspace_of(command) == Some(PANE_CWD)),
+        "the reopened comparison belongs to the selected workspace: {commands:?}"
+    );
+    assert!(
+        matches!(rt.state.app.diff.update(), DiffUpdate::Loading),
+        "the reopened comparison starts loading"
+    );
+    assert!(
+        !rt.state.sync_panes(),
+        "the reopened comparison is subscribed once"
+    );
+    assert!(rt.state.outbox.is_empty(), "nothing is asked twice");
+}
+
+#[test]
+fn a_reconnect_does_not_resurrect_a_comparison_the_user_closed() {
+    let mut state = shell_with_pane_data();
+    assert!(state.close_diff(), "closing releases the stream");
+    take_outbox(&mut state);
+
+    drop_socket(&mut state);
+    connect(&mut state);
+    take_outbox(&mut state);
+
+    state.sync_panes();
+    let commands = take_outbox(&mut state);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, ClientCommand::SubscribeDiff { .. })),
+        "a reconnect re-subscribes only what the panes still show: {commands:?}"
+    );
+    assert!(
+        matches!(state.app.diff.update(), DiffUpdate::Idle),
+        "the closed comparison stays closed across the reconnect"
     );
 }

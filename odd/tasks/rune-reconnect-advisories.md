@@ -93,7 +93,7 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
         must carry its commit hash, which the parent supplies after the commit. The parenthetical
         records the real state until then; T2 carried it until `d92fe342e`, T3 until `2a5e0b589`, T4
-        carries it now.
+        until `b25534023`.
      3. S4's viewport assumption is verified, and the paths it cites move: the claim lives in
         `crates/paseo-daemon/src/terminal/session.rs`, not in
         `crates/paseo-ui/src/terminal/session.rs`, which does not exist (read only, no daemon edit).
@@ -125,6 +125,22 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         `a_buffer_at_the_cap_keeps_every_byte`,
         `a_buffer_over_the_cap_drops_only_the_oldest_bytes` and
         `a_cap_trim_stops_looking_for_a_terminator_after_the_window`.
+     5. S5's two affordances introduce no upstream string, so both labels are deliberate
+        divergences and reuse wording this crate already ships, with no help text: `"Refresh"`
+        (`crates/paseo-ui/src/ui/explorer.rs:147`), the word the git pane's control uses
+        (`crates/paseo-ui/src/ui/git.rs:179`), and `"Close"`
+        (`crates/paseo-ui/src/ui/diff.rs:225`), the file viewer's label
+        (`crates/paseo-ui/src/ui/file_view.rs:32`). No upstream TypeScript pane has either control
+        (`odd/tasks/rune-files-diff-git.md` S10 #11). The close control is drawn only while a
+        comparison is ready, so a loading or failed comparison has no release control; the
+        comparison the user closed reopens only through the Diff panel button, because
+        `ShellState::close_diff` (`crates/paseo-ui/src/ui/shell.rs:411-417`) clears
+        `subscribed_diff` and sets `diff_closed` (`:85`) while `show_panel(Panel::Diff)`
+        (`:402-407`) clears that marker again: closing therefore sticks across polls and reconnects
+        (pinned by `the_diff_panel_opens_the_comparison_again_after_a_close` and
+        `a_reconnect_does_not_resurrect_a_comparison_the_user_closed`). `DiffState::close`
+        (`crates/paseo-ui/src/diff/state.rs:143-159`) also forgets the endpoints, so the state has
+        nothing to reissue after a reconnect.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -139,10 +155,10 @@ T2. Shell re-issue of the explorer, file, git and diff requests after `Connected
 T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: done (`2a5e0b589`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
-T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: done (`b25534023`).
     Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
 
-T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: pending.
+T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/explorer.rs`, `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
 
 T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: pending.
@@ -381,3 +397,87 @@ L7 (T4 delivered, uncommitted at the time of writing; the parent supplies the ha
       decision and its alternatives are recorded in S9 item 4. The parser, the cap value and the
       shell are untouched.
     - Deviations: none beyond the design decision in S9 item 4; no new string and no dependency.
+
+L8 (T5 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first, all driving the controls through the keys the panes mount, in
+      `crates/paseo-ui/src/ui/tests.rs` (the crate still has no `ui/shell/tests.rs`, and
+      `ui/diff/tests.rs`/`ui/explorer/tests.rs` only test pure helpers, so the runtime tests live
+      in `ui/tests.rs`): `the_explorer_refresh_control_relists_the_root_and_every_expanded_directory`
+      (`:1260`), `the_diff_close_control_releases_the_stream_and_keeps_the_pane_closed` (`:1309`),
+      `the_diff_panel_opens_the_comparison_again_after_a_close` (`:1349`) and
+      `a_reconnect_does_not_resurrect_a_comparison_the_user_closed` (`:1390`), plus the state test
+      `crates/paseo-ui/src/diff/state/tests.rs::a_closed_comparison_is_not_reissued_after_a_reconnect`
+      (`:234`). The three shell tests reuse the T2 fixture `shell_with_pane_data` (`:741`), whose
+      comparison already carries the daemon's `diff-sub-1`; a new `runtime_with(ShellState)` helper
+      (`:48`) mounts a prepared shell so a click can reach it.
+    - RED, compile, observed before any key or control existed: `cargo test --lib --no-fail-fast
+      ui::tests::` exit 101 with 3 errors, `error[E0432]: unresolved import
+      super::explorer::REFRESH_KEY` and `... super::diff::CLOSE_KEY` (`ui/tests.rs`, imports) and
+      `error[E0599]: no method named close_diff found for struct ShellState` (`:1392`), i.e. the
+      controls the unit adds did not exist.
+    - RED, assertions, observed with the two keys, both controls and a naive `close_diff` (dispatch
+      `DiffState::close` only) in place: `cargo test --lib --no-fail-fast ui::tests::` exit 101 with
+      28 passed and 2 failed. `the_diff_panel_opens_the_comparison_again_after_a_close` panicked on
+      `assert!(rt.state.sync_panes(), "asking for the diff panel subscribes the comparison again")`
+      (`ui/tests.rs:1364`): the marker `subscribed_diff` still named the workspace, so nothing ever
+      subscribed the comparison again after a close. `a_reconnect_does_not_resurrect_a_comparison_the
+      _user_closed` panicked at `:1405` with the whole outbox, which still held
+      `SubscribeDiff { cwd: "/workspace/paseo-rustico", base: Rev { rev: "HEAD" }, head: Worktree,
+      merge_base: false, ignore_whitespace: false }` after `Disconnected` then `Connected`: a
+      closed comparison was resurrected by the reconnect. `cargo test --lib --no-fail-fast
+      diff::state::tests` exit 101 with 8 passed and 1 failed:
+      `a_closed_comparison_is_not_reissued_after_a_reconnect` panicked on
+      `assert!(!state.reconnect_needed(), "a comparison the user closed has nothing to
+      re-subscribe")` (`diff/state/tests.rs:241`), because `close` kept `cwd`/`base`/`head` and
+      `invalidate` therefore still queued a `SubscribeDiff`. The two tests that only drive the
+      controls passed on that naive wiring, which is why the gate and the state fix carry the
+      assertion REDs above.
+    - GREEN, observed after the implementation, in `crates/paseo-ui`: `cargo test --lib
+      --no-fail-fast` 269 unit passed, 0 failed; `cargo test --no-fail-fast` 269 unit + 7 loopback +
+      1 e2e headless + 1 e2e panes + 1 e2e terminal = 279 passed, 0 failed (baseline 274 plus the 5
+      new tests); `cargo clippy --all-targets` no code warning (only the pre-existing manifest
+      warning that `tests/e2e_headless.rs` is in two targets); `cargo fmt --check` and `cargo build`
+      exit 0.
+    - Delivered: the explorer header gained its `Refresh` control (`crates/paseo-ui/src/ui/explorer.rs:147-155`,
+      key `paseo_explorer_refresh` at `:25`) which calls the existing `ExplorerState::refresh` and
+      dispatches what it returns, so one press asks for `read-directory .` plus one request per
+      expanded directory; the diff toolbar gained a right-aligned `Close` control
+      (`crates/paseo-ui/src/ui/diff.rs:225-230`, key `paseo_diff_close` at `:50`) which calls
+      `ShellState::close_diff` (`crates/paseo-ui/src/ui/shell.rs:411-417`); `close_diff` clears
+      `subscribed_diff`, sets `diff_closed` (`:85`) and dispatches the one `UnsubscribeDiff` the
+      state returns, and `DiffState::close` (`crates/paseo-ui/src/diff/state.rs:143-159`) now also
+      forgets `cwd`/`base`/`head`/`ignore_whitespace`, so the state has nothing to reissue after a
+      reconnect. `sync_panes` skips its diff block while `diff_closed` is set (`:477-489`) and opens
+      through the new `ShellState::open_comparison` (`:419-431`), which the Diff panel button's
+      `show_panel(Panel::Diff)` (`:402-407`) re-arms by clearing `diff_closed`: closing sticks
+      across polls and reconnects, and the comparison reopens only when the user asks for the panel.
+    - Preserve: `the_first_connect_requests_every_pane_resource_once` pins the untouched first
+      connect (`read-directory .`, `checkout-status`, `checkout-pr-status`, then a settled no-op)
+      and `a_reconnect_reissues_every_pane_resource_once` still emits exactly one
+      `subscribe-diff` among the reissued panes, both green before and after the change; the
+      explorer refresh state tests (`a_refresh_still_replaces_the_tree_and_forgets_the_old_generation`,
+      `a_stale_answer_is_dropped`) and the diff close tests (`closing_unsubscribes`,
+      `a_refusal_and_a_close_still_release_the_stream`) pass unchanged. The three offline scenes
+      still render and were probed headless on this machine (see the next line). No part of
+      `sync_panes` that an unnamed caller uses changed: the only behavior difference is the new
+      `!diff_closed` term, which is false on every path that existed before a close, and
+      `show_panel` only differs for `Panel::Diff`.
+    - Probes, observed: `cargo run -- --scene files --snap /tmp/t5-files.png` exits 101 with
+      ``error: `cargo run` could not determine which binary to run ... available binaries:
+      fake-claude, paseo-ui``, because the crate ships two binaries; the working form
+      `cargo run --bin paseo-ui -- --scene files --snap /tmp/t5-files.png` exits 0 ("1 frames at 60
+      fps", 490 instances) and draws `Files · Refresh · Hidden` plus the open `src/main.rs`. The
+      same form for `--scene diff` (exit 0, 618 instances, `Unified/Split/Wrap/Prev hunk/Next hunk`
+      with `Close` at the right edge) and `--scene git` (exit 0, 482 instances, unchanged) rendered;
+      the three PNGs are `/tmp/t5-files.png`, `/tmp/t5-diff.png` and `/tmp/t5-git.png`.
+    - Deviations: S9 item 5 records the two reused strings and the reopen gesture; no dependency and
+      no new wire family.
+    - T6 should know: the diff toolbar is `crates/paseo-ui/src/ui/diff.rs::toolbar` (`:192-232`),
+      which already right-aligns one action after `el().grow(1.0)`, so compare controls belong
+      before that spacer next to `Unified`/`Split`/`Wrap`. Opening a compare should go through
+      `ShellState::open_comparison` (`crates/paseo-ui/src/ui/shell.rs:419-431`) instead of calling
+      `state.app.diff.open` directly: it keeps `subscribed_diff` naming the workspace (so
+      `sync_panes` does not replace the user's compare with `HEAD`..worktree) and clears
+      `diff_closed`. `DiffState` keeps no public base/head accessor any more after a close, so the
+      controls need their own selection state; `DiffState::open` already releases the previous
+      subscription (`crates/paseo-ui/src/diff/state.rs:65-75`).

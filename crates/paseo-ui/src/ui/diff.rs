@@ -46,6 +46,9 @@ pub fn counter_key() -> &'static str {
     "paseo_diff_counter"
 }
 
+/// Key of the control that releases the open comparison.
+pub const CLOSE_KEY: &str = "paseo_diff_close";
+
 /// Key of one omitted path's stub.
 pub fn omitted_stub_key(path: &str) -> String {
     format!("paseo_diff_omitted_{path}")
@@ -218,6 +221,14 @@ fn toolbar(state: &ShellState, kit: &Kit) -> El {
         .child(prev_button(kit))
         .child(next_button(kit))
         .child(el().grow(1.0))
+        .child(
+            Button::new("Close")
+                .on_press(|state: &mut ShellState| {
+                    state.close_diff();
+                })
+                .build(kit)
+                .key(CLOSE_KEY),
+        )
 }
 
 fn mode_button(label: &str, mode: DiffMode, active: bool, key: &'static str, kit: &Kit) -> El {

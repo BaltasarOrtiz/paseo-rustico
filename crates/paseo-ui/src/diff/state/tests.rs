@@ -229,3 +229,25 @@ fn a_refusal_and_a_close_still_release_the_stream() {
         "a refused stream needs no release"
     );
 }
+
+#[test]
+fn a_closed_comparison_is_not_reissued_after_a_reconnect() {
+    let mut state = opened();
+    state.apply_subscribed("diff-1".to_string(), 3);
+    state.apply_revision(revision(3, 1, "a.txt"));
+    assert_eq!(state.close().len(), 1, "closing releases the stream");
+
+    state.invalidate();
+    assert!(
+        !state.reconnect_needed(),
+        "a comparison the user closed has nothing to re-subscribe"
+    );
+    assert!(
+        state.reissue().is_empty(),
+        "a reconnect never asks for a comparison that is closed"
+    );
+    assert!(
+        matches!(state.update(), DiffUpdate::Idle),
+        "the pane stays on its idle label"
+    );
+}

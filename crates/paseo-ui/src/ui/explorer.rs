@@ -21,6 +21,8 @@ pub const HIDDEN_TOGGLE_KEY: &str = "paseo_explorer_hidden";
 pub const STATUS_LABEL_KEY: &str = "paseo_explorer_status";
 /// Key of the scrollable row list.
 pub const LIST_KEY: &str = "paseo_explorer_list";
+/// Key of the control that relists the root and every expanded directory.
+pub const REFRESH_KEY: &str = "paseo_explorer_refresh";
 
 /// Points of left padding added per depth level.
 const INDENT_STEP: f32 = 12.0;
@@ -141,6 +143,17 @@ fn header(shows_hidden: bool, kit: &Kit) -> El {
                 .color(kit.c.text_base),
         )
         .child(el().grow(1.0))
+        .child(
+            Button::new("Refresh")
+                .on_press(|state: &mut ShellState| {
+                    let commands = state.app.explorer.refresh();
+                    for command in commands {
+                        state.dispatch(command);
+                    }
+                })
+                .build(kit)
+                .key(REFRESH_KEY),
+        )
         .child(
             Button::new("Hidden")
                 .variant(ButtonVariant::Ghost)

@@ -78,6 +78,11 @@ pub struct ShellState {
     subscribed_git: Option<String>,
     /// Workspace whose comparison was already subscribed.
     subscribed_diff: Option<String>,
+    /// Whether the user closed the comparison while the diff panel stayed open.
+    ///
+    /// Closing releases the stream and leaves the pane on its idle label; the next polls must not
+    /// subscribe it again, so this holds until the user asks for the diff panel again.
+    diff_closed: bool,
     /// File the viewer was last asked to open.
     open_file: Option<String>,
     /// Revision mirrored into `diff_view`.
@@ -120,6 +125,7 @@ impl ShellState {
             subscribed_explorer: None,
             subscribed_git: None,
             subscribed_diff: None,
+            diff_closed: false,
             open_file: None,
             synced_diff_revision: 0,
             offline_scene: false,
@@ -390,8 +396,37 @@ impl ShellState {
     }
 
     /// Switches the surface the main pane shows.
+    ///
+    /// Asking for the diff panel is how the user opens a comparison again after closing one, so it
+    /// clears the marker that kept the panes from subscribing it.
     pub fn show_panel(&mut self, panel: Panel) {
+        if panel == Panel::Diff {
+            self.diff_closed = false;
+        }
         self.panel = panel;
+    }
+
+    /// Releases the open comparison through [`crate::diff::state::DiffState::close`] and keeps the
+    /// pane on its idle label until the user opens a comparison again.
+    pub fn close_diff(&mut self) -> bool {
+        self.subscribed_diff = None;
+        self.diff_closed = true;
+        let commands = self.app.diff.close();
+        self.dispatch_all(commands)
+    }
+
+    /// Subscribes one comparison and records the workspace the pane now follows.
+    pub fn open_comparison(
+        &mut self,
+        cwd: &str,
+        base: DiffEndpoint,
+        head: DiffEndpoint,
+        ignore_whitespace: bool,
+    ) -> bool {
+        self.subscribed_diff = Some(cwd.to_string());
+        self.diff_closed = false;
+        let commands = self.app.diff.open(cwd, base, head, ignore_whitespace);
+        self.dispatch_all(commands)
     }
 
     /// Keeps the explorer, the viewer, the comparison and the git surface pointed at the selected
@@ -439,19 +474,18 @@ impl ShellState {
             }
             changed = true;
         }
-        if self.panel == Panel::Diff && self.subscribed_diff.as_deref() != Some(cwd.as_str()) {
-            self.subscribed_diff = Some(cwd.clone());
-            for command in self.app.diff.open(
+        if self.panel == Panel::Diff
+            && !self.diff_closed
+            && self.subscribed_diff.as_deref() != Some(cwd.as_str())
+        {
+            changed |= self.open_comparison(
                 &cwd,
                 DiffEndpoint::Rev {
                     rev: "HEAD".to_string(),
                 },
                 DiffEndpoint::Worktree,
                 false,
-            ) {
-                self.dispatch(command);
-            }
-            changed = true;
+            );
         }
         if self.sync_diff_view() {
             changed = true;

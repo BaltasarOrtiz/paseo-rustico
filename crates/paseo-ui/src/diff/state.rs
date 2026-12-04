@@ -137,7 +137,14 @@ impl DiffState {
     }
 
     /// Releases the stream and forgets the comparison.
+    ///
+    /// The endpoints go too, so a later reconnect cannot re-subscribe a comparison the user
+    /// closed and [`Self::invalidate`] finds nothing to reissue.
     pub fn close(&mut self) -> Vec<ClientCommand> {
+        self.cwd = None;
+        self.base = None;
+        self.head = None;
+        self.ignore_whitespace = false;
         self.update = DiffUpdate::Idle;
         self.slot = None;
         self.revision = 0;

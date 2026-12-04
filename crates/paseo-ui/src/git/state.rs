@@ -30,8 +30,10 @@ pub struct GitState {
     cwd: Option<String>,
     status: GitStatus,
     pr: Option<CheckoutPrStatusPayload>,
-    status_pending: bool,
-    pr_pending: bool,
+    /// Status answers still owed for `cwd`, oldest first.
+    status_in_flight: u16,
+    /// Checks answers still owed for `cwd`, oldest first.
+    pr_in_flight: u16,
     reconnect_needed: bool,
 }
 
@@ -42,8 +44,8 @@ impl GitState {
         self.status = GitStatus::Loading;
         self.pr = None;
         self.reconnect_needed = false;
-        self.status_pending = true;
-        self.pr_pending = true;
+        self.status_in_flight = self.status_in_flight.saturating_add(1);
+        self.pr_in_flight = self.pr_in_flight.saturating_add(1);
         vec![
             ClientCommand::CheckoutStatus {
                 cwd: cwd.to_string(),
@@ -55,10 +57,10 @@ impl GitState {
     }
 
     /// Folds one `checkout_status_response`.
+    ///
+    /// Only the answer that finishes the last outstanding ask is adopted: a refresh can be asked
+    /// for again before the previous one answers, and the earlier answer is the staler one.
     pub fn apply_status(&mut self, payload: CheckoutStatusPayload) {
-        if !self.status_pending {
-            return;
-        }
         let (cwd, error) = match &payload {
             CheckoutStatusPayload::Git(git) => (git.cwd.as_str(), git.error.as_ref()),
             CheckoutStatusPayload::NotGit(not) => (not.cwd.as_str(), not.error.as_ref()),
@@ -66,7 +68,9 @@ impl GitState {
         if Some(cwd) != self.cwd.as_deref() {
             return;
         }
-        self.status_pending = false;
+        if !adopt(&mut self.status_in_flight) {
+            return;
+        }
         if let Some(error) = error {
             self.status = GitStatus::Failed(error.message.clone());
             return;
@@ -77,15 +81,14 @@ impl GitState {
         };
     }
 
-    /// Folds one `checkout_pr_status_response`.
+    /// Folds one `checkout_pr_status_response`, adopting only the last outstanding answer.
     pub fn apply_pr(&mut self, payload: CheckoutPrStatusPayload) {
-        if !self.pr_pending {
-            return;
-        }
         if Some(payload.cwd.as_str()) != self.cwd.as_deref() {
             return;
         }
-        self.pr_pending = false;
+        if !adopt(&mut self.pr_in_flight) {
+            return;
+        }
         self.pr = Some(payload);
     }
 
@@ -93,8 +96,8 @@ impl GitState {
     ///
     /// The report and its checks stay on screen; nothing the lost socket still owed is merged.
     pub fn invalidate(&mut self) {
-        self.status_pending = false;
-        self.pr_pending = false;
+        self.status_in_flight = 0;
+        self.pr_in_flight = 0;
         self.reconnect_needed = self.cwd.is_some();
     }
 
@@ -113,8 +116,8 @@ impl GitState {
         let Some(cwd) = self.cwd.clone() else {
             return Vec::new();
         };
-        self.status_pending = true;
-        self.pr_pending = true;
+        self.status_in_flight = self.status_in_flight.saturating_add(1);
+        self.pr_in_flight = self.pr_in_flight.saturating_add(1);
         vec![
             ClientCommand::CheckoutStatus { cwd: cwd.clone() },
             ClientCommand::CheckoutPrStatus { cwd },
@@ -145,3 +148,15 @@ impl GitState {
 
 #[cfg(test)]
 mod tests;
+
+/// Counts one answer off `in_flight` and reports whether it was the last outstanding ask.
+///
+/// `false` also covers an answer no ask is waiting for, so anything a lost socket still owed is
+/// dropped instead of merged.
+fn adopt(in_flight: &mut u16) -> bool {
+    if *in_flight == 0 {
+        return false;
+    }
+    *in_flight -= 1;
+    *in_flight == 0
+}

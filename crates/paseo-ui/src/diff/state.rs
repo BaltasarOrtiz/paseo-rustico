@@ -188,7 +188,8 @@ pub struct DiffState {
     revision: u64,
     assembler: Assembler,
     update: DiffUpdate,
-    subscribe_pending: bool,
+    /// Requests still waiting for their `Subscribed` or `Refused` answer, newest last.
+    subscribe_in_flight: u16,
     reconnect_needed: bool,
 }
 
@@ -242,7 +243,7 @@ impl DiffState {
         self.assembler.clear();
         self.update = DiffUpdate::Loading;
         self.reconnect_needed = false;
-        self.subscribe_pending = true;
+        self.subscribe_in_flight = self.subscribe_in_flight.saturating_add(1);
         commands.push(ClientCommand::SubscribeDiff {
             cwd: cwd.to_string(),
             base: compare.base.clone(),
@@ -254,25 +255,40 @@ impl DiffState {
     }
 
     /// Records the stream the daemon started and the slot its frames will carry.
+    ///
+    /// Only the answer that finishes the last outstanding request is adopted: the user can pick
+    /// another comparison while the first request is still in flight, and the earlier answer
+    /// belongs to a comparison already replaced. The daemon drops that earlier stream with the
+    /// socket that owns it (S9 item 13).
     pub fn apply_subscribed(&mut self, subscription_id: String, slot: u8) {
-        if !self.subscribe_pending {
+        if !self.adopt_answer() {
             return;
         }
-        self.subscribe_pending = false;
         self.subscription_id = Some(subscription_id);
         self.slot = Some(slot);
         self.update = DiffUpdate::Loading;
     }
 
-    /// Records a refusal.
+    /// Records a refusal of the last outstanding request.
     pub fn apply_refused(&mut self, code: DiffErrorCode, message: String) {
-        if !self.subscribe_pending {
+        if !self.adopt_answer() {
             return;
         }
-        self.subscribe_pending = false;
         self.subscription_id = None;
         self.slot = None;
         self.update = DiffUpdate::Failed { code, message };
+    }
+
+    /// Counts one answer off and reports whether it is the last outstanding request's.
+    ///
+    /// `false` also covers an answer no request is waiting for, so anything a lost socket still
+    /// owed is dropped.
+    fn adopt_answer(&mut self) -> bool {
+        if self.subscribe_in_flight == 0 {
+            return false;
+        }
+        self.subscribe_in_flight -= 1;
+        self.subscribe_in_flight == 0
     }
 
     /// Folds one complete revision, ignoring one older than the last completed.
@@ -306,7 +322,7 @@ impl DiffState {
         self.slot = None;
         self.revision = 0;
         self.assembler.clear();
-        self.subscribe_pending = false;
+        self.subscribe_in_flight = 0;
         self.reconnect_needed = false;
         self.subscription_id
             .take()
@@ -324,7 +340,7 @@ impl DiffState {
         self.slot = None;
         self.revision = 0;
         self.assembler.clear();
-        self.subscribe_pending = false;
+        self.subscribe_in_flight = 0;
         self.reconnect_needed = self.opened.is_some();
     }
 
@@ -346,7 +362,7 @@ impl DiffState {
         self.slot = None;
         self.revision = 0;
         self.assembler.clear();
-        self.subscribe_pending = true;
+        self.subscribe_in_flight = self.subscribe_in_flight.saturating_add(1);
         vec![ClientCommand::SubscribeDiff {
             cwd,
             base: compare.base,

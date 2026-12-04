@@ -1594,6 +1594,41 @@ fn a_reconnect_resubscribes_the_selected_compare() {
     );
 }
 
+#[test]
+fn a_compare_chosen_offline_is_subscribed_once_after_the_reconnect() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    drop_socket(&mut rt.state);
+
+    click(&mut rt, preset_key(ComparePreset::HeadIndex));
+    click(&mut rt, MERGE_BASE_KEY);
+    click(&mut rt, IGNORE_WHITESPACE_KEY);
+    assert!(
+        rt.state.outbox.is_empty(),
+        "a compare change asks the daemon for nothing while the socket is down: {:?}",
+        rt.state.outbox
+    );
+
+    connect(&mut rt.state);
+    assert!(
+        rt.state.sync_panes(),
+        "the reconnect reissues the open panes"
+    );
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, ClientCommand::SubscribeDiff { .. }))
+            .count(),
+        1,
+        "the compare chosen offline is subscribed exactly once: {commands:?}"
+    );
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Index, true, true),
+        "the reconnect asks for the compare and the flags the user selected: {commands:?}"
+    );
+}
+
 /// The daemon failure the banner repeats.
 const BANNER_ERROR: &str = "read_directory failed: permission denied (os error 13)";
 /// A second, different daemon failure.

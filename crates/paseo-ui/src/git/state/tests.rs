@@ -147,6 +147,34 @@ fn the_checks_of_the_pull_request_are_exposed() {
 }
 
 #[test]
+fn two_refresh_pairs_in_flight_adopt_the_last_answers() {
+    let mut state = GitState::default();
+    state.refresh("H:/w");
+    state.refresh("H:/w");
+
+    state.apply_status(git_status("H:/w", "older"));
+    assert_eq!(
+        state.status(),
+        &GitStatus::Loading,
+        "the earlier of two status answers is not adopted"
+    );
+    state.apply_pr(pr_status("H:/w", "checkout-pr-older"));
+    assert_eq!(state.pr(), None, "the earlier checks answer is not adopted");
+
+    state.apply_status(git_status("H:/w", "newer"));
+    let GitStatus::Repo(git) = state.status() else {
+        panic!("the last status answer is adopted");
+    };
+    assert_eq!(git.current_branch.as_deref(), Some("newer"));
+    state.apply_pr(pr_status("H:/w", "checkout-pr-newer"));
+    assert_eq!(
+        state.pr().map(|pr| pr.request_id.as_str()),
+        Some("checkout-pr-newer"),
+        "the last checks answer is the one the surface shows"
+    );
+}
+
+#[test]
 fn a_connection_loss_drops_the_pending_answers_and_keeps_the_report() {
     let mut state = GitState::default();
     state.refresh("H:/w");

@@ -614,6 +614,21 @@ fn a_cap_trim_stops_looking_for_a_terminator_after_the_window() {
 }
 
 #[test]
+fn a_cap_trim_stops_a_run_of_continuation_bytes_at_three() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    // Every byte is a UTF-8 continuation byte, so a front that stepped past all of them would
+    // throw the whole buffer away instead of only its oldest bytes.
+    output(&mut state, "t1", &vec![0x80; MAX_PENDING_BYTES + 100]);
+    let kept = pending(&state, "t1");
+    assert!(
+        kept.len() <= MAX_PENDING_BYTES && kept.len() + 3 >= MAX_PENDING_BYTES,
+        "the trim keeps the cap minus at most three skipped bytes, kept {}",
+        kept.len()
+    );
+}
+
+#[test]
 fn a_buffer_at_the_cap_keeps_every_byte() {
     let mut state = TerminalState::default();
     attach(&mut state, "t1", Size::new(5, 20));

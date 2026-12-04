@@ -24,6 +24,9 @@ const ESCAPE_SCAN_WINDOW: usize = 4 * 1024;
 /// The `ESC` byte that opens every escape sequence and aborts every control string.
 const ESC: u8 = 0x1B;
 
+/// Most UTF-8 continuation bytes one character can carry after its lead byte.
+const MAX_CONTINUATION_BYTES: usize = 3;
+
 /// Largest replay geometry the pane will adopt, so malformed metadata cannot allocate the world.
 pub const MAX_REPLAY_ROWS: u16 = 1000;
 /// Largest replay width the pane will adopt.
@@ -652,9 +655,13 @@ fn safe_front(bytes: &[u8], cut: usize) -> usize {
 }
 
 /// First index at or after `start` that is not a UTF-8 continuation byte.
+///
+/// It never steps past [`MAX_CONTINUATION_BYTES`]: a buffer that reaches the trim with a long run
+/// of continuation bytes at its front would otherwise make the trim drop every byte it holds.
 fn skip_continuation(bytes: &[u8], start: usize) -> usize {
+    let last = (start + MAX_CONTINUATION_BYTES).min(bytes.len());
     let mut index = start;
-    while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+    while index < last && bytes[index] & 0xC0 == 0x80 {
         index += 1;
     }
     index

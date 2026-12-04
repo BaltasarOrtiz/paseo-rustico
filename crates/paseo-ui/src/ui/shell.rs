@@ -423,10 +423,18 @@ impl ShellState {
     }
 
     /// Subscribes one comparison and records the workspace the pane now follows.
+    ///
+    /// A choice made while the socket is down keeps the selection instead of sending it: the
+    /// request would be dropped (`handle_offline_command`), so the comparison is recorded for its
+    /// side effect and the loss re-arms the reissue that subscribes it once the socket returns.
     pub fn open_comparison(&mut self, cwd: &str, compare: &Compare) -> bool {
         self.subscribed_diff = Some(cwd.to_string());
         self.diff_closed = false;
         let commands = self.app.diff.open_compare(cwd, compare);
+        if !self.app.connection.is_online() {
+            self.app.diff.invalidate();
+            return false;
+        }
         self.dispatch_all(commands)
     }
 

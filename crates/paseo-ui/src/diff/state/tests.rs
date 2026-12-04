@@ -362,6 +362,85 @@ fn a_replacement_compare_releases_the_previous_stream() {
 }
 
 #[test]
+fn two_compares_in_flight_adopt_the_last_answers_stream() {
+    let mut state = DiffState::default();
+    let compare = |head: DiffEndpoint| Compare {
+        base: head_rev(),
+        head,
+        merge_base: false,
+        ignore_whitespace: false,
+    };
+    assert_eq!(
+        state
+            .open_compare("H:/w", &compare(DiffEndpoint::Worktree))
+            .len(),
+        1,
+        "the first compare is asked for"
+    );
+    assert_eq!(
+        state
+            .open_compare("H:/w", &compare(DiffEndpoint::Index))
+            .len(),
+        1,
+        "the replacement is asked for before the first one answers"
+    );
+
+    state.apply_subscribed("diff-a".to_string(), 3);
+    assert!(
+        matches!(state.update(), DiffUpdate::Loading),
+        "the first of two answers is not adopted"
+    );
+    state.apply_revision(revision(3, 1, "a.txt"));
+    assert_eq!(
+        state.revision(),
+        0,
+        "frames of the replaced compare never reach the pane"
+    );
+
+    state.apply_subscribed("diff-b".to_string(), 5);
+    state.apply_revision(revision(5, 1, "b.txt"));
+    let DiffUpdate::Ready { files, .. } = state.update() else {
+        panic!("the last answer is adopted");
+    };
+    assert_eq!(files[0].path(), "b.txt");
+    assert_eq!(state.revision(), 1, "the last stream's revision lands");
+
+    assert_eq!(
+        state.close(),
+        vec![ClientCommand::UnsubscribeDiff {
+            subscription_id: "diff-b".to_string(),
+        }],
+        "the state holds the last request's stream; the earlier one is left subscribed"
+    );
+}
+
+#[test]
+fn a_refusal_of_a_replaced_compare_does_not_replace_the_last_answer() {
+    let mut state = DiffState::default();
+    let compare = |head: DiffEndpoint| Compare {
+        base: head_rev(),
+        head,
+        merge_base: false,
+        ignore_whitespace: false,
+    };
+    state.open_compare("H:/w", &compare(DiffEndpoint::Worktree));
+    state.open_compare("H:/w", &compare(DiffEndpoint::Index));
+
+    state.apply_refused(DiffErrorCode::NotGitRepo, "the replaced one".to_string());
+    assert!(
+        matches!(state.update(), DiffUpdate::Loading),
+        "the refusal of a replaced compare is not shown"
+    );
+
+    state.apply_subscribed("diff-b".to_string(), 5);
+    state.apply_revision(revision(5, 1, "b.txt"));
+    assert!(
+        matches!(state.update(), DiffUpdate::Ready { .. }),
+        "the last answer is the one the pane shows"
+    );
+}
+
+#[test]
 fn a_merge_base_only_applies_to_a_revision_base() {
     let mut compare = CompareSelection::default();
     assert!(

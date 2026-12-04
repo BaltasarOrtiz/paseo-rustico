@@ -96,7 +96,7 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         the pill reads "Online" while the panes still show the previous socket's data. A marker
         there needs a per-pane "answer pending" flag, and the flags that already say so are private
         (`ExplorerState::pending`, `FileState::request_id`/`subscribe_pending`,
-        `DiffState::subscribe_pending`, `GitState::status_pending`/`pr_pending`); their modules
+        `DiffState::subscribe_in_flight`, `GitState::status_in_flight`/`pr_in_flight`); their modules
         (`explorer/state.rs`, `files/state.rs`, `diff/state.rs`, `git/state.rs`) are outside T7's
         edit surfaces, and a shell-level guess would also fire on ordinary refreshes, so T7 added
         none and S3's marker stays a deviation in that window.
@@ -247,8 +247,78 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         (`crates/paseo-ui/src/state/tests.rs::a_lost_socket_never_merges_its_late_answers_into_the_panes`)
         and the e2e adds the id-level half: both new sockets name their own file and comparison
         streams.
+    12. A compare chosen while the socket is down is kept, not sent: `ShellState::open_comparison`
+        (`crates/paseo-ui/src/ui/shell.rs:430-439`) records the selection through
+        `DiffState::open_compare` for its side effect, discards the commands the offline client
+        would drop (`crates/paseo-ui/src/data/client.rs:575`), and calls `DiffState::invalidate()` so
+        `reconnect_needed` is re-armed and the reconnect's `reissue` subscribes it exactly once; it
+        returns `false` offline, so no caller reports a request it did not make. Before this batch
+        the three compare controls reached `open_comparison` with no online check: the request was
+        dropped, `invalidate()` had already run at the loss, and the pane stayed on "Loading" until
+        another compare change. Pinned by
+        `crates/paseo-ui/src/ui/tests.rs::a_compare_chosen_offline_is_subscribed_once_after_the_reconnect`.
+    13. Closing B2's race: `DiffState` counts the `SubscribeDiff` answers it is owed
+        (`subscribe_in_flight`) instead of holding one bool, and adopts only the answer that brings
+        the count to zero, so a compare picked while the previous one is in flight shows the last
+        request's stream while the earlier `Subscribed`/`Refused` is ignored; `close()` and
+        `invalidate()` reset the count, `open_compare` and `reissue` add one ask each. The earlier
+        answer's stream is *not* released: `DiffState::apply`/`apply_subscribed` return no
+        `ClientCommand` and their caller (`AppState::apply_event`, `crates/paseo-ui/src/state.rs`) is
+        outside this batch's surfaces, so no `UnsubscribeDiff` can be emitted there. The decision and
+        its bound: the leak ends with the connection, because the daemon keeps diff subscriptions in
+        the per-socket `SocketState` (`crates/paseo-daemon/src/ws.rs:189-209,1073-1117`) and drops it
+        when that socket closes; the leaked stream also has no slot recorded here, so none of its
+        frames is merged. Releasing it eagerly needs a command-returning `apply`, i.e. an edit to
+        `crates/paseo-ui/src/state.rs`. Pinned by
+        `diff/state/tests.rs::two_compares_in_flight_adopt_the_last_answers_stream` (the state holds
+        the last answer's id: `close` names `diff-b`) and
+        `a_refusal_of_a_replaced_compare_does_not_replace_the_last_answer`.
+    14. `skip_continuation` (`crates/paseo-ui/src/terminal/state.rs`) is capped at
+        `MAX_CONTINUATION_BYTES = 3`, the most continuation bytes a UTF-8 character carries after its
+        lead byte. It used to scan to the end of the buffer, so a cap trim whose front landed in a
+        long run of `0x80..=0xBF` bytes kept nothing and emptied the whole 8 MiB buffer. The cap, the
+        drop-from-the-front policy and the two-step boundary rule (item 4) are unchanged; only the
+        UTF-8 step is bounded now. Pinned by
+        `terminal/state/tests.rs::a_cap_trim_stops_a_run_of_continuation_bytes_at_three`, whose RED
+        retained 0 bytes.
+    15. `GitState` counts its outstanding status and checks asks (`status_in_flight`, `pr_in_flight`)
+        instead of two booleans and adopts only the answer that brings each count to zero, so two
+        refreshes of one workspace no longer lose the fresher report to the staler one; one private
+        `adopt` helper does the counting for both, `refresh`/`reissue` add one ask each and
+        `invalidate()` resets both counts. Small enough to stay inside this batch
+        (`crates/paseo-ui/src/git/state.rs` only, no client change), so it is done rather than
+        deferred. Pinned by
+        `git/state/tests.rs::two_refresh_pairs_in_flight_adopt_the_last_answers`.
+    16. The shell error banner truncates on screen: `error_banner`
+        (`crates/paseo-ui/src/ui/shell.rs:893-910`) draws the message with `.max_lines(3)`, so an
+        error longer than three lines is cut in the pane while its text stays verbatim (this crate
+        adds no rewording and no ellipsis). Recorded as the review's A3 note; a taller banner needs a
+        scroll or expand affordance, which S5 does not assign.
+    17. A failed terminal re-attach is never retried, the review's A4 note: the re-attach is driven
+        by the session's `stale` flag and `on_attach_failed` clears it
+        (`crates/paseo-ui/src/terminal/state.rs`), so a terminal the daemon reports as gone
+        (`Terminal not found` after a daemon restart, S9 item 9) keeps its failure label and the pane
+        waits for the user to select or create another one. Deliberate: a retry would repeat a
+        request the daemon already answered, and the restart case cannot succeed because PTYs do not
+        survive the daemon. Documented, not changed in this batch.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
+    Outcome, observed: the independent read-only review of `534b49f28..HEAD` reported two blockers
+    (`B1`: a compare chosen while offline was lost and the diff pane stayed on "Loading"; `B2`: two
+    compares in flight adopted the earlier `Subscribed` and dropped the last one) and four
+    non-blocking notes (`A1`: unbounded `skip_continuation`; `A2`: two in-flight git refreshes lost
+    the fresher answer; `A3`: the banner's `.max_lines(3)` truncates long errors on screen; `A4`: a
+    failed re-attach is never retried). One bounded correction batch applied them (Log L12): `B1`,
+    `B2`, `A1` and `A2` are fixed, `A3` and `A4` are recorded as deliberate in S9 items 16 and 17.
+    Scoped recheck, run in `crates/paseo-ui` after the batch: `cargo fmt --check` exit 0; `cargo test
+    --no-fail-fast` 302 passed, 0 failed (290 unit, 7 loopback, 1 e2e headless, 1 e2e panes, 2 e2e
+    reconnect, 1 e2e terminal); `cargo clippy --all-targets` exit 0 with no code warning (only the
+    pre-existing manifest warning that `tests/e2e_headless.rs` is in two targets); `cargo build`
+    exit 0. T8's e2e half is committed as `6124a97e1`.
+    Risk: none. No new wire family and no contract change: `mergeBase:true` is an existing
+    daemon-supported field (`crates/paseo-daemon/src/modern_diff.rs:117-125`) that the UI now sends,
+    the reconnect re-subscriptions reuse the existing request messages, the corrected answer
+    counting and the bounded UTF-8 skip are client-side, and no dependency was added.
 
 ## Tasks
 
@@ -273,8 +343,8 @@ T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, on
 T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: done (`e62ce6f9e`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
-T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: in progress (e2e done, closure pending, uncommitted).
-    Files: `crates/paseo-ui/tests/e2e_panes.rs`, `odd/tasks/rune-reconnect-advisories.md`.
+T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: done (`6124a97e1`) for the e2e half; the closure's correction batch is in progress (in review, uncommitted).
+    Files: `crates/paseo-ui/tests/e2e_reconnect.rs` (new integration target; `crates/paseo-ui/tests/e2e_panes.rs` and `crates/paseo-ui/tests/daemon_client.rs` are reused as harness models and are not edited), `odd/tasks/rune-reconnect-advisories.md`.
 
 ## Log
 
@@ -819,3 +889,77 @@ L11 (T8 e2e delivered, uncommitted at the time of writing; the parent supplies t
       keystroke is typed into the host shell; the stale-answer rule stays unit-pinned). T8's `Files:`
       line still names `tests/e2e_panes.rs`, which this unit deliberately did not touch; the parent
       may correct that line when it writes the closure.
+
+L12 (the closure's single correction batch, uncommitted at the time of writing; the parent supplies
+    the hash after the commit):
+    - Verdict of the independent read-only review of `534b49f28..HEAD`: two blockers and four
+      non-blocking notes. `B1`: a compare chosen while offline was lost and the diff pane stayed on
+      "Loading", because the three compare controls reached `ShellState::open_comparison` with no
+      online check, `DiffState::open_compare` cleared `reconnect_needed`, the client dropped the
+      request (`crates/paseo-ui/src/data/client.rs:575`) and nothing re-armed the reissue. `B2`: two
+      compares in flight adopted the earlier `Subscribed` and dropped the last one, so the pane showed
+      the replaced compare's frames under the new selection and the last stream leaked. `A1`:
+      `skip_continuation` was unbounded, so a cap trim could empty the whole 8 MiB buffer. `A2`: two
+      in-flight git refreshes for one cwd accepted the first answer and dropped the fresher one.
+      `A3`: the banner's `.max_lines(3)` truncates a long error on screen, its text verbatim. `A4`: a
+      failed re-attach is never retried.
+    - Disposition: `B1`, `B2`, `A1` and `A2` fixed; `A3` and `A4` recorded as deliberate in S9 items
+      16 and 17.
+    - Tests first, five new tests: `ui/tests.rs::a_compare_chosen_offline_is_subscribed_once_after
+      _the_reconnect`, `diff/state/tests.rs::two_compares_in_flight_adopt_the_last_answers_stream`,
+      `diff/state/tests.rs::a_refusal_of_a_replaced_compare_does_not_replace_the_last_answer`,
+      `terminal/state/tests.rs::a_cap_trim_stops_a_run_of_continuation_bytes_at_three` and
+      `git/state/tests.rs::two_refresh_pairs_in_flight_adopt_the_last_answers`.
+    - RED, observed before the fixes, each on the finding's own assertion, all in `crates/paseo-ui`:
+      `cargo test --lib --no-fail-fast diff::state::tests` exit 101 with 14 passed and 2 failed --
+      `two_compares_in_flight_adopt_the_last_answers_stream` panicked at `diff/state/tests.rs:394`
+      with `left: 1, right: 0` on "frames of the replaced compare never reach the pane" (the earlier
+      stream was adopted, so its slot's revision landed) and
+      `a_refusal_of_a_replaced_compare_does_not_replace_the_last_answer` panicked at `:430` on "the
+      refusal of a replaced compare is not shown";
+      `cargo test --lib --no-fail-fast terminal::state::tests` exit 101 with 26 passed and 1 failed --
+      `a_cap_trim_stops_a_run_of_continuation_bytes_at_three` panicked at `terminal/state/tests.rs:624`
+      with "the trim keeps the cap minus at most three skipped bytes, kept 0" (the whole buffer was
+      dropped); `cargo test --lib --no-fail-fast git::state::tests` exit 101 with 6 passed and 1 failed
+      -- `two_refresh_pairs_in_flight_adopt_the_last_answers` panicked at `git/state/tests.rs:156`
+      with `left: Repo(CheckoutStatusGit { ... current_branch: Some("older") ... }), right: Loading`
+      (the staler answer was adopted); `cargo test --lib --no-fail-fast
+      ui::tests::a_compare_chosen_offline` exit 101 with 0 passed and 1 failed -- panicked at
+      `ui/tests.rs:1605` with an outbox of three `SubscribeDiff`s, one per offline click, that the
+      client would have dropped.
+    - GREEN, observed after the fixes: the focused commands above report 16, 27, 7 and 41 passed
+      (`ui::tests::`) with 0 failed; then the scoped recheck, in `crates/paseo-ui`: `cargo fmt
+      --check` exit 0; `cargo test --no-fail-fast` 290 unit + 7 loopback + 1 e2e headless + 1 e2e
+      panes + 2 e2e reconnect + 1 e2e terminal = 302 passed, 0 failed (baseline 297 plus the 5 new
+      tests); `cargo clippy --all-targets` exit 0 with no code warning (only the pre-existing manifest
+      warning that `tests/e2e_headless.rs` is in two targets); `cargo build` exit 0.
+    - Delivered: `DiffState`'s `subscribe_pending` bool became `subscribe_in_flight: u16`
+      (`crates/paseo-ui/src/diff/state.rs`), counted by one private `adopt_answer` gate shared by
+      `apply_subscribed` and `apply_refused`, added to by `open_compare`/`reissue` and reset by
+      `close`/`invalidate` (S9 item 13); `ShellState::open_comparison`
+      (`crates/paseo-ui/src/ui/shell.rs:430-439`) keeps the selection, discards the offline commands
+      and calls `invalidate()` so the reconnect reissues it once (S9 item 12); `skip_continuation`
+      (`crates/paseo-ui/src/terminal/state.rs:661-668`) steps at most
+      `MAX_CONTINUATION_BYTES = 3` bytes (S9 item 14); `GitState`'s two bools became
+      `status_in_flight`/`pr_in_flight`, counted by one private `adopt` helper
+      (`crates/paseo-ui/src/git/state.rs`, S9 item 15). No wire change, no `client.rs` change, no
+      dependency and no new user-visible string.
+    - Preserve, green inside the 302 and unchanged by this batch:
+      `the_compare_preset_selector_resubscribes_the_selected_comparison`,
+      `selecting_the_same_compare_again_does_not_resubscribe`,
+      `the_ignore_whitespace_toggle_changes_the_open_comparison`,
+      `the_merge_base_toggle_is_offered_only_for_a_revision_base`,
+      `a_reconnect_resubscribes_the_selected_compare`,
+      `the_diff_close_control_releases_the_stream_and_keeps_the_pane_closed`,
+      `a_reconnect_does_not_resurrect_a_comparison_the_user_closed`,
+      `a_reconnect_reissues_every_pane_resource_once`,
+      `diff/state/tests.rs::a_connection_loss_drops_the_slot_and_keeps_the_files_visible`,
+      `a_closed_comparison_is_not_reissued_after_a_reconnect`, `a_refusal_and_a_close_still_release
+      _the_stream`, `git/state/tests.rs::a_connection_loss_drops_the_pending_answers_and_keeps_the
+      _report`, the three T4 cap-boundary tests and both `tests/e2e_reconnect.rs` scenarios. They pin
+      the shared paths this batch touched: `DiffState::open`/`close`/`invalidate`/`reissue`,
+      `GitState`'s four entry points and `open_comparison`'s three callers.
+    - Deviations: none new. The one gap the batch could not close inside its surfaces is recorded in
+      S9 item 13: releasing a subscribed stream whose answer arrives after the user replaced it needs
+      a command-returning `DiffState::apply`, i.e. an edit to `crates/paseo-ui/src/state.rs`.
+    - Risk: none (S10).

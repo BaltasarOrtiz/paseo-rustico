@@ -74,16 +74,34 @@ S8. Tests (RED-first).
     - Shared code (`ui::shell`'s `sync_*`) gets a differential pin of the old behavior: one script runs the previous code and the new code on the same input and compares stdout, stderr and exit code, with no committed test that reads git history.
 
 S9. Deliberate divergences, filled with evidence as each unit lands (never silently):
-     1. <none yet>
+     1. S3's "Data stays visible but is marked as reconnecting until fresh answers land" ships as
+        data-stays-visible only: T1 clears its flag in `reissue()`
+        (`crates/paseo-ui/src/explorer/state.rs:143-155`, `files/state.rs:234-254`,
+        `diff/state.rs:174-195`, `git/state.rs:108-122`), so no pane state survives to render a
+        reconnecting marker, and none of the four panes exposes a freshness flag through its public
+        interface. Nothing shows an empty surface: the rows, the file, the comparison and the
+        repository report stay on screen across the loss (pinned by
+        `state/tests.rs::a_lost_socket_never_merges_its_late_answers_into_the_panes` and
+        `ui/tests.rs::a_reconnect_keeps_every_pane_visible`), and the shell already says the socket
+        is down through the connection pill, which renders `ConnectionStatus::label()`
+        (`crates/paseo-ui/src/state.rs:75-82`) in `crates/paseo-ui/src/ui/sidebar.rs:34-60`. A
+        per-pane or shell-level reconnecting banner needs new state and a new string, which S5
+        assigns to the shell banner unit T7 (`AppState::last_error`); T2 defers it there instead of
+        inventing a second string source in `ui::shell`.
+     2. T2's task entry reads `Status: in progress (in review, uncommitted)` rather than "in review":
+        the ledger grammar only accepts `pending`, `in progress`, `done`, `blocked` or `dropped`
+        (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
+        must carry its commit hash, which the parent supplies after the commit. The parenthetical
+        records the real state until then.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
 ## Tasks
 
-T1. Pane state invalidation on connection loss and generation guards. S2, S3, S8. Route: delegated (gentle-ai-worker). Status: pending.
+T1. Pane state invalidation on connection loss and generation guards. S2, S3, S8. Route: delegated (gentle-ai-worker). Status: done (`696a9ce02`).
     Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/files/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/terminal/state.rs`, their `state/tests.rs` modules.
 
-T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: pending.
+T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`, `crates/paseo-ui/src/ui/app.rs`.
 
 T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: pending.
@@ -186,3 +204,59 @@ L3 (exploration, read-only; facts carry `path:line`):
     - Assumption, unverified: terminal viewport ownership is silently replaced by the next claimant
       (`crates/paseo-ui/src/terminal/session.rs:49-50`, `resize_claim` `:249-253`). Unverified: whether
       the daemon prunes its diff and file caches when a socket closes.
+
+L4 (T1 delivered, commit `696a9ce02`; evidence summarized from the unit's report):
+    - RED, state level: the new tests in `crates/paseo-ui/src/state/tests.rs` and the four pane
+      `state/tests.rs` modules failed before the implementation. Seven assertion REDs on
+      `a_lost_socket_never_merges_its_late_answers_into_the_panes` (late explorer listing, late file
+      read, late version change, late subscription, late revision, late status, and the
+      `invalidated` revision counter) plus one compile RED, `error[E0599]` for the missing
+      `invalidate()`/`reconnect_needed()`/`reissue()` API the tests call.
+    - GREEN: `cargo test --no-fail-fast` in `crates/paseo-ui`: 246 unit passed, 256 passed in total,
+      0 failed; `cargo clippy --all-targets` 0 warnings; `cargo fmt --check` and `cargo build` exit 0.
+    - Delivered: `invalidate()` on `ExplorerState`/`FileState`/`DiffState`/`GitState`, called from
+      `AppState::apply_connection_loss` (`crates/paseo-ui/src/state.rs:314-322`), each with
+      `reconnect_needed()` and an idempotent `reissue()` returning the commands a new socket must
+      receive. `reissue()` clears the flag, so a pane reports one pending reissue, not a persistent
+      state; the S3 display marker this leaves out is recorded in S9 item 1.
+
+L5 (T2 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first, in the existing shell module `crates/paseo-ui/src/ui/tests.rs` (the crate has no
+      `ui/shell/tests.rs`; `ui/shell.rs` keeps its tests in `ui/tests.rs`): a fixture
+      (`shell_with_pane_data`, `:720-780`) drives the shell's own `sync_panes` over the demo scene,
+      answers the root and the expanded `src` listing, opens `src/main.rs`, subscribes the diff and
+      applies one revision and one repository status, so every pane holds data from the first
+      socket. `drop_socket` (`:786-794`) and `connect` (`:796-805`) then deliver `Disconnected` and
+      `Connected`.
+    - RED, observed before the implementation:
+      `cargo test --lib --no-fail-fast ui::tests::` exit 101 with 20 passed, 2 failed:
+      `a_reconnect_reissues_every_pane_resource_once` panicked on
+      `assert!(state.sync_panes(), "the reconnect repaints the panes")` (`ui/tests.rs:856`), i.e.
+      after Disconnected then
+      Connected the shell emitted no pane request at all, and the preserve test
+      `the_first_connect_requests_every_pane_resource_once` panicked on its own leftover outbox
+      (a bug in the new test, corrected before the implementation; its assertion set is unchanged).
+    - GREEN, observed after `sync_panes` gained `reissue_panes`
+      (`crates/paseo-ui/src/ui/shell.rs:464-494`, called at `:411` before the `subscribed_*` scope
+      checks): `cargo test --lib --no-fail-fast ui::tests::` 22 passed, 0 failed. The reconnect
+      emits exactly `read-directory .`, `read-directory src`, `checkout-status`,
+      `checkout-pr-status`, `read-file src/main.rs`, `subscribe-file src/main.rs`, `subscribe-diff`,
+      in that order, all for the selected workspace; a second `sync_panes` returns `false` and queues
+      nothing. Nothing is reissued while the socket is down (`sync_panes` returns early, and
+      `handle_offline_command` would drop the command anyway). `a_reconnect_keeps_every_pane_visible`
+      pins that the tree keeps its three rows, the viewer its text, the git surface its branch and the
+      comparison its one rendered file, so the shell must not reopen panes to reissue them.
+      `a_reconnect_after_a_workspace_switch_asks_only_for_the_new_scope` pins that a switch made while
+      offline opens the new scope once and asks nothing for the workspace the panes left, because
+      `reissue_panes` only fires for a pane whose `subscribed_*` marker still names the selected
+      workspace.
+    - Preserve: `the_first_connect_requests_every_pane_resource_once` pins the untouched first-connect
+      sequence (`read-directory .`, `checkout-status`, `checkout-pr-status`, then a settled no-op) and
+      passed before and after the change; `reconnect_needed()` is `false` on a fresh pane, so the new
+      block is inert until a socket drops.
+    - Verification, all in `crates/paseo-ui`, all exit 0: `cargo fmt --check`; `cargo test
+      --no-fail-fast` 250 unit + 7 loopback + 1 e2e headless + 1 e2e panes + 1 e2e terminal = 260
+      passed, 0 failed (baseline 256, plus the 4 new tests); `cargo clippy --all-targets` no code
+      warning (only the pre-existing manifest warning that `tests/e2e_headless.rs` is in two targets);
+      `cargo build`. `client.rs` and every terminal path are untouched, so T3 keeps
+      `sync_terminals`/`sync_terminal_view` exactly as they were.

@@ -2,9 +2,10 @@
 
 use rune::{App, Env, Runtime};
 
+use super::app::SCENE_CWD;
 use super::composer::COMPOSER_COLUMN_KEY;
 use super::composer::{SEND_KEY, STOP_KEY};
-use super::shell::{ShellState, app_spec, view};
+use super::shell::{Panel, ShellState, app_spec, view};
 use super::theme;
 use super::timeline::{
     LOAD_OLDER_KEY, PERMISSION_BANNER_KEY, TIMELINE_COLUMN_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY,
@@ -14,12 +15,25 @@ use super::{
     CONNECTION_PILL_KEY, MAIN_FACTS_KEY, MAIN_TITLE_KEY, ROOT_KEY, SIDEBAR_TOGGLE_KEY,
     THEME_TOGGLE_KEY, agent_row_key, status_dot_key, workspace_row_key,
 };
-use crate::data::client::ClientCommand;
+use crate::data::client::{ClientCommand, DaemonEvent};
+use crate::data::diff::{DiffEvent, Revision};
+use crate::data::explorer::{ExplorerAnswer, ExplorerOutcome};
+use crate::data::files::FileSubscribed;
+use crate::diff::state::DiffUpdate;
+use crate::files::state::FileView;
 use crate::fonts;
+use crate::git::state::GitStatus;
 use crate::state::fixtures::{
     build_demo_scene, build_empty_scene, build_offline_scene, build_streaming_scene,
 };
 use crate::state::{AppState, StatusBucket, TimelineRowKind};
+use paseo_proto::checkout::{CheckoutStatusGit, CheckoutStatusPayload};
+use paseo_proto::diff_frame::{Body, Change, Content, Entry, Hunk, Line as DiffLine, LineKind};
+use paseo_proto::explorer::{
+    ContentEncoding, EntryKind, ExplorerDirectory, ExplorerEntry, ExplorerFile, ExplorerMode,
+};
+use paseo_proto::files::{FileKind, FileVersion};
+use paseo_proto::status::ServerInfo;
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 fn runtime(state: AppState) -> Runtime<ShellState> {
@@ -513,5 +527,425 @@ fn closing_the_viewer_lets_the_same_selection_open_again() {
     assert!(
         crate::ui::shell::should_open(Some("a.txt"), "b.txt", Some("a.txt")),
         "a changed selection opens"
+    );
+}
+
+/// The workspace the demo scene selects, which the pane fixture answers for.
+const PANE_CWD: &str = SCENE_CWD;
+/// A second workspace of the demo scene.
+const OTHER_CWD: &str = "/workspace/paseo-main";
+/// The file the pane fixture opens.
+const PANE_FILE: &str = "src/main.rs";
+/// The content the pane fixture shows in the open file.
+const PANE_TEXT: &str = "fn main() {}\n";
+
+/// Drains one daemon event into the shell, queueing whatever follow-up it asks for.
+fn deliver(state: &mut ShellState, event: DaemonEvent) {
+    for command in state.app.apply_event(event) {
+        state.dispatch(command);
+    }
+}
+
+fn take_outbox(state: &mut ShellState) -> Vec<ClientCommand> {
+    std::mem::take(&mut state.outbox)
+}
+
+/// The shape of one command, without the correlation ids a reconnect renumbers.
+fn describe(command: &ClientCommand) -> String {
+    match command {
+        ClientCommand::ReadDirectory { path, .. } => {
+            format!("read-directory {}", path.as_deref().unwrap_or("."))
+        }
+        ClientCommand::ReadFile { path, .. } => format!("read-file {path}"),
+        ClientCommand::SubscribeFile { path, .. } => format!("subscribe-file {path}"),
+        ClientCommand::SubscribeDiff { .. } => String::from("subscribe-diff"),
+        ClientCommand::CheckoutStatus { .. } => String::from("checkout-status"),
+        ClientCommand::CheckoutPrStatus { .. } => String::from("checkout-pr-status"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn described(commands: &[ClientCommand]) -> Vec<String> {
+    commands.iter().map(describe).collect()
+}
+
+/// The workspace a command asks about, when it asks about one.
+fn workspace_of(command: &ClientCommand) -> Option<&str> {
+    match command {
+        ClientCommand::ReadDirectory { cwd, .. }
+        | ClientCommand::ReadFile { cwd, .. }
+        | ClientCommand::SubscribeFile { cwd, .. }
+        | ClientCommand::SubscribeDiff { cwd, .. }
+        | ClientCommand::CheckoutStatus { cwd }
+        | ClientCommand::CheckoutPrStatus { cwd } => Some(cwd),
+        _ => None,
+    }
+}
+
+fn directory_request(commands: &[ClientCommand], path: Option<&str>) -> String {
+    commands
+        .iter()
+        .find_map(|command| match command {
+            ClientCommand::ReadDirectory {
+                request_id,
+                path: asked,
+                ..
+            } if asked.as_deref() == path => Some(request_id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no read-directory for {path:?} in {commands:?}"))
+}
+
+fn file_read_request(commands: &[ClientCommand]) -> String {
+    commands
+        .iter()
+        .find_map(|command| match command {
+            ClientCommand::ReadFile { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no read-file in {commands:?}"))
+}
+
+fn listing(request_id: &str, path: &str, entries: &[(&str, EntryKind)]) -> DaemonEvent {
+    DaemonEvent::Explorer(Box::new(ExplorerAnswer {
+        request_id: request_id.to_string(),
+        cwd: PANE_CWD.to_string(),
+        path: path.to_string(),
+        mode: ExplorerMode::List,
+        outcome: Ok(ExplorerOutcome::Directory(ExplorerDirectory {
+            path: path.to_string(),
+            entries: entries
+                .iter()
+                .map(|(name, kind)| ExplorerEntry {
+                    name: (*name).to_string(),
+                    path: if path == "." {
+                        (*name).to_string()
+                    } else {
+                        format!("{path}/{name}")
+                    },
+                    kind: *kind,
+                    size: 128,
+                    modified_at: "2026-12-02T00:00:00Z".to_string(),
+                })
+                .collect(),
+        })),
+    }))
+}
+
+fn file_content(request_id: &str, path: &str, content: &str) -> DaemonEvent {
+    DaemonEvent::Explorer(Box::new(ExplorerAnswer {
+        request_id: request_id.to_string(),
+        cwd: PANE_CWD.to_string(),
+        path: path.to_string(),
+        mode: ExplorerMode::File,
+        outcome: Ok(ExplorerOutcome::File(ExplorerFile {
+            path: path.to_string(),
+            kind: FileKind::Text,
+            encoding: ContentEncoding::Utf8,
+            content: Some(content.to_string()),
+            mime_type: Some("text/rust".to_string()),
+            size: content.len() as u64,
+            modified_at: "2026-12-02T00:00:00Z".to_string(),
+            revision: Some("1:1".to_string()),
+        })),
+    }))
+}
+
+fn ready_version(path: &str) -> FileVersion {
+    FileVersion::Ready {
+        cwd: PANE_CWD.to_string(),
+        path: path.to_string(),
+        size: PANE_TEXT.len() as u64,
+        modified_at: "2026-12-02T00:00:00Z".to_string(),
+        revision: "1:1".to_string(),
+        kind: FileKind::Text,
+        mime_type: "text/rust".to_string(),
+    }
+}
+
+fn checkout_git(branch: &str) -> CheckoutStatusPayload {
+    CheckoutStatusPayload::Git(CheckoutStatusGit {
+        cwd: PANE_CWD.to_string(),
+        request_id: "checkout-status-1".to_string(),
+        error: None,
+        is_git: true,
+        is_paseo_owned_worktree: false,
+        repo_root: PANE_CWD.to_string(),
+        current_branch: Some(branch.to_string()),
+        is_dirty: false,
+        base_ref: Some("main".to_string()),
+        ahead_behind: None,
+        ahead_of_origin: None,
+        behind_of_origin: None,
+        has_remote: false,
+        remote_url: None,
+        forge_web: None,
+    })
+}
+
+fn modified_revision(slot: u8, number: u64) -> Revision {
+    Revision {
+        slot,
+        revision: number,
+        entries: vec![Entry {
+            path: PANE_FILE.to_string(),
+            old_path: None,
+            change: Change::Modified,
+            content: Content::Text,
+            additions: 1,
+            deletions: 0,
+            body: true,
+        }],
+        bodies: vec![Body {
+            path: PANE_FILE.to_string(),
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 0,
+                new_start: 1,
+                new_count: 1,
+                lines: vec![DiffLine {
+                    kind: LineKind::Add,
+                    content: "fn main() {}".to_string(),
+                }],
+            }],
+        }],
+        diff_too_large: false,
+        omitted: Vec::new(),
+        error: None,
+    }
+}
+
+/// A shell on a live connection whose four panes already answered once, with the socket's
+/// requests and their correlation ids consumed.
+fn shell_with_pane_data() -> ShellState {
+    let mut state = ShellState::new(build_demo_scene());
+    state.panel = Panel::Diff;
+    state.sync_panes();
+    let commands = take_outbox(&mut state);
+
+    let root = directory_request(&commands, None);
+    deliver(
+        &mut state,
+        listing(
+            &root,
+            ".",
+            &[
+                ("src", EntryKind::Directory),
+                ("README.md", EntryKind::File),
+            ],
+        ),
+    );
+    for command in state.app.explorer.toggle("src") {
+        state.dispatch(command);
+    }
+    let commands = take_outbox(&mut state);
+    let src = directory_request(&commands, Some("src"));
+    deliver(
+        &mut state,
+        listing(&src, "src", &[(PANE_FILE, EntryKind::File)]),
+    );
+
+    state.app.explorer.select(Some(PANE_FILE));
+    state.sync_panes();
+    let commands = take_outbox(&mut state);
+    let read = file_read_request(&commands);
+    deliver(&mut state, file_content(&read, PANE_FILE, PANE_TEXT));
+    deliver(
+        &mut state,
+        DaemonEvent::FileSubscribed(Box::new(FileSubscribed {
+            subscription_id: "file-sub-1".to_string(),
+            version: ready_version(PANE_FILE),
+        })),
+    );
+
+    deliver(
+        &mut state,
+        DaemonEvent::Diff(DiffEvent::Subscribed {
+            subscription_id: "diff-sub-1".to_string(),
+            slot: 4,
+        }),
+    );
+    deliver(
+        &mut state,
+        DaemonEvent::Diff(DiffEvent::Revision(modified_revision(4, 1))),
+    );
+    deliver(
+        &mut state,
+        DaemonEvent::CheckoutStatus(Box::new(checkout_git("main"))),
+    );
+
+    assert!(
+        state.outbox.is_empty(),
+        "the fixture consumed every answer, left {:?}",
+        state.outbox
+    );
+    state
+}
+
+/// Drops the socket, which invalidates every pane's handles and keeps what each one shows.
+fn drop_socket(state: &mut ShellState) {
+    deliver(
+        state,
+        DaemonEvent::Disconnected {
+            reason: String::from("eof"),
+        },
+    );
+}
+
+/// Returns every command a fresh connection queues on its own.
+fn connect(state: &mut ShellState) -> Vec<ClientCommand> {
+    for command in state
+        .app
+        .apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-2"))))
+    {
+        state.dispatch(command);
+    }
+    take_outbox(state)
+}
+
+#[test]
+fn the_first_connect_requests_every_pane_resource_once() {
+    let mut state = ShellState::new(build_demo_scene());
+
+    assert!(
+        state.sync_panes(),
+        "the first sync opens the selected workspace"
+    );
+    let commands = take_outbox(&mut state);
+    assert_eq!(
+        described(&commands),
+        vec!["read-directory .", "checkout-status", "checkout-pr-status"],
+        "a fresh connection asks for the tree and the repository once"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|command| workspace_of(command) == Some(PANE_CWD)),
+        "every first request belongs to the selected workspace: {commands:?}"
+    );
+
+    assert!(!state.sync_panes(), "the settled panes ask nothing again");
+    assert!(state.outbox.is_empty(), "no duplicate on a live socket");
+}
+
+#[test]
+fn a_reconnect_reissues_every_pane_resource_once() {
+    let mut state = shell_with_pane_data();
+    drop_socket(&mut state);
+    assert!(
+        !state.sync_panes(),
+        "nothing is reissued while the socket is down"
+    );
+    assert!(
+        state.outbox.is_empty(),
+        "an offline request would be dropped by the client"
+    );
+    let timeline = connect(&mut state);
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|command| matches!(
+                command,
+                ClientCommand::SetTimelineSubscription { .. } | ClientCommand::FetchTimeline { .. }
+            ))
+            .count(),
+        2,
+        "the connection answers the timeline itself: {timeline:?}"
+    );
+
+    assert!(state.sync_panes(), "the reconnect repaints the panes");
+    let commands = take_outbox(&mut state);
+    assert_eq!(
+        described(&commands),
+        vec![
+            "read-directory .",
+            "read-directory src",
+            "checkout-status",
+            "checkout-pr-status",
+            "read-file src/main.rs",
+            "subscribe-file src/main.rs",
+            "subscribe-diff",
+        ],
+        "exactly one request per active pane resource, no duplicates"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|command| workspace_of(command) == Some(PANE_CWD)),
+        "every reissued request belongs to the workspace the pane shows: {commands:?}"
+    );
+
+    assert!(!state.sync_panes(), "the reissued panes ask nothing again");
+    assert!(
+        state.outbox.is_empty(),
+        "a second sync after the reconnect duplicates nothing: {:?}",
+        state.outbox
+    );
+}
+
+#[test]
+fn a_reconnect_keeps_every_pane_visible() {
+    let mut state = shell_with_pane_data();
+    drop_socket(&mut state);
+    connect(&mut state);
+    state.sync_panes();
+
+    assert_eq!(
+        state.app.explorer.rows().len(),
+        3,
+        "the tree keeps its listings and its expansion"
+    );
+    let FileView::Text { content, .. } = state.app.files.view() else {
+        panic!(
+            "the viewer keeps its file, got {:?}",
+            state.app.files.view()
+        );
+    };
+    assert_eq!(content, PANE_TEXT);
+    let GitStatus::Repo(git) = state.app.git.status() else {
+        panic!(
+            "the git surface keeps its report, got {:?}",
+            state.app.git.status()
+        );
+    };
+    assert_eq!(git.current_branch.as_deref(), Some("main"));
+    let DiffUpdate::Ready { files, .. } = state.app.diff.update() else {
+        panic!(
+            "the comparison keeps its revision, got {:?}",
+            state.app.diff.update()
+        );
+    };
+    assert_eq!(files.len(), 1, "the rendered comparison stays on screen");
+}
+
+#[test]
+fn a_reconnect_after_a_workspace_switch_asks_only_for_the_new_scope() {
+    let mut state = ShellState::new(build_demo_scene());
+    state.sync_panes();
+    take_outbox(&mut state);
+
+    deliver(
+        &mut state,
+        DaemonEvent::Disconnected {
+            reason: String::from("eof"),
+        },
+    );
+    state.select_workspace("ws_main");
+    connect(&mut state);
+    take_outbox(&mut state);
+
+    assert!(state.sync_panes(), "the new scope is opened");
+    assert_eq!(
+        described(&state.outbox),
+        vec!["read-directory .", "checkout-status", "checkout-pr-status"],
+        "the new workspace is opened once"
+    );
+    assert!(
+        state
+            .outbox
+            .iter()
+            .all(|command| workspace_of(command) == Some(OTHER_CWD)),
+        "nothing is asked for the workspace the panes left: {:?}",
+        state.outbox
     );
 }

@@ -392,7 +392,8 @@ impl ShellState {
     }
 
     /// Keeps the explorer, the viewer, the comparison and the git surface pointed at the selected
-    /// workspace, and mirrors each completed revision into the `rune_kit` view model.
+    /// workspace, re-issues whatever a lost socket still owed them, and mirrors each completed
+    /// revision into the `rune_kit` view model.
     pub fn sync_panes(&mut self) -> bool {
         if self.offline_scene {
             return self.sync_diff_view();
@@ -407,7 +408,7 @@ impl ShellState {
         else {
             return false;
         };
-        let mut changed = false;
+        let mut changed = self.reissue_panes(&cwd);
         if self.subscribed_explorer.as_deref() != Some(cwd.as_str()) {
             self.subscribed_explorer = Some(cwd.clone());
             self.open_file = None;
@@ -453,6 +454,43 @@ impl ShellState {
             changed = true;
         }
         changed
+    }
+
+    /// Re-issues the requests a lost socket still owed each pane, keeping what it renders.
+    ///
+    /// A pane that answered for another workspace than the selected one is left to the scope
+    /// checks in [`Self::sync_panes`], which open or refresh it for the new one and clear its own
+    /// flag with the new scope.
+    fn reissue_panes(&mut self, cwd: &str) -> bool {
+        let mut changed = false;
+        let explorer_bound = self.subscribed_explorer.as_deref() == Some(cwd);
+        if explorer_bound {
+            let commands = self.app.explorer.reissue();
+            changed |= self.dispatch_all(commands);
+        }
+        if self.subscribed_git.as_deref() == Some(cwd) {
+            let commands = self.app.git.reissue();
+            changed |= self.dispatch_all(commands);
+        }
+        if explorer_bound {
+            // The viewer only opens under the explorer's scope.
+            let commands = self.app.files.reissue();
+            changed |= self.dispatch_all(commands);
+        }
+        if self.subscribed_diff.as_deref() == Some(cwd) {
+            let commands = self.app.diff.reissue();
+            changed |= self.dispatch_all(commands);
+        }
+        changed
+    }
+
+    /// Sends a whole batch of commands and reports whether there was any.
+    fn dispatch_all(&mut self, commands: Vec<ClientCommand>) -> bool {
+        let any = !commands.is_empty();
+        for command in commands {
+            self.dispatch(command);
+        }
+        any
     }
 
     /// Mirrors the latest completed revision into the `rune_kit` view model.

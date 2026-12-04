@@ -1,6 +1,6 @@
 use paseo_proto::checkout::{
     AheadBehind, CheckoutPrCheck, CheckoutPrStatus, CheckoutPrStatusPayload, CheckoutStatusGit,
-    CheckoutStatusPayload,
+    CheckoutStatusPayload, ForgeAuthState, ForgeMergeable,
 };
 
 use super::{GitState, GitStatus};
@@ -27,6 +27,46 @@ fn git_status(cwd: &str, branch: &str) -> CheckoutStatusPayload {
         remote_url: Some("https://example.invalid/x.git".to_string()),
         forge_web: None,
     })
+}
+
+fn pr_status(cwd: &str, request_id: &str) -> CheckoutPrStatusPayload {
+    CheckoutPrStatusPayload {
+        cwd: cwd.to_string(),
+        status: Some(CheckoutPrStatus {
+            forge: Some("github".to_string()),
+            project_path: Some("owner/name".to_string()),
+            number: Some(7),
+            url: "https://example.invalid/pr/7".to_string(),
+            title: "A pull request".to_string(),
+            state: "open".to_string(),
+            base_ref_name: "main".to_string(),
+            head_ref_name: "feature".to_string(),
+            is_merged: false,
+            is_draft: false,
+            mergeable: ForgeMergeable::Unknown,
+            checks: vec![
+                CheckoutPrCheck {
+                    name: "build".to_string(),
+                    status: "success".to_string(),
+                    url: None,
+                },
+                CheckoutPrCheck {
+                    name: "test".to_string(),
+                    status: "pending".to_string(),
+                    url: Some("https://example.invalid/check/2".to_string()),
+                },
+            ],
+            checks_status: "pending".to_string(),
+            review_decision: None,
+            repo_owner: Some("owner".to_string()),
+            repo_name: Some("name".to_string()),
+        }),
+        github_features_enabled: true,
+        auth_state: ForgeAuthState::Authenticated,
+        forge: Some("github".to_string()),
+        error: None,
+        request_id: request_id.to_string(),
+    }
 }
 
 #[test]
@@ -99,45 +139,66 @@ fn a_status_for_another_directory_is_ignored() {
 fn the_checks_of_the_pull_request_are_exposed() {
     let mut state = GitState::default();
     state.refresh("H:/w");
-    state.apply_pr(CheckoutPrStatusPayload {
-        cwd: "H:/w".to_string(),
-        status: Some(CheckoutPrStatus {
-            forge: Some("github".to_string()),
-            project_path: Some("owner/name".to_string()),
-            number: Some(7),
-            url: "https://example.invalid/pr/7".to_string(),
-            title: "A pull request".to_string(),
-            state: "open".to_string(),
-            base_ref_name: "main".to_string(),
-            head_ref_name: "feature".to_string(),
-            is_merged: false,
-            is_draft: false,
-            mergeable: paseo_proto::checkout::ForgeMergeable::Unknown,
-            checks: vec![
-                CheckoutPrCheck {
-                    name: "build".to_string(),
-                    status: "success".to_string(),
-                    url: None,
-                },
-                CheckoutPrCheck {
-                    name: "test".to_string(),
-                    status: "pending".to_string(),
-                    url: Some("https://example.invalid/check/2".to_string()),
-                },
-            ],
-            checks_status: "pending".to_string(),
-            review_decision: None,
-            repo_owner: Some("owner".to_string()),
-            repo_name: Some("name".to_string()),
-        }),
-        github_features_enabled: true,
-        auth_state: paseo_proto::checkout::ForgeAuthState::Authenticated,
-        forge: Some("github".to_string()),
-        error: None,
-        request_id: "checkout-pr-1".to_string(),
-    });
+    state.apply_pr(pr_status("H:/w", "checkout-pr-1"));
     let checks = state.checks();
     assert_eq!(checks.len(), 2);
     assert_eq!(checks[1].name, "test");
     assert_eq!(state.pr().map(|pr| pr.github_features_enabled), Some(true));
+}
+
+#[test]
+fn a_connection_loss_drops_the_pending_answers_and_keeps_the_report() {
+    let mut state = GitState::default();
+    state.refresh("H:/w");
+    state.apply_status(git_status("H:/w", "main"));
+    state.apply_pr(pr_status("H:/w", "checkout-pr-1"));
+
+    state.invalidate();
+    assert!(state.reconnect_needed());
+    let GitStatus::Repo(git) = state.status() else {
+        panic!("the report stays visible");
+    };
+    assert_eq!(git.current_branch.as_deref(), Some("main"));
+    assert_eq!(state.checks().len(), 2, "the checks stay visible");
+
+    state.apply_status(git_status("H:/w", "stale"));
+    let GitStatus::Repo(git) = state.status() else {
+        panic!("the report stays visible");
+    };
+    assert_eq!(
+        git.current_branch.as_deref(),
+        Some("main"),
+        "a late status from the lost socket is dropped"
+    );
+    state.apply_pr(pr_status("H:/w", "checkout-pr-2"));
+    assert_eq!(
+        state.pr().map(|pr| pr.request_id.as_str()),
+        Some("checkout-pr-1"),
+        "a late pull request report from the lost socket is dropped"
+    );
+
+    let commands = state.reissue();
+    assert!(!state.reconnect_needed());
+    assert_eq!(commands.len(), 2);
+    assert!(matches!(commands[0], ClientCommand::CheckoutStatus { .. }));
+    assert!(matches!(
+        commands[1],
+        ClientCommand::CheckoutPrStatus { .. }
+    ));
+    assert!(
+        matches!(state.status(), GitStatus::Repo(_)),
+        "the reissue keeps the report visible until its answer lands"
+    );
+
+    state.apply_status(git_status("H:/w", "release"));
+    let GitStatus::Repo(git) = state.status() else {
+        panic!("the new socket's status lands");
+    };
+    assert_eq!(git.current_branch.as_deref(), Some("release"));
+    state.apply_pr(pr_status("H:/w", "checkout-pr-3"));
+    assert_eq!(
+        state.pr().map(|pr| pr.request_id.as_str()),
+        Some("checkout-pr-3")
+    );
+    assert!(state.reissue().is_empty(), "nothing is asked twice");
 }

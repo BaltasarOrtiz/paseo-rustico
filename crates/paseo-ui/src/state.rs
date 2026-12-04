@@ -307,10 +307,17 @@ impl AppState {
         Vec::new()
     }
 
-    /// Records a connection that is not up and drops the terminal attachments it invalidates.
+    /// Records a connection that is not up and invalidates every pane's socket handles.
+    ///
+    /// Each pane keeps what it rendered: only the ids and slots a new socket must not answer are
+    /// dropped, and each pane reports that it needs one reissue once the connection returns.
     fn apply_connection_loss(&mut self, status: ConnectionStatus) -> Vec<ClientCommand> {
         self.connection = status;
         self.terminal.drop_attachments();
+        self.explorer.invalidate();
+        self.files.invalidate();
+        self.diff.invalidate();
+        self.git.invalidate();
         Vec::new()
     }
 

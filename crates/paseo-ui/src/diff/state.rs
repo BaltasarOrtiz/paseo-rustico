@@ -44,6 +44,8 @@ pub struct DiffState {
     revision: u64,
     assembler: Assembler,
     update: DiffUpdate,
+    subscribe_pending: bool,
+    reconnect_needed: bool,
 }
 
 impl DiffState {
@@ -79,6 +81,8 @@ impl DiffState {
         self.revision = 0;
         self.assembler.clear();
         self.update = DiffUpdate::Loading;
+        self.reconnect_needed = false;
+        self.subscribe_pending = true;
         commands.push(ClientCommand::SubscribeDiff {
             cwd: cwd.to_string(),
             base,
@@ -91,6 +95,10 @@ impl DiffState {
 
     /// Records the stream the daemon started and the slot its frames will carry.
     pub fn apply_subscribed(&mut self, subscription_id: String, slot: u8) {
+        if !self.subscribe_pending {
+            return;
+        }
+        self.subscribe_pending = false;
         self.subscription_id = Some(subscription_id);
         self.slot = Some(slot);
         self.update = DiffUpdate::Loading;
@@ -98,6 +106,10 @@ impl DiffState {
 
     /// Records a refusal.
     pub fn apply_refused(&mut self, code: DiffErrorCode, message: String) {
+        if !self.subscribe_pending {
+            return;
+        }
+        self.subscribe_pending = false;
         self.subscription_id = None;
         self.slot = None;
         self.update = DiffUpdate::Failed { code, message };
@@ -130,11 +142,56 @@ impl DiffState {
         self.slot = None;
         self.revision = 0;
         self.assembler.clear();
+        self.subscribe_pending = false;
+        self.reconnect_needed = false;
         self.subscription_id
             .take()
             .map_or_else(Vec::new, |subscription_id| {
                 vec![ClientCommand::UnsubscribeDiff { subscription_id }]
             })
+    }
+
+    /// Marks the stream and its slot stale after the socket that carried them went away.
+    ///
+    /// The parsed revision stays on screen; the slot and the revision counter start over so a
+    /// frame from the lost socket cannot be assembled or merged.
+    pub fn invalidate(&mut self) {
+        self.subscription_id = None;
+        self.slot = None;
+        self.revision = 0;
+        self.assembler.clear();
+        self.subscribe_pending = false;
+        self.reconnect_needed = self.cwd.is_some() && self.base.is_some() && self.head.is_some();
+    }
+
+    /// Whether the open comparison still has to be subscribed on a new socket.
+    #[must_use]
+    pub fn reconnect_needed(&self) -> bool {
+        self.reconnect_needed
+    }
+
+    /// Subscribes the open comparison again, keeping what the pane shows.
+    pub fn reissue(&mut self) -> Vec<ClientCommand> {
+        if !self.reconnect_needed {
+            return Vec::new();
+        }
+        let (Some(cwd), Some(base), Some(head)) =
+            (self.cwd.clone(), self.base.clone(), self.head.clone())
+        else {
+            return Vec::new();
+        };
+        self.reconnect_needed = false;
+        self.slot = None;
+        self.revision = 0;
+        self.assembler.clear();
+        self.subscribe_pending = true;
+        vec![ClientCommand::SubscribeDiff {
+            cwd,
+            base,
+            head,
+            merge_base: false,
+            ignore_whitespace: self.ignore_whitespace,
+        }]
     }
 
     /// What the pane is showing.

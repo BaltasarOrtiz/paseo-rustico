@@ -171,6 +171,96 @@ fn a_stale_answer_is_dropped() {
 }
 
 #[test]
+fn a_connection_loss_stales_the_tree_and_the_reissue_keeps_it_visible() {
+    let (mut state, root_id) = opened();
+    state.apply(answer(
+        &root_id,
+        ".",
+        vec![
+            entry("src", EntryKind::Directory),
+            entry("a.txt", EntryKind::File),
+        ],
+    ));
+    let commands = state.toggle("src");
+    let (src_id, _, _) = request(&commands[0]);
+    state.apply(answer(
+        &src_id,
+        "src",
+        vec![entry("src/lib.rs", EntryKind::File)],
+    ));
+    assert_eq!(state.rows().len(), 3);
+
+    state.invalidate();
+    assert!(state.reconnect_needed());
+    assert_eq!(
+        state.rows().len(),
+        3,
+        "the tree keeps rendering what it had"
+    );
+
+    state.apply(answer(
+        &root_id,
+        ".",
+        vec![entry("late.txt", EntryKind::File)],
+    ));
+    assert!(
+        !state.rows().iter().any(|row| row.name == "late.txt"),
+        "an answer from the lost socket is dropped"
+    );
+
+    let commands = state.reissue();
+    assert!(!state.reconnect_needed());
+    assert_eq!(commands.len(), 2, "the root and the one expanded directory");
+    let (fresh_root, cwd, root_path) = request(&commands[0]);
+    assert_eq!(cwd, "H:/w");
+    assert_eq!(root_path, None);
+    let (_, _, dir_path) = request(&commands[1]);
+    assert_eq!(dir_path.as_deref(), Some("src"));
+    assert_eq!(state.rows().len(), 3, "the reissue keeps the tree visible");
+
+    state.apply(answer(
+        &root_id,
+        ".",
+        vec![entry("later.txt", EntryKind::File)],
+    ));
+    assert!(
+        !state.rows().iter().any(|row| row.name == "later.txt"),
+        "the old generation still cannot answer"
+    );
+    assert!(state.reissue().is_empty(), "nothing is asked twice");
+
+    state.apply(answer(
+        &fresh_root,
+        ".",
+        vec![entry("b.txt", EntryKind::File)],
+    ));
+    assert!(
+        state.rows().iter().any(|row| row.name == "b.txt"),
+        "the new socket's answer lands"
+    );
+}
+
+#[test]
+fn a_refresh_still_replaces_the_tree_and_forgets_the_old_generation() {
+    let (mut state, root_id) = opened();
+    state.apply(answer(&root_id, ".", vec![entry("a.txt", EntryKind::File)]));
+    assert_eq!(state.rows().len(), 1);
+
+    let commands = state.refresh();
+    assert_eq!(commands.len(), 1);
+    assert!(
+        state.rows().is_empty(),
+        "a refresh drops the tree until its answers land"
+    );
+    state.apply(answer(
+        &root_id,
+        ".",
+        vec![entry("stale.txt", EntryKind::File)],
+    ));
+    assert!(state.rows().is_empty(), "the old generation stays dropped");
+}
+
+#[test]
 fn a_failed_listing_keeps_its_message() {
     let (mut state, id) = opened();
     state.apply(ExplorerAnswer {

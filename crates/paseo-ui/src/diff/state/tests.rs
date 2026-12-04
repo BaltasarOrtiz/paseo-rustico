@@ -3,7 +3,7 @@ use paseo_proto::diff_frame::{Body, Change, Content, DiffErrorCode, Entry, Hunk,
 
 use super::{DiffState, DiffUpdate};
 use crate::data::client::ClientCommand;
-use crate::data::diff::Revision;
+use crate::data::diff::{DiffEvent, Revision};
 
 fn entry(path: &str) -> Entry {
     Entry {
@@ -146,4 +146,86 @@ fn closing_unsubscribes() {
     };
     assert_eq!(subscription_id, "diff-1");
     assert!(matches!(state.update(), DiffUpdate::Idle));
+}
+
+#[test]
+fn a_connection_loss_drops_the_slot_and_keeps_the_files_visible() {
+    let mut state = opened();
+    state.apply_subscribed("diff-1".to_string(), 3);
+    state.apply_revision(revision(3, 1, "a.txt"));
+
+    state.invalidate();
+    assert!(state.reconnect_needed());
+    let DiffUpdate::Ready { files, .. } = state.update() else {
+        panic!("the comparison stays visible");
+    };
+    assert_eq!(files[0].path(), "a.txt");
+    assert_eq!(state.revision(), 0, "the slot and its revision go stale");
+
+    state.apply(DiffEvent::Revision(revision(3, 2, "stale.txt")));
+    assert_eq!(state.revision(), 0, "a late revision is dropped");
+    state.apply(DiffEvent::Subscribed {
+        subscription_id: "old-diff".to_string(),
+        slot: 3,
+    });
+    assert!(
+        matches!(state.update(), DiffUpdate::Ready { .. }),
+        "a late subscription does not clear the pane"
+    );
+    state.apply(DiffEvent::Refused {
+        request_id: "old-diff".to_string(),
+        code: DiffErrorCode::NotGitRepo,
+        message: "late".to_string(),
+    });
+    assert!(
+        matches!(state.update(), DiffUpdate::Ready { .. }),
+        "a late refusal does not replace the pane"
+    );
+
+    let commands = state.reissue();
+    assert!(!state.reconnect_needed());
+    assert_eq!(commands.len(), 1);
+    let ClientCommand::SubscribeDiff {
+        cwd,
+        base,
+        head,
+        merge_base,
+        ignore_whitespace,
+    } = &commands[0]
+    else {
+        panic!("the reissue subscribes the open comparison");
+    };
+    assert_eq!(cwd, "H:/w");
+    assert_eq!(
+        *base,
+        DiffEndpoint::Rev {
+            rev: "HEAD".to_string()
+        }
+    );
+    assert_eq!(*head, DiffEndpoint::Worktree);
+    assert!(!*merge_base);
+    assert!(!*ignore_whitespace);
+    assert!(
+        matches!(state.update(), DiffUpdate::Ready { .. }),
+        "the reissue keeps the comparison visible"
+    );
+
+    state.apply(DiffEvent::Subscribed {
+        subscription_id: "diff-2".to_string(),
+        slot: 5,
+    });
+    state.apply(DiffEvent::Revision(revision(5, 1, "b.txt")));
+    assert_eq!(state.revision(), 1, "the new socket's revision lands");
+    assert!(state.reissue().is_empty(), "nothing is asked twice");
+}
+
+#[test]
+fn a_refusal_and_a_close_still_release_the_stream() {
+    let mut state = opened();
+    state.apply_refused(DiffErrorCode::NotGitRepo, "not a repository".to_string());
+    assert!(matches!(state.update(), DiffUpdate::Failed { .. }));
+    assert!(
+        state.close().is_empty(),
+        "a refused stream needs no release"
+    );
 }

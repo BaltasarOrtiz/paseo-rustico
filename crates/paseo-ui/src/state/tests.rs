@@ -4,6 +4,12 @@ use paseo_proto::agents::{
     AgentCapabilities, AgentDirectoryEntry, AgentSnapshot, AgentUpdatePayload, CheckoutLite,
     ProjectPlacement,
 };
+use paseo_proto::checkout::{CheckoutStatusGit, CheckoutStatusPayload};
+use paseo_proto::diff::DiffEndpoint;
+use paseo_proto::explorer::{
+    ContentEncoding, EntryKind, ExplorerDirectory, ExplorerEntry, ExplorerFile, ExplorerMode,
+};
+use paseo_proto::files::{FileKind, FileVersion};
 use paseo_proto::hello::RejectReason;
 use paseo_proto::project::{ProjectDescriptor, WireProjectKind};
 use paseo_proto::status::ServerInfo;
@@ -16,6 +22,12 @@ use paseo_proto::workspaces::{WireWorkspaceKind, WorkspaceDescriptor, WorkspaceU
 use serde_json::json;
 
 use crate::data::client::{ActiveTurnBehavior, ClientCommand, DaemonEvent};
+use crate::data::diff::{DiffEvent, Revision};
+use crate::data::explorer::{ExplorerAnswer, ExplorerOutcome};
+use crate::data::files::FileSubscribed;
+use crate::diff::state::DiffUpdate;
+use crate::files::state::FileView;
+use crate::git::state::GitStatus;
 use crate::state::{
     AppState, ConnectionStatus, DEFAULT_TIMELINE_LIMIT, StatusBucket, StreamingHead,
     TimelineFreshness, TimelineRowKind, derive_agent_bucket, derive_workspace_bucket,
@@ -162,6 +174,100 @@ fn timeline_page(
     }
 }
 
+fn directory_answer(
+    request_id: &str,
+    cwd: &str,
+    path: &str,
+    entries: &[(&str, EntryKind)],
+) -> ExplorerAnswer {
+    ExplorerAnswer {
+        request_id: request_id.to_string(),
+        cwd: cwd.to_string(),
+        path: path.to_string(),
+        mode: ExplorerMode::List,
+        outcome: Ok(ExplorerOutcome::Directory(ExplorerDirectory {
+            path: path.to_string(),
+            entries: entries
+                .iter()
+                .map(|(name, kind)| ExplorerEntry {
+                    name: (*name).to_string(),
+                    path: if path == "." {
+                        (*name).to_string()
+                    } else {
+                        format!("{path}/{name}")
+                    },
+                    kind: *kind,
+                    size: 0,
+                    modified_at: "2026-12-02T00:00:00Z".to_string(),
+                })
+                .collect(),
+        })),
+    }
+}
+
+fn file_answer(request_id: &str, cwd: &str, path: &str, content: &str) -> ExplorerAnswer {
+    ExplorerAnswer {
+        request_id: request_id.to_string(),
+        cwd: cwd.to_string(),
+        path: path.to_string(),
+        mode: ExplorerMode::File,
+        outcome: Ok(ExplorerOutcome::File(ExplorerFile {
+            path: path.to_string(),
+            kind: FileKind::Text,
+            encoding: ContentEncoding::Utf8,
+            content: Some(content.to_string()),
+            mime_type: Some("text/plain".to_string()),
+            size: content.len() as u64,
+            modified_at: "2026-12-02T00:00:00Z".to_string(),
+            revision: Some("1:1".to_string()),
+        })),
+    }
+}
+
+fn ready_version(cwd: &str, path: &str, revision: &str) -> FileVersion {
+    FileVersion::Ready {
+        cwd: cwd.to_string(),
+        path: path.to_string(),
+        size: 5,
+        modified_at: "2026-12-02T00:00:00Z".to_string(),
+        revision: revision.to_string(),
+        kind: FileKind::Text,
+        mime_type: "text/plain".to_string(),
+    }
+}
+
+fn checkout_git(cwd: &str, branch: &str) -> CheckoutStatusPayload {
+    CheckoutStatusPayload::Git(CheckoutStatusGit {
+        cwd: cwd.to_string(),
+        request_id: "checkout-status-1".to_string(),
+        error: None,
+        is_git: true,
+        is_paseo_owned_worktree: false,
+        repo_root: cwd.to_string(),
+        current_branch: Some(branch.to_string()),
+        is_dirty: false,
+        base_ref: Some("main".to_string()),
+        ahead_behind: None,
+        ahead_of_origin: None,
+        behind_of_origin: None,
+        has_remote: false,
+        remote_url: None,
+        forge_web: None,
+    })
+}
+
+fn empty_revision(slot: u8, number: u64) -> Revision {
+    Revision {
+        slot,
+        revision: number,
+        entries: Vec::new(),
+        bodies: Vec::new(),
+        diff_too_large: false,
+        omitted: Vec::new(),
+        error: None,
+    }
+}
+
 fn stream_item(agent_id: &str, seq: u64, epoch: &str, ts: &str, item: TimelineItem) -> DaemonEvent {
     DaemonEvent::AgentStream(Box::new(AgentStreamPayload {
         agent_id: agent_id.to_string(),
@@ -226,6 +332,234 @@ fn connection_status_transitions_online_offline_and_auth_rejected() {
             reason: RejectReason::IncorrectPassword
         }
     );
+}
+
+/// Points every pane at one workspace and answers all but two requests, so the loss has work in
+/// flight: the expanded directory's listing and the viewer's re-read. Returns their request ids.
+fn panes_with_requests_in_flight(state: &mut AppState) -> (String, String) {
+    let commands = state.explorer.open_scope("H:/w");
+    let ClientCommand::ReadDirectory {
+        request_id: root_request,
+        ..
+    } = commands[0].clone()
+    else {
+        panic!("opening a scope reads the root listing");
+    };
+    state.apply_event(DaemonEvent::Explorer(Box::new(directory_answer(
+        &root_request,
+        "H:/w",
+        ".",
+        &[("src", EntryKind::Directory), ("a.txt", EntryKind::File)],
+    ))));
+    let commands = state.explorer.toggle("src");
+    let ClientCommand::ReadDirectory {
+        request_id: src_request,
+        ..
+    } = commands[0].clone()
+    else {
+        panic!("expanding a directory reads it");
+    };
+
+    let commands = state.files.open("H:/w", "a.txt", None);
+    let ClientCommand::ReadFile {
+        request_id: file_request,
+        ..
+    } = commands[0].clone()
+    else {
+        panic!("opening a file reads it");
+    };
+    state.apply_event(DaemonEvent::Explorer(Box::new(file_answer(
+        &file_request,
+        "H:/w",
+        "a.txt",
+        "fn main() {}",
+    ))));
+    state.apply_event(DaemonEvent::FileSubscribed(Box::new(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready_version("H:/w", "a.txt", "1:1"),
+    })));
+    let commands = state
+        .files
+        .apply_changed("file-sub-1", &ready_version("H:/w", "a.txt", "2:2"));
+    let ClientCommand::ReadFile {
+        request_id: reread_request,
+        ..
+    } = commands[0].clone()
+    else {
+        panic!("a new revision reads the file again");
+    };
+
+    state.diff.open(
+        "H:/w",
+        DiffEndpoint::Rev {
+            rev: "HEAD".to_string(),
+        },
+        DiffEndpoint::Worktree,
+        false,
+    );
+    state.apply_event(DaemonEvent::Diff(DiffEvent::Subscribed {
+        subscription_id: "diff-1".to_string(),
+        slot: 3,
+    }));
+    state.apply_event(DaemonEvent::Diff(DiffEvent::Revision(empty_revision(3, 1))));
+    state.git.refresh("H:/w");
+    state.apply_event(DaemonEvent::CheckoutStatus(Box::new(checkout_git(
+        "H:/w", "main",
+    ))));
+    (src_request, reread_request)
+}
+
+#[test]
+fn a_lost_socket_never_merges_its_late_answers_into_the_panes() {
+    let mut state = AppState::new();
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-1"))));
+    let (src_request, reread_request) = panes_with_requests_in_flight(&mut state);
+    assert_eq!(state.explorer.rows().len(), 2);
+    assert_eq!(state.diff.revision(), 1);
+    assert!(matches!(state.git.status(), GitStatus::Repo(_)));
+
+    state.apply_event(DaemonEvent::Disconnected {
+        reason: "eof".to_string(),
+    });
+
+    assert_eq!(state.explorer.rows().len(), 2, "the tree stays visible");
+    assert!(
+        matches!(state.files.view(), FileView::Text { .. }),
+        "the file stays readable"
+    );
+    assert!(
+        matches!(state.diff.update(), DiffUpdate::Ready { .. }),
+        "the comparison stays visible"
+    );
+    let GitStatus::Repo(git) = state.git.status() else {
+        panic!("the repository status stays visible");
+    };
+    assert_eq!(git.current_branch.as_deref(), Some("main"));
+    assert_eq!(
+        state.diff.revision(),
+        0,
+        "the lost socket's slot and revision are invalidated"
+    );
+
+    state.apply_event(DaemonEvent::Explorer(Box::new(directory_answer(
+        &src_request,
+        "H:/w",
+        "src",
+        &[("lib.rs", EntryKind::File)],
+    ))));
+    assert!(
+        !state.explorer.rows().iter().any(|row| row.name == "lib.rs"),
+        "a late listing from the lost socket is dropped"
+    );
+
+    state.apply_event(DaemonEvent::Explorer(Box::new(file_answer(
+        &reread_request,
+        "H:/w",
+        "a.txt",
+        "stale",
+    ))));
+    let FileView::Text { content, .. } = state.files.view() else {
+        panic!("the file stays readable");
+    };
+    assert_eq!(content, "fn main() {}", "a late read is dropped");
+
+    let changed = state.apply_event(DaemonEvent::FileChanged {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready_version("H:/w", "a.txt", "3:3"),
+    });
+    assert!(
+        changed.is_empty(),
+        "a late version change does not re-read the file"
+    );
+
+    state.apply_event(DaemonEvent::Diff(DiffEvent::Subscribed {
+        subscription_id: "old-diff".to_string(),
+        slot: 4,
+    }));
+    assert!(
+        matches!(state.diff.update(), DiffUpdate::Ready { .. }),
+        "a late subscription does not clear the comparison"
+    );
+    state.apply_event(DaemonEvent::Diff(DiffEvent::Revision(empty_revision(3, 2))));
+    assert_eq!(
+        state.diff.revision(),
+        0,
+        "a late revision from the lost slot is dropped"
+    );
+
+    state.apply_event(DaemonEvent::CheckoutStatus(Box::new(checkout_git(
+        "H:/w", "stale",
+    ))));
+    let GitStatus::Repo(git) = state.git.status() else {
+        panic!("the repository status stays visible");
+    };
+    assert_eq!(
+        git.current_branch.as_deref(),
+        Some("main"),
+        "a late status from the lost socket is dropped"
+    );
+}
+
+#[test]
+fn a_lost_socket_marks_every_pane_for_one_reissue_and_a_fresh_connection_does_not() {
+    let mut state = AppState::new();
+    state.apply_event(DaemonEvent::Connecting {
+        url: "ws://127.0.0.1:6767/ws".to_string(),
+        attempt: 1,
+    });
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-1"))));
+    assert!(!state.explorer.reconnect_needed());
+    assert!(!state.files.reconnect_needed());
+    assert!(!state.diff.reconnect_needed());
+    assert!(!state.git.reconnect_needed());
+
+    state.explorer.open_scope("H:/w");
+    state.files.open("H:/w", "a.txt", None);
+    state.diff.open(
+        "H:/w",
+        DiffEndpoint::Rev {
+            rev: "HEAD".to_string(),
+        },
+        DiffEndpoint::Worktree,
+        false,
+    );
+    state.git.refresh("H:/w");
+    assert!(
+        !state.explorer.reconnect_needed(),
+        "a live pane asks nothing again"
+    );
+    assert!(!state.files.reconnect_needed());
+    assert!(!state.diff.reconnect_needed());
+    assert!(!state.git.reconnect_needed());
+
+    state.apply_event(DaemonEvent::Disconnected {
+        reason: "eof".to_string(),
+    });
+    assert!(state.explorer.reconnect_needed());
+    assert!(state.files.reconnect_needed());
+    assert!(state.diff.reconnect_needed());
+    assert!(state.git.reconnect_needed());
+
+    assert_eq!(state.explorer.reissue().len(), 1, "the root listing");
+    assert_eq!(
+        state.files.reissue().len(),
+        2,
+        "the read and its version watch"
+    );
+    assert_eq!(state.diff.reissue().len(), 1, "the comparison");
+    assert_eq!(state.git.reissue().len(), 2, "the status and its checks");
+    assert!(!state.explorer.reconnect_needed());
+    assert!(!state.files.reconnect_needed());
+    assert!(!state.diff.reconnect_needed());
+    assert!(!state.git.reconnect_needed());
+    assert_eq!(
+        state.explorer.reissue(),
+        Vec::new(),
+        "a second call asks nothing"
+    );
+    assert_eq!(state.files.reissue(), Vec::new());
+    assert_eq!(state.diff.reissue(), Vec::new());
+    assert_eq!(state.git.reissue(), Vec::new());
 }
 
 #[test]

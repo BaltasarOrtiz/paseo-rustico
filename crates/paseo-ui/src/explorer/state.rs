@@ -60,6 +60,7 @@ pub struct ExplorerState {
     show_hidden: bool,
     generation: u64,
     next_request: u64,
+    reconnect_needed: bool,
 }
 
 impl ExplorerState {
@@ -72,6 +73,7 @@ impl ExplorerState {
         self.pending.clear();
         self.selected = None;
         self.generation = self.generation.saturating_add(1);
+        self.reconnect_needed = false;
         vec![self.request(".")]
     }
 
@@ -114,16 +116,42 @@ impl ExplorerState {
         self.pending.clear();
         self.listings.clear();
         self.errors.clear();
-        let mut paths = vec![".".to_string()];
-        paths.extend(
-            self.expanded
-                .iter()
-                .filter(|(_, open)| **open)
-                .map(|(path, _)| path.clone()),
-        );
-        paths.sort();
-        paths.dedup();
-        paths.iter().map(|path| self.request(path)).collect()
+        self.reconnect_needed = false;
+        self.expanded_paths()
+            .iter()
+            .map(|path| self.request(path))
+            .collect()
+    }
+
+    /// Marks every outstanding request stale after the socket that carried it went away.
+    ///
+    /// The listings, the expansion and the selection stay, so the tree keeps rendering; the next
+    /// generation makes an answer the old socket still owed unrecognisable.
+    pub fn invalidate(&mut self) {
+        self.pending.clear();
+        self.generation = self.generation.saturating_add(1);
+        self.reconnect_needed = self.cwd.is_some();
+    }
+
+    /// Whether the tree still has to re-request its listings on a new socket.
+    #[must_use]
+    pub fn reconnect_needed(&self) -> bool {
+        self.reconnect_needed
+    }
+
+    /// Re-requests the root plus every expanded directory, keeping what the pane shows.
+    pub fn reissue(&mut self) -> Vec<ClientCommand> {
+        if !self.reconnect_needed {
+            return Vec::new();
+        }
+        self.reconnect_needed = false;
+        if self.cwd.is_none() {
+            return Vec::new();
+        }
+        self.expanded_paths()
+            .iter()
+            .map(|path| self.request(path))
+            .collect()
     }
 
     /// Folds one explorer answer, dropping it when it is stale or for another workspace.
@@ -226,6 +254,20 @@ impl ExplorerState {
                 self.walk(&entry.path, depth + 1, rows);
             }
         }
+    }
+
+    /// The root plus every expanded directory, in request order.
+    fn expanded_paths(&self) -> Vec<String> {
+        let mut paths = vec![".".to_string()];
+        paths.extend(
+            self.expanded
+                .iter()
+                .filter(|(_, open)| **open)
+                .map(|(path, _)| path.clone()),
+        );
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     /// Records a request so a stale answer can be recognised, and builds the command.

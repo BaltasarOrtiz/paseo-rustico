@@ -242,6 +242,88 @@ fn an_error_version_keeps_the_daemon_message() {
 }
 
 #[test]
+fn a_connection_loss_drops_the_stream_and_keeps_the_text_readable() {
+    let (mut state, request_id) = opened();
+    state.apply_explorer(text_answer(&request_id, "fn main() {}"));
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready("1:1"),
+    });
+
+    state.invalidate();
+    assert!(state.reconnect_needed());
+    let FileView::Text { content, .. } = state.view() else {
+        panic!("the file stays readable");
+    };
+    assert_eq!(content, "fn main() {}");
+
+    assert!(
+        state.apply_changed("file-sub-1", &ready("2:2")).is_empty(),
+        "a late version change of the lost stream does not read again"
+    );
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready("2:2"),
+    });
+    assert!(
+        state.apply_changed("file-sub-1", &ready("3:3")).is_empty(),
+        "a late subscription of the lost socket is not adopted"
+    );
+    state.apply_explorer(text_answer(&request_id, "stale"));
+    let FileView::Text { content, .. } = state.view() else {
+        panic!("the file stays readable");
+    };
+    assert_eq!(content, "fn main() {}", "a late read is dropped");
+
+    let commands = state.reissue();
+    assert!(!state.reconnect_needed());
+    assert_eq!(commands.len(), 2);
+    let ClientCommand::ReadFile {
+        request_id: fresh_id,
+        cwd,
+        path,
+        max_bytes,
+    } = &commands[0]
+    else {
+        panic!("the reissue reads the open file");
+    };
+    assert_eq!(cwd, "H:/w");
+    assert_eq!(path, "a.txt");
+    assert_eq!(*max_bytes, None);
+    assert_ne!(*fresh_id, request_id);
+    let ClientCommand::SubscribeFile {
+        cwd: sub_cwd,
+        path: sub_path,
+    } = &commands[1]
+    else {
+        panic!("the reissue watches the open file");
+    };
+    assert_eq!(sub_cwd, "H:/w");
+    assert_eq!(sub_path, "a.txt");
+
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-2".to_string(),
+        version: ready("2:2"),
+    });
+    let commands = state.apply_changed("file-sub-2", &ready("3:3"));
+    assert_eq!(commands.len(), 1, "the new socket's stream reads again");
+    assert!(state.reissue().is_empty(), "nothing is asked twice");
+}
+
+#[test]
+fn a_close_still_releases_the_stream_and_forgets_the_file() {
+    let (mut state, request_id) = opened();
+    state.apply_explorer(text_answer(&request_id, "fn main() {}"));
+    state.apply_subscribed(FileSubscribed {
+        subscription_id: "file-sub-1".to_string(),
+        version: ready("1:1"),
+    });
+    let commands = state.close();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(state.view(), &FileView::Empty);
+}
+
+#[test]
 fn a_missing_initial_version_does_not_stay_loading() {
     let (mut state, _) = opened();
     state.apply_subscribed(FileSubscribed {

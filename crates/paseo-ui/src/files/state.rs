@@ -70,6 +70,8 @@ pub struct FileState {
     revision: Option<String>,
     view: FileView,
     next_request: u64,
+    subscribe_pending: bool,
+    reconnect_needed: bool,
 }
 
 impl FileState {
@@ -85,8 +87,10 @@ impl FileState {
         self.view = FileView::Loading {
             path: path.to_string(),
         };
+        self.reconnect_needed = false;
         let request_id = self.next_id();
         self.request_id = Some(request_id.clone());
+        self.subscribe_pending = true;
         commands.push(ClientCommand::ReadFile {
             request_id,
             cwd: cwd.to_string(),
@@ -127,10 +131,14 @@ impl FileState {
 
     /// Records the stream that watches the open file and its baseline revision.
     pub fn apply_subscribed(&mut self, subscribed: FileSubscribed) {
+        if !self.subscribe_pending {
+            return;
+        }
         let (cwd, path) = location(&subscribed.version);
         if Some(cwd) != self.cwd.as_deref() || Some(path) != self.open.as_deref() {
             return;
         }
+        self.subscribe_pending = false;
         self.subscription_id = Some(subscribed.subscription_id);
         match &subscribed.version {
             FileVersion::Ready { revision, .. } => self.revision = Some(revision.clone()),
@@ -197,11 +205,52 @@ impl FileState {
         self.request_id = None;
         self.revision = None;
         self.view = FileView::Empty;
+        self.subscribe_pending = false;
+        self.reconnect_needed = false;
         self.subscription_id
             .take()
             .map_or_else(Vec::new, |subscription_id| {
                 vec![ClientCommand::UnsubscribeFile { subscription_id }]
             })
+    }
+
+    /// Marks the request and the stream stale after the socket that carried them went away.
+    ///
+    /// The file stays on screen: only the ids that a new socket must not answer are dropped.
+    pub fn invalidate(&mut self) {
+        self.request_id = None;
+        self.subscription_id = None;
+        self.subscribe_pending = false;
+        self.reconnect_needed = self.open.is_some();
+    }
+
+    /// Whether the open file still has to be read and watched on a new socket.
+    #[must_use]
+    pub fn reconnect_needed(&self) -> bool {
+        self.reconnect_needed
+    }
+
+    /// Reads the open file again and watches its version on the new socket.
+    pub fn reissue(&mut self) -> Vec<ClientCommand> {
+        if !self.reconnect_needed {
+            return Vec::new();
+        }
+        self.reconnect_needed = false;
+        let (Some(cwd), Some(path)) = (self.cwd.clone(), self.open.clone()) else {
+            return Vec::new();
+        };
+        let request_id = self.next_id();
+        self.request_id = Some(request_id.clone());
+        self.subscribe_pending = true;
+        vec![
+            ClientCommand::ReadFile {
+                request_id,
+                cwd: cwd.clone(),
+                path: path.clone(),
+                max_bytes: None,
+            },
+            ClientCommand::SubscribeFile { cwd, path },
+        ]
     }
 
     /// What the viewer is showing.

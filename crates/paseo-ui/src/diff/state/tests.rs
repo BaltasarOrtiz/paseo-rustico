@@ -1,7 +1,7 @@
 use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::diff_frame::{Body, Change, Content, DiffErrorCode, Entry, Hunk, Line, LineKind};
 
-use super::{DiffState, DiffUpdate};
+use super::{Compare, ComparePreset, CompareSelection, DiffState, DiffUpdate};
 use crate::data::client::ClientCommand;
 use crate::data::diff::{DiffEvent, Revision};
 
@@ -51,16 +51,15 @@ fn revision(slot: u8, number: u64, path: &str) -> Revision {
     }
 }
 
+fn head_rev() -> DiffEndpoint {
+    DiffEndpoint::Rev {
+        rev: "HEAD".to_string(),
+    }
+}
+
 fn opened() -> DiffState {
     let mut state = DiffState::default();
-    state.open(
-        "H:/w",
-        DiffEndpoint::Rev {
-            rev: "HEAD".to_string(),
-        },
-        DiffEndpoint::Worktree,
-        false,
-    );
+    state.open("H:/w", head_rev(), DiffEndpoint::Worktree, false);
     state
 }
 
@@ -249,5 +248,177 @@ fn a_closed_comparison_is_not_reissued_after_a_reconnect() {
     assert!(
         matches!(state.update(), DiffUpdate::Idle),
         "the pane stays on its idle label"
+    );
+}
+
+#[test]
+fn every_preset_names_its_two_endpoints() {
+    let presets = [
+        (
+            ComparePreset::HeadWorktree,
+            head_rev(),
+            DiffEndpoint::Worktree,
+        ),
+        (
+            ComparePreset::IndexWorktree,
+            DiffEndpoint::Index,
+            DiffEndpoint::Worktree,
+        ),
+        (ComparePreset::HeadIndex, head_rev(), DiffEndpoint::Index),
+        (
+            ComparePreset::EmptyWorktree,
+            DiffEndpoint::Empty,
+            DiffEndpoint::Worktree,
+        ),
+    ];
+    assert_eq!(
+        ComparePreset::ALL,
+        [
+            ComparePreset::HeadWorktree,
+            ComparePreset::IndexWorktree,
+            ComparePreset::HeadIndex,
+            ComparePreset::EmptyWorktree,
+        ],
+        "the toolbar lists the presets in this order"
+    );
+    assert_eq!(
+        ComparePreset::default(),
+        ComparePreset::HeadWorktree,
+        "the pane opens the checkout's uncommitted work unless asked otherwise"
+    );
+    for (preset, base, head) in presets {
+        assert_eq!(preset.endpoints(), (base, head), "preset {preset:?}");
+    }
+}
+
+#[test]
+fn a_merge_base_compare_is_subscribed_and_reissued_with_its_flag() {
+    let mut state = DiffState::default();
+    let compare = Compare {
+        base: head_rev(),
+        head: DiffEndpoint::Worktree,
+        merge_base: true,
+        ignore_whitespace: true,
+    };
+    assert_eq!(
+        state.open_compare("H:/w", &compare),
+        vec![ClientCommand::SubscribeDiff {
+            cwd: "H:/w".to_string(),
+            base: head_rev(),
+            head: DiffEndpoint::Worktree,
+            merge_base: true,
+            ignore_whitespace: true,
+        }],
+        "the two flags reach the daemon"
+    );
+
+    state.apply_subscribed("diff-1".to_string(), 3);
+    state.apply_revision(revision(3, 1, "a.txt"));
+    state.invalidate();
+    assert_eq!(
+        state.reissue(),
+        vec![ClientCommand::SubscribeDiff {
+            cwd: "H:/w".to_string(),
+            base: head_rev(),
+            head: DiffEndpoint::Worktree,
+            merge_base: true,
+            ignore_whitespace: true,
+        }],
+        "a reconnect asks for the same compare, the same flags included"
+    );
+}
+
+#[test]
+fn a_replacement_compare_releases_the_previous_stream() {
+    let mut state = opened();
+    state.apply_subscribed("diff-1".to_string(), 3);
+    let commands = state.open_compare(
+        "H:/w",
+        &Compare {
+            base: head_rev(),
+            head: DiffEndpoint::Index,
+            merge_base: false,
+            ignore_whitespace: false,
+        },
+    );
+    assert_eq!(
+        commands,
+        vec![
+            ClientCommand::UnsubscribeDiff {
+                subscription_id: "diff-1".to_string(),
+            },
+            ClientCommand::SubscribeDiff {
+                cwd: "H:/w".to_string(),
+                base: head_rev(),
+                head: DiffEndpoint::Index,
+                merge_base: false,
+                ignore_whitespace: false,
+            },
+        ],
+        "one subscription per distinct compare and the previous one released"
+    );
+    assert!(matches!(state.update(), DiffUpdate::Loading));
+    assert_eq!(state.revision(), 0, "the new compare starts over");
+}
+
+#[test]
+fn a_merge_base_only_applies_to_a_revision_base() {
+    let mut compare = CompareSelection::default();
+    assert!(
+        compare.takes_merge_base(),
+        "the default HEAD base can read from the merge base"
+    );
+    assert!(!compare.compare().merge_base);
+
+    assert!(compare.toggle_merge_base(), "the toggle turns on");
+    assert!(compare.compare().merge_base);
+
+    compare.select(ComparePreset::IndexWorktree);
+    assert!(
+        !compare.merge_base(),
+        "an index base cannot carry a merge base"
+    );
+    assert!(
+        !compare.toggle_merge_base(),
+        "the toggle does nothing there"
+    );
+    assert!(!compare.compare().merge_base);
+
+    compare.select(ComparePreset::HeadIndex);
+    assert!(
+        !compare.merge_base(),
+        "the flag does not come back on its own"
+    );
+    assert!(compare.toggle_merge_base());
+    assert!(
+        compare.compare().merge_base,
+        "HEAD..index reads from the merge base like HEAD..worktree"
+    );
+
+    compare.select(ComparePreset::EmptyWorktree);
+    assert!(
+        !compare.takes_merge_base(),
+        "the empty tree has no history to merge from"
+    );
+    assert!(!compare.compare().merge_base);
+}
+
+#[test]
+fn the_whitespace_toggle_reaches_the_compare() {
+    let mut compare = CompareSelection::default();
+    assert!(!compare.compare().ignore_whitespace);
+    assert!(compare.toggle_ignore_whitespace());
+    assert!(compare.compare().ignore_whitespace);
+    assert!(compare.toggle_ignore_whitespace());
+    assert!(!compare.compare().ignore_whitespace);
+    assert_eq!(
+        compare.compare(),
+        Compare {
+            base: head_rev(),
+            head: DiffEndpoint::Worktree,
+            merge_base: false,
+            ignore_whitespace: false,
+        },
+        "a fresh selection asks for the pane's first comparison"
     );
 }

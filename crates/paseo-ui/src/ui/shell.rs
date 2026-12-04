@@ -21,11 +21,10 @@ use super::{
     TERMINAL_TOGGLE_KEY, THEME_TOGGLE_KEY,
 };
 use crate::data::client::{ClientCommand, ClientHandle};
-use crate::diff::state::DiffUpdate;
+use crate::diff::state::{Compare, ComparePreset, CompareSelection, DiffUpdate};
 use crate::state::{AppState, DEFAULT_TIMELINE_LIMIT, agent_display_title};
 use crate::terminal::Size;
 use crate::terminal::keys::{InputModes, KeyPress, Modifiers, encode_key, encode_paste};
-use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::timeline::{TimelineCursor, TimelineDirection};
 
 /// Which surface the main pane shows.
@@ -68,6 +67,8 @@ pub struct ShellState {
     pub terminal_pane: TerminalPane,
     /// The diff view model `rune_kit` renders, kept in sync from `app.diff`.
     pub diff_view: rune_kit::diff::DiffState,
+    /// The comparison the diff toolbar asks for: its preset and the two flags.
+    pub compare: CompareSelection,
     /// Surface shown in the main pane.
     pub panel: Panel,
     /// Share of the files panel the explorer takes.
@@ -120,6 +121,7 @@ impl ShellState {
             terminal_ratio: 0.62,
             terminal_pane: TerminalPane::default(),
             diff_view: rune_kit::diff::DiffState::new(Vec::new()),
+            compare: CompareSelection::default(),
             panel: Panel::Timeline,
             files_ratio: 0.32,
             subscribed_explorer: None,
@@ -416,17 +418,53 @@ impl ShellState {
     }
 
     /// Subscribes one comparison and records the workspace the pane now follows.
-    pub fn open_comparison(
-        &mut self,
-        cwd: &str,
-        base: DiffEndpoint,
-        head: DiffEndpoint,
-        ignore_whitespace: bool,
-    ) -> bool {
+    pub fn open_comparison(&mut self, cwd: &str, compare: &Compare) -> bool {
         self.subscribed_diff = Some(cwd.to_string());
         self.diff_closed = false;
-        let commands = self.app.diff.open(cwd, base, head, ignore_whitespace);
+        let commands = self.app.diff.open_compare(cwd, compare);
         self.dispatch_all(commands)
+    }
+
+    /// Selects one compare preset and subscribes it, replacing the open comparison.
+    ///
+    /// Selecting the comparison that is already open asks the daemon for nothing.
+    pub fn select_compare_preset(&mut self, preset: ComparePreset) -> bool {
+        let mut compare = self.compare;
+        compare.select(preset);
+        self.request_compare(compare)
+    }
+
+    /// Turns the merge-base flag on or off and re-subscribes the comparison when it changed.
+    pub fn toggle_merge_base(&mut self) -> bool {
+        let mut compare = self.compare;
+        if !compare.toggle_merge_base() {
+            return false;
+        }
+        self.request_compare(compare)
+    }
+
+    /// Turns whitespace ignoring on or off and re-subscribes the comparison.
+    pub fn toggle_ignore_whitespace(&mut self) -> bool {
+        let mut compare = self.compare;
+        compare.toggle_ignore_whitespace();
+        self.request_compare(compare)
+    }
+
+    /// Keeps the selection and subscribes it, unless it is the comparison already open.
+    fn request_compare(&mut self, compare: CompareSelection) -> bool {
+        let already_open = compare == self.compare && !self.diff_closed;
+        self.compare = compare;
+        if already_open {
+            return false;
+        }
+        let Some(cwd) = self
+            .app
+            .selected_workspace()
+            .map(|workspace| workspace.workspace_directory.clone())
+        else {
+            return false;
+        };
+        self.open_comparison(&cwd, &compare.compare())
     }
 
     /// Keeps the explorer, the viewer, the comparison and the git surface pointed at the selected
@@ -478,14 +516,8 @@ impl ShellState {
             && !self.diff_closed
             && self.subscribed_diff.as_deref() != Some(cwd.as_str())
         {
-            changed |= self.open_comparison(
-                &cwd,
-                DiffEndpoint::Rev {
-                    rev: "HEAD".to_string(),
-                },
-                DiffEndpoint::Worktree,
-                false,
-            );
+            let compare = self.compare.compare();
+            changed |= self.open_comparison(&cwd, &compare);
         }
         if self.sync_diff_view() {
             changed = true;

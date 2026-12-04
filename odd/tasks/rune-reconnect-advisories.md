@@ -93,7 +93,7 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
         must carry its commit hash, which the parent supplies after the commit. The parenthetical
         records the real state until then; T2 carried it until `d92fe342e`, T3 until `2a5e0b589`, T4
-        until `b25534023`.
+        until `b25534023`, T5 until `8f067a37f`.
      3. S4's viewport assumption is verified, and the paths it cites move: the claim lives in
         `crates/paseo-daemon/src/terminal/session.rs`, not in
         `crates/paseo-ui/src/terminal/session.rs`, which does not exist (read only, no daemon edit).
@@ -141,6 +141,39 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         `a_reconnect_does_not_resurrect_a_comparison_the_user_closed`). `DiffState::close`
         (`crates/paseo-ui/src/diff/state.rs:143-159`) also forgets the endpoints, so the state has
         nothing to reissue after a reconnect.
+     6. S5's compare controls introduce six strings and one deliberate deferral. The preset labels
+        are the endpoint names T6 orders them by -- `"HEAD..Worktree"`, `"Index..Worktree"`,
+        `"HEAD..Index"`, `"Empty..Worktree"` (`crates/paseo-ui/src/ui/diff.rs::preset_label`) -- and
+        the two toggles are `"Merge base"` and `"Ignore whitespace"` (`:23,25`), each with a tooltip
+        that says what it does (`"Compare from the merge base of the two sides"`,
+        `"Ignore whitespace-only changes"`). No upstream TypeScript control carries these labels, and
+        none of the four endpoint kinds had a name on screen before this unit, so there is nothing to
+        reuse; the wording follows the wire schema's own field names (`mergeBase`,
+        `ignoreWhitespace`, `crates/paseo-proto/src/diff.rs`). Free-text revision input is a
+        deliberate deferral, not a divergence: the presets reach all four `DiffEndpoint` kinds, and a
+        rev entry field needs its own commit-ish validation, refusal surface and debounce, which S5
+        does not assign to this unit. `DiffEndpoint::Rev` is already carried end to end
+        (`crates/paseo-proto/src/diff.rs:15-20`, `crates/paseo-daemon/src/modern_diff.rs:189-215`), so
+        a later unit adds the control and no wire change.
+     7. `mergeBase` is offered only while the preset's *base* is a revision, and that is daemon
+        behavior, not a preference: `crates/paseo-daemon/src/modern_diff.rs:117-125` answers
+        `DiffErrorCode::InvalidCompare` with "a merge base needs a revision as the base" for any other
+        base, and a head that is not a revision is compared through the commit the checkout is built
+        on (`:125-135`), so only the base constrains the flag. `ComparePreset::takes_merge_base`
+        (`crates/paseo-ui/src/diff/state.rs:94-96`) therefore hides the toggle for `Index..Worktree`
+        and `Empty..Worktree` instead of disabling it: a control the user can never turn on is noise,
+        and `CompareSelection::select` (`:137-142`) drops the flag on the way to those presets so no
+        click can send a request the daemon refuses (pinned by
+        `the_merge_base_toggle_is_offered_only_for_a_revision_base` and
+        `a_merge_base_only_applies_to_a_revision_base`). The toolbar itself needed two rows and stays
+        mounted through every diff state: one row with presets and flags measured 1341 points of
+        content in a 908-point pane (1180-point window, sidebar open), which clipped `Close` and made
+        it unclickable -- the T5 close test failed on exactly that -- so `toolbar`
+        (`crates/paseo-ui/src/ui/diff.rs:227-234`) is now a column of a compare row and a view row
+        (both at most ~660 points), and `diff_pane` (`:186-211`) keeps it above the idle, loading and
+        failed labels so a compare can be switched again while one loads. This is not S10 #12's
+        toolbar overlap advisory (`odd/tasks/rune-files-diff-git.md:169`), which is about the shell's
+        title bar and stays out of scope.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -158,11 +191,11 @@ T3. Terminal directory and active-terminal re-attach, with the screen replaced b
 T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: done (`b25534023`).
     Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
 
-T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: done (`8f067a37f`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/explorer.rs`, `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
 
-T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: pending.
-    Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/state/tests.rs`.
+T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+    Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/state/tests.rs`, `crates/paseo-ui/src/ui/tests.rs`.
 
 T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: pending.
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
@@ -481,3 +514,102 @@ L8 (T5 delivered, uncommitted at the time of writing; the parent supplies the ha
       `diff_closed`. `DiffState` keeps no public base/head accessor any more after a close, so the
       controls need their own selection state; `DiffState::open` already releases the previous
       subscription (`crates/paseo-ui/src/diff/state.rs:65-75`).
+
+L9 (T6 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first. State, `crates/paseo-ui/src/diff/state/tests.rs`:
+      `every_preset_names_its_two_endpoints`, `a_merge_base_compare_is_subscribed_and_reissued_with
+      _its_flag`, `a_replacement_compare_releases_the_previous_stream`,
+      `a_merge_base_only_applies_to_a_revision_base` and `the_whitespace_toggle_reaches_the_compare`.
+      Runtime, `crates/paseo-ui/src/ui/tests.rs` (still the home of the shell tests; the crate has no
+      `ui/shell/tests.rs`), on the T2/T5 fixture `shell_with_pane_data` and its `click`:
+      `the_first_open_compares_head_against_the_worktree` (preserve),
+      `the_compare_preset_selector_resubscribes_the_selected_comparison`,
+      `selecting_the_same_compare_again_does_not_resubscribe`,
+      `the_ignore_whitespace_toggle_changes_the_open_comparison`,
+      `the_merge_base_toggle_is_offered_only_for_a_revision_base` and
+      `a_reconnect_resubscribes_the_selected_compare`, plus the helper `subscribed_compare`, which
+      reads `(base, head, merge_base, ignore_whitespace)` out of one batch.
+    - RED, compile, observed before any control or state existed: `cargo test --lib --no-fail-fast`
+      exit 101 with 5 errors — `error[E0432]: unresolved imports super::Compare,
+      super::ComparePreset, super::CompareSelection` (the `use super::` line of
+      `diff/state/tests.rs`), the same error for `super::diff::IGNORE_WHITESPACE_KEY`,
+      `super::diff::MERGE_BASE_KEY` and `super::diff::preset_key` plus
+      `crate::diff::state::ComparePreset` (the import block of `ui/tests.rs`), and two
+      `error[E0599]: no method named open_compare found for struct DiffState`
+      (`diff/state/tests.rs`, the two new call sites): no compare control, and no way to open a
+      compare that carries the flags.
+    - RED, assertions, observed with the controls mounted and both flags still hardcoded off on the
+      wire: `cargo test --lib --no-fail-fast` exit 101 with 277 passed and 4 failed.
+      `diff::state::tests::a_merge_base_compare_is_subscribed_and_reissued_with_its_flag` panicked
+      at `diff/state/tests.rs:299` ("the two flags reach the daemon", left
+      `merge_base: false, ignore_whitespace: false`, right `true, true`);
+      `diff::state::tests::opening_subscribes_with_both_endpoints` panicked at `:89` on
+      `assert!(ignore_whitespace)`, because the 4-argument `open` now delegates to `open_compare`
+      and lost the flag on the way; `ui::tests::the_ignore_whitespace_toggle_changes_the_open_
+      comparison` panicked at `ui/tests.rs:1519` with the whole outbox, which held
+      `SubscribeDiff { merge_base: false, ignore_whitespace: false }` after the toggle
+      asked for `ignore_whitespace: true`; and
+      `ui::tests::the_merge_base_toggle_is_offered_only_for_a_revision_base` panicked at `:1551`
+      with the same shape (left `(Rev { rev: "HEAD" }, Worktree, false, false)`, right
+      `(Rev { rev: "HEAD" }, Worktree, true, false)`). Switching presets, refusing to resubscribe
+      the same compare and reconnecting the selected compare already passed on that naive wiring,
+      which is why the flag assertions carry the RED above.
+    - RED, toolbar geometry, observed while wiring: with every control in the single toolbar row the
+      row measured 1341 points of content inside a 908-point pane (1180-point window), and the last
+      two controls were clipped to 17 and 0 points of visible width. Two tests failed on that alone,
+      including T5's own `the_diff_close_control_releases_the_stream_and_keeps_the_pane_closed`
+      (`ui/tests.rs:1321`, left `[]`, right `[UnsubscribeDiff { subscription_id: "diff-sub-1" }]`):
+      a click on an off-screen control reaches nothing. The two-row toolbar in S9 item 7 is the fix.
+    - RED, controls reachable while loading: `the_ignore_whitespace_toggle_changes_the_open_comparison`
+      then panicked in `click` with `missing element paseo_diff_ignore_whitespace`, because the
+      toolbar was drawn only in the `DiffUpdate::Ready` branch, so the pane lost its own controls the
+      moment a compare started loading. `diff_pane` now mounts the toolbar in every state
+      (S9 item 7).
+    - GREEN, observed after the implementation, in `crates/paseo-ui`: `cargo test --lib
+      --no-fail-fast` 280 unit passed, 0 failed; `cargo test --no-fail-fast` 280 unit + 7 loopback +
+      1 e2e headless + 1 e2e panes + 1 e2e terminal = 290 passed, 0 failed (baseline 279 plus the 11
+      new tests); `cargo clippy --all-targets` no code warning (only the pre-existing manifest
+      warning that `tests/e2e_headless.rs` is in two targets — adding a fourth bool to `DiffState`
+      first raised `clippy::struct_excessive_bools`, so the endpoints and both flags now live in one
+      `Opened { cwd, compare }` field); `cargo fmt --check` and `cargo build` exit 0.
+    - Delivered: `Compare { base, head, merge_base, ignore_whitespace }`, `ComparePreset` with
+      `ALL`, `endpoints` and `takes_merge_base`, and `CompareSelection` with `select`,
+      `toggle_merge_base`, `toggle_ignore_whitespace` and `compare`
+      (`crates/paseo-ui/src/diff/state.rs:37-172`); `DiffState::open_compare`
+      (`:231-254`) releases the previous stream, stores one `Opened` and subscribes the compare;
+      `reissue` (`:338-357`) replays that stored compare, flags included, so a reconnect
+      re-subscribes what the user selected; `close` (`:303-316`) forgets it. `DiffState::open` keeps
+      its 4-argument signature and delegates, so `crates/paseo-ui/src/state/tests.rs` and
+      `crate::ui::app::scene_diff` are untouched. The shell holds one `compare: CompareSelection`
+      (`crates/paseo-ui/src/ui/shell.rs:71`), `select_compare_preset` / `toggle_merge_base` /
+      `toggle_ignore_whitespace` funnel into `request_compare` (`:454-468`), which does nothing when
+      the selection equals the comparison already open, and `open_comparison` (`:421-426`) now takes
+      a `&Compare`; `sync_panes` opens `self.compare.compare()` instead of a hardcoded
+      `HEAD`..worktree (`:519-521`). The toolbar is a column of `compare_row` (the four preset
+      buttons and `Close`) and `view_row` (modes, wrap, hunks, then `Merge base` when the base is a
+      revision and `Ignore whitespace`), with `preset_key`/`preset_label` and the two `*_KEY`
+      constants in `crates/paseo-ui/src/ui/diff.rs:70-88,237-324`.
+    - Preserve: `the_first_open_compares_head_against_the_worktree` and
+      `a_reconnect_reissues_every_pane_resource_once` pin the untouched first open and the reconnect
+      sequence (still one `subscribe-diff`, `HEAD`..worktree, both flags false) and passed before and
+      after the change; `the_diff_close_control_releases_the_stream_and_keeps_the_pane_closed`,
+      `the_diff_panel_opens_the_comparison_again_after_a_close`,
+      `a_reconnect_does_not_resurrect_a_comparison_the_user_closed`,
+      `a_reconnect_keeps_every_pane_visible` and the four diff state tests that predate this unit
+      pass unchanged, which is the differential evidence for the shared `DiffState::open` path.
+    - Probe, observed: `cargo run --bin paseo-ui -- --scene diff --snap /tmp/t6-diff.png` exits 0
+      ("1 frames at 60 fps", 722 instances) and the PNG shows two toolbar rows that both fit the
+      default 1120x720 window with the sidebar open: `HEAD..Worktree | Index..Worktree | HEAD..Index
+      | Empty..Worktree` with `Close` at the right edge, then `Unified | Split | Wrap | Prev hunk |
+      Next hunk` with `Merge base` and `Ignore whitespace` right-aligned; nothing is clipped and the
+      `0/2 hunks` counter, the two files and the composer sit below them unchanged.
+    - Risks: a `Button` of the default neutral variant paints no pressed fill (only `Ghost`
+      variants do, `rune-kit` `controls/actions.rs:348-353`), so the selected preset and both
+      toggles are distinguishable only through the accessibility `checked` state — the pre-existing
+      `Unified`/`Split` buttons already behave that way, and this unit follows `mode_button` instead
+      of changing the shared button styling.
+    - T7 should know: the diff pane now renders its toolbar above the idle, loading and failed
+      labels instead of only over a ready comparison, so a shell banner for `AppState::last_error`
+      that also lives in the main pane has to share that vertical space with the diff toolbar's two
+      rows (54 points at the default window) and must not repeat a diff failure the pane already
+      shows through `state_label`.

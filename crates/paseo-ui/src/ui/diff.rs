@@ -10,7 +10,7 @@ use rune_kit::{Button, Kit};
 
 use super::shell::ShellState;
 use super::theme;
-use crate::diff::state::DiffUpdate;
+use crate::diff::state::{ComparePreset, CompareSelection, DiffUpdate};
 
 /// Shown when a cap cut the patch short (upstream `diff_too_large`).
 pub const TOO_LARGE: &str = "This diff is too large to preview";
@@ -18,6 +18,11 @@ pub const TOO_LARGE: &str = "This diff is too large to preview";
 pub const NO_CHANGES: &str = "No changes to display";
 /// Shown instead of the daemon's message when the workspace is not a repository.
 pub const NOT_A_REPOSITORY: &str = "Not a git repository";
+
+/// Label of the toggle that reads the comparison from the merge base.
+pub const MERGE_BASE_LABEL: &str = "Merge base";
+/// Label of the toggle that drops whitespace-only changes.
+pub const IGNORE_WHITESPACE_LABEL: &str = "Ignore whitespace";
 
 const VIEW_KEY: &str = "paseo_diff_view";
 const MODE_UNIFIED_KEY: &str = "paseo_diff_mode_unified";
@@ -36,9 +41,14 @@ pub fn pane_key() -> &'static str {
     "paseo_diff_pane"
 }
 
-/// Key of the mode, wrap and hunk toolbar.
+/// Key of the mode, wrap, flag and hunk toolbar.
 pub fn toolbar_key() -> &'static str {
     "paseo_diff_toolbar"
+}
+
+/// Key of the compare row at the top of the toolbar.
+pub fn compare_row_key() -> &'static str {
+    "paseo_diff_compare_row"
 }
 
 /// Key of the hunk counter label.
@@ -48,6 +58,34 @@ pub fn counter_key() -> &'static str {
 
 /// Key of the control that releases the open comparison.
 pub const CLOSE_KEY: &str = "paseo_diff_close";
+
+/// Key of the toggle that reads the comparison from the merge base.
+pub const MERGE_BASE_KEY: &str = "paseo_diff_merge_base";
+
+/// Key of the toggle that drops whitespace-only changes.
+pub const IGNORE_WHITESPACE_KEY: &str = "paseo_diff_ignore_whitespace";
+
+/// The label the toolbar shows for one compare preset.
+#[must_use]
+pub fn preset_label(preset: ComparePreset) -> &'static str {
+    match preset {
+        ComparePreset::HeadWorktree => "HEAD..Worktree",
+        ComparePreset::IndexWorktree => "Index..Worktree",
+        ComparePreset::HeadIndex => "HEAD..Index",
+        ComparePreset::EmptyWorktree => "Empty..Worktree",
+    }
+}
+
+/// The key of one compare preset's control.
+#[must_use]
+pub fn preset_key(preset: ComparePreset) -> &'static str {
+    match preset {
+        ComparePreset::HeadWorktree => "paseo_diff_compare_head_worktree",
+        ComparePreset::IndexWorktree => "paseo_diff_compare_index_worktree",
+        ComparePreset::HeadIndex => "paseo_diff_compare_head_index",
+        ComparePreset::EmptyWorktree => "paseo_diff_compare_empty_worktree",
+    }
+}
 
 /// Key of one omitted path's stub.
 pub fn omitted_stub_key(path: &str) -> String {
@@ -142,31 +180,11 @@ pub fn hunk_counter(selection: Option<LineRange>, files: &[FileDiff]) -> String 
 }
 
 /// Draws the open comparison, or the state that says why there is none.
+///
+/// The toolbar stays mounted through every state: a compare, a flag or the close control must
+/// stay reachable while a comparison loads or after one failed, not only once files are drawn.
 pub fn diff_pane(state: &ShellState, kit: &Kit, _dark: bool) -> El {
-    match state.app.diff.update() {
-        DiffUpdate::Ready {
-            too_large, omitted, ..
-        } => ready(state, kit, *too_large, omitted),
-        other => {
-            let label = state_label(other).unwrap_or_default();
-            col()
-                .key(pane_key())
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .padding(16.0)
-                .child(
-                    text(label)
-                        .key(STATE_KEY)
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted),
-                )
-        }
-    }
-}
-
-fn ready(state: &ShellState, kit: &Kit, too_large: bool, omitted: &[String]) -> El {
-    let mut pane = col()
+    let pane = col()
         .key(pane_key())
         .w_full()
         .h_full()
@@ -175,8 +193,25 @@ fn ready(state: &ShellState, kit: &Kit, too_large: bool, omitted: &[String]) -> 
         .padding(8.0)
         .focusable(true)
         .on_key(|state: &mut ShellState, event: &KeyEvent, tx: &mut Tx| on_key(state, event, tx))
-        .child(toolbar(state, kit))
-        .child(counter_row(state, kit));
+        .child(toolbar(state, kit));
+    match state.app.diff.update() {
+        DiffUpdate::Ready {
+            too_large, omitted, ..
+        } => ready(state, kit, pane, *too_large, omitted),
+        other => {
+            let label = state_label(other).unwrap_or_default();
+            pane.child(
+                text(label)
+                    .key(STATE_KEY)
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            )
+        }
+    }
+}
+
+fn ready(state: &ShellState, kit: &Kit, mut pane: El, too_large: bool, omitted: &[String]) -> El {
+    pane = pane.child(counter_row(state, kit));
     if too_large {
         pane = pane.child(note(TOO_LARGE, TOO_LARGE_KEY, kit.c.warning.fg, kit));
     }
@@ -190,10 +225,39 @@ fn ready(state: &ShellState, kit: &Kit, too_large: bool, omitted: &[String]) -> 
 }
 
 fn toolbar(state: &ShellState, kit: &Kit) -> El {
+    col()
+        .key(toolbar_key())
+        .w_full()
+        .gap(6.0)
+        .child(compare_row(state, kit))
+        .child(view_row(state, kit))
+}
+
+/// The comparison the pane reads, one button per preset, and the control that releases it.
+fn compare_row(state: &ShellState, kit: &Kit) -> El {
+    let mut bar = row()
+        .key(compare_row_key())
+        .w_full()
+        .items_center()
+        .gap(6.0);
+    for preset in ComparePreset::ALL {
+        bar = bar.child(preset_button(preset, state.compare, kit));
+    }
+    bar.child(el().grow(1.0)).child(
+        Button::new("Close")
+            .on_press(|state: &mut ShellState| {
+                state.close_diff();
+            })
+            .build(kit)
+            .key(CLOSE_KEY),
+    )
+}
+
+/// How the open comparison is drawn and what it ignores.
+fn view_row(state: &ShellState, kit: &Kit) -> El {
     let mode = state.diff_view.mode();
     let wrap = state.diff_view.wrap();
-    row()
-        .key(toolbar_key())
+    let mut bar = row()
         .w_full()
         .items_center()
         .gap(6.0)
@@ -220,15 +284,43 @@ fn toolbar(state: &ShellState, kit: &Kit) -> El {
         )
         .child(prev_button(kit))
         .child(next_button(kit))
-        .child(el().grow(1.0))
-        .child(
-            Button::new("Close")
-                .on_press(|state: &mut ShellState| {
-                    state.close_diff();
-                })
-                .build(kit)
-                .key(CLOSE_KEY),
-        )
+        .child(el().grow(1.0));
+    if state.compare.takes_merge_base() {
+        bar = bar.child(merge_base_button(state.compare, kit));
+    }
+    bar.child(ignore_whitespace_button(state.compare, kit))
+}
+
+fn preset_button(preset: ComparePreset, selection: CompareSelection, kit: &Kit) -> El {
+    Button::new(preset_label(preset))
+        .pressed(selection.preset() == preset)
+        .on_press(move |state: &mut ShellState| {
+            state.select_compare_preset(preset);
+        })
+        .build(kit)
+        .key(preset_key(preset))
+}
+
+fn merge_base_button(selection: CompareSelection, kit: &Kit) -> El {
+    Button::new(MERGE_BASE_LABEL)
+        .pressed(selection.merge_base())
+        .help("Compare from the merge base of the two sides")
+        .on_press(|state: &mut ShellState| {
+            state.toggle_merge_base();
+        })
+        .build(kit)
+        .key(MERGE_BASE_KEY)
+}
+
+fn ignore_whitespace_button(selection: CompareSelection, kit: &Kit) -> El {
+    Button::new(IGNORE_WHITESPACE_LABEL)
+        .pressed(selection.ignore_whitespace())
+        .help("Ignore whitespace-only changes")
+        .on_press(|state: &mut ShellState| {
+            state.toggle_ignore_whitespace();
+        })
+        .build(kit)
+        .key(IGNORE_WHITESPACE_KEY)
 }
 
 fn mode_button(label: &str, mode: DiffMode, active: bool, key: &'static str, kit: &Kit) -> El {

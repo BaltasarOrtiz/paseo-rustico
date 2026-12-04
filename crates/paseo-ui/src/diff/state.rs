@@ -32,13 +32,157 @@ pub enum DiffUpdate {
     },
 }
 
+/// One comparison: the two endpoints and the two flags the daemon takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compare {
+    /// The old side.
+    pub base: DiffEndpoint,
+    /// The new side.
+    pub head: DiffEndpoint,
+    /// Compare from the merge base of the two sides instead of from the base itself.
+    pub merge_base: bool,
+    /// Ignore whitespace changes.
+    pub ignore_whitespace: bool,
+}
+
+/// The `HEAD` revision the pane compares against by default.
+fn head_rev() -> DiffEndpoint {
+    DiffEndpoint::Rev {
+        rev: String::from("HEAD"),
+    }
+}
+
+/// One of the comparisons the toolbar offers, in the order it lists them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ComparePreset {
+    /// `HEAD` against the working tree: the checkout's uncommitted work. The pane's first open.
+    #[default]
+    HeadWorktree,
+    /// The index against the working tree: the unstaged changes only.
+    IndexWorktree,
+    /// `HEAD` against the index: the staged changes only.
+    HeadIndex,
+    /// The empty tree against the working tree: every tracked file as the checkout has it.
+    EmptyWorktree,
+}
+
+impl ComparePreset {
+    /// Every preset, in the order the toolbar lists them.
+    pub const ALL: [Self; 4] = [
+        Self::HeadWorktree,
+        Self::IndexWorktree,
+        Self::HeadIndex,
+        Self::EmptyWorktree,
+    ];
+
+    /// The two endpoints this preset compares.
+    #[must_use]
+    pub fn endpoints(self) -> (DiffEndpoint, DiffEndpoint) {
+        match self {
+            Self::HeadWorktree => (head_rev(), DiffEndpoint::Worktree),
+            Self::IndexWorktree => (DiffEndpoint::Index, DiffEndpoint::Worktree),
+            Self::HeadIndex => (head_rev(), DiffEndpoint::Index),
+            Self::EmptyWorktree => (DiffEndpoint::Empty, DiffEndpoint::Worktree),
+        }
+    }
+
+    /// Whether `mergeBase` means anything for this preset.
+    ///
+    /// The daemon refuses the flag unless the *base* is a revision: `modern_diff.rs:117-125`
+    /// answers `InvalidCompare` with "a merge base needs a revision as the base", so the pane
+    /// never offers the toggle for a preset it would refuse.
+    #[must_use]
+    pub fn takes_merge_base(self) -> bool {
+        matches!(self.endpoints().0, DiffEndpoint::Rev { .. })
+    }
+}
+
+/// The comparison the user asked for: one preset and the two flags.
+///
+/// [`DiffState::close`] forgets the endpoints it subscribed, so the pane keeps the user's choice
+/// here and rebuilds the request from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompareSelection {
+    preset: ComparePreset,
+    merge_base: bool,
+    ignore_whitespace: bool,
+}
+
+impl CompareSelection {
+    /// The selected preset.
+    #[must_use]
+    pub fn preset(self) -> ComparePreset {
+        self.preset
+    }
+
+    /// Whether the comparison reads from the merge base.
+    #[must_use]
+    pub fn merge_base(self) -> bool {
+        self.merge_base
+    }
+
+    /// Whether the comparison ignores whitespace.
+    #[must_use]
+    pub fn ignore_whitespace(self) -> bool {
+        self.ignore_whitespace
+    }
+
+    /// Whether the merge-base toggle applies to the selected preset.
+    #[must_use]
+    pub fn takes_merge_base(self) -> bool {
+        self.preset.takes_merge_base()
+    }
+
+    /// Selects a preset, dropping a merge base the new preset cannot use.
+    pub fn select(&mut self, preset: ComparePreset) {
+        self.preset = preset;
+        if !preset.takes_merge_base() {
+            self.merge_base = false;
+        }
+    }
+
+    /// Turns the merge base on or off, and reports whether it changed.
+    ///
+    /// Nothing happens while the preset's base is not a revision: the daemon would refuse the
+    /// request, so there is no flag to turn on.
+    pub fn toggle_merge_base(&mut self) -> bool {
+        if !self.takes_merge_base() {
+            return false;
+        }
+        self.merge_base = !self.merge_base;
+        true
+    }
+
+    /// Turns whitespace ignoring on or off, and reports whether it changed.
+    pub fn toggle_ignore_whitespace(&mut self) -> bool {
+        self.ignore_whitespace = !self.ignore_whitespace;
+        true
+    }
+
+    /// The comparison this selection asks for.
+    #[must_use]
+    pub fn compare(self) -> Compare {
+        let (base, head) = self.preset.endpoints();
+        Compare {
+            base,
+            head,
+            merge_base: self.merge_base && self.takes_merge_base(),
+            ignore_whitespace: self.ignore_whitespace,
+        }
+    }
+}
+
+/// The comparison the pane asked for, kept so a reconnect can ask for the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Opened {
+    cwd: String,
+    compare: Compare,
+}
+
 /// One open comparison.
 #[derive(Debug, Clone, Default)]
 pub struct DiffState {
-    cwd: Option<String>,
-    base: Option<DiffEndpoint>,
-    head: Option<DiffEndpoint>,
-    ignore_whitespace: bool,
+    opened: Option<Opened>,
     subscription_id: Option<String>,
     slot: Option<u8>,
     revision: u64,
@@ -69,14 +213,30 @@ impl DiffState {
         head: DiffEndpoint,
         ignore_whitespace: bool,
     ) -> Vec<ClientCommand> {
+        self.open_compare(
+            cwd,
+            &Compare {
+                base,
+                head,
+                merge_base: false,
+                ignore_whitespace,
+            },
+        )
+    }
+
+    /// Opens one comparison from what the toolbar selected, replacing whatever was open.
+    ///
+    /// Selecting the same comparison again is the shell's decision to make (it keeps the
+    /// selection); this method always releases the stream it held and asks again.
+    pub fn open_compare(&mut self, cwd: &str, compare: &Compare) -> Vec<ClientCommand> {
         let mut commands = Vec::new();
         if let Some(subscription_id) = self.subscription_id.take() {
             commands.push(ClientCommand::UnsubscribeDiff { subscription_id });
         }
-        self.cwd = Some(cwd.to_string());
-        self.base = Some(base.clone());
-        self.head = Some(head.clone());
-        self.ignore_whitespace = ignore_whitespace;
+        self.opened = Some(Opened {
+            cwd: cwd.to_string(),
+            compare: compare.clone(),
+        });
         self.slot = None;
         self.revision = 0;
         self.assembler.clear();
@@ -85,10 +245,10 @@ impl DiffState {
         self.subscribe_pending = true;
         commands.push(ClientCommand::SubscribeDiff {
             cwd: cwd.to_string(),
-            base,
-            head,
-            merge_base: false,
-            ignore_whitespace,
+            base: compare.base.clone(),
+            head: compare.head.clone(),
+            merge_base: compare.merge_base,
+            ignore_whitespace: compare.ignore_whitespace,
         });
         commands
     }
@@ -141,10 +301,7 @@ impl DiffState {
     /// The endpoints go too, so a later reconnect cannot re-subscribe a comparison the user
     /// closed and [`Self::invalidate`] finds nothing to reissue.
     pub fn close(&mut self) -> Vec<ClientCommand> {
-        self.cwd = None;
-        self.base = None;
-        self.head = None;
-        self.ignore_whitespace = false;
+        self.opened = None;
         self.update = DiffUpdate::Idle;
         self.slot = None;
         self.revision = 0;
@@ -168,7 +325,7 @@ impl DiffState {
         self.revision = 0;
         self.assembler.clear();
         self.subscribe_pending = false;
-        self.reconnect_needed = self.cwd.is_some() && self.base.is_some() && self.head.is_some();
+        self.reconnect_needed = self.opened.is_some();
     }
 
     /// Whether the open comparison still has to be subscribed on a new socket.
@@ -182,9 +339,7 @@ impl DiffState {
         if !self.reconnect_needed {
             return Vec::new();
         }
-        let (Some(cwd), Some(base), Some(head)) =
-            (self.cwd.clone(), self.base.clone(), self.head.clone())
-        else {
+        let Some(Opened { cwd, compare }) = self.opened.clone() else {
             return Vec::new();
         };
         self.reconnect_needed = false;
@@ -194,10 +349,10 @@ impl DiffState {
         self.subscribe_pending = true;
         vec![ClientCommand::SubscribeDiff {
             cwd,
-            base,
-            head,
-            merge_base: false,
-            ignore_whitespace: self.ignore_whitespace,
+            base: compare.base,
+            head: compare.head,
+            merge_base: compare.merge_base,
+            ignore_whitespace: compare.ignore_whitespace,
         }]
     }
 

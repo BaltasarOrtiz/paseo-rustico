@@ -5,7 +5,7 @@ use rune::{App, Env, Runtime};
 use super::app::SCENE_CWD;
 use super::composer::COMPOSER_COLUMN_KEY;
 use super::composer::{SEND_KEY, STOP_KEY};
-use super::diff::CLOSE_KEY;
+use super::diff::{CLOSE_KEY, IGNORE_WHITESPACE_KEY, MERGE_BASE_KEY, preset_key};
 use super::explorer::REFRESH_KEY;
 use super::shell::{Panel, ShellState, app_spec, view};
 use super::theme;
@@ -22,7 +22,7 @@ use crate::data::diff::{DiffEvent, Revision};
 use crate::data::explorer::{ExplorerAnswer, ExplorerOutcome};
 use crate::data::files::FileSubscribed;
 use crate::data::terminal::{ReplayStep, TerminalEvent};
-use crate::diff::state::DiffUpdate;
+use crate::diff::state::{ComparePreset, DiffUpdate};
 use crate::files::state::FileView;
 use crate::fonts;
 use crate::git::state::GitStatus;
@@ -32,6 +32,7 @@ use crate::state::fixtures::{
 use crate::state::{AppState, StatusBucket, TimelineRowKind};
 use crate::terminal::state::DEFAULT_FLUSH_BUDGET;
 use paseo_proto::checkout::{CheckoutStatusGit, CheckoutStatusPayload};
+use paseo_proto::diff::DiffEndpoint;
 use paseo_proto::diff_frame::{Body, Change, Content, Entry, Hunk, Line as DiffLine, LineKind};
 use paseo_proto::explorer::{
     ContentEncoding, EntryKind, ExplorerDirectory, ExplorerEntry, ExplorerFile, ExplorerMode,
@@ -1407,5 +1408,188 @@ fn a_reconnect_does_not_resurrect_a_comparison_the_user_closed() {
     assert!(
         matches!(state.app.diff.update(), DiffUpdate::Idle),
         "the closed comparison stays closed across the reconnect"
+    );
+}
+
+/// The comparison a command batch subscribes, as `(base, head, merge_base, ignore_whitespace)`.
+fn subscribed_compare(commands: &[ClientCommand]) -> (DiffEndpoint, DiffEndpoint, bool, bool) {
+    let Some(ClientCommand::SubscribeDiff {
+        base,
+        head,
+        merge_base,
+        ignore_whitespace,
+        ..
+    }) = commands
+        .iter()
+        .find(|command| matches!(command, ClientCommand::SubscribeDiff { .. }))
+    else {
+        panic!("no subscribe-diff in {commands:?}");
+    };
+    (base.clone(), head.clone(), *merge_base, *ignore_whitespace)
+}
+
+/// The `HEAD` revision the pane opens first.
+fn head_rev() -> DiffEndpoint {
+    DiffEndpoint::Rev {
+        rev: "HEAD".to_string(),
+    }
+}
+
+#[test]
+fn the_first_open_compares_head_against_the_worktree() {
+    let mut state = ShellState::new(build_demo_scene());
+    state.panel = Panel::Diff;
+
+    assert!(state.sync_panes(), "the first sync opens the comparison");
+    let commands = take_outbox(&mut state);
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Worktree, false, false),
+        "the pane opens HEAD against the working tree with both flags off"
+    );
+}
+
+#[test]
+fn the_compare_preset_selector_resubscribes_the_selected_comparison() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    for preset in ComparePreset::ALL {
+        assert!(
+            rt.find(preset_key(preset)).is_some(),
+            "the toolbar offers every compare preset, missing {preset:?}"
+        );
+    }
+
+    click(&mut rt, preset_key(ComparePreset::IndexWorktree));
+
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        commands.first(),
+        Some(&ClientCommand::UnsubscribeDiff {
+            subscription_id: String::from("diff-sub-1"),
+        }),
+        "a new compare releases the stream the daemon gave the old one: {commands:?}"
+    );
+    assert_eq!(
+        subscribed_compare(&commands),
+        (DiffEndpoint::Index, DiffEndpoint::Worktree, false, false),
+        "the selected preset is the comparison the daemon is asked for: {commands:?}"
+    );
+    assert!(
+        matches!(rt.state.app.diff.update(), DiffUpdate::Loading),
+        "the new comparison starts loading"
+    );
+
+    rt.state.sync_panes();
+    assert!(
+        rt.state.outbox.is_empty(),
+        "the selected compare is subscribed once: {:?}",
+        rt.state.outbox
+    );
+}
+
+#[test]
+fn selecting_the_same_compare_again_does_not_resubscribe() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    click(&mut rt, preset_key(ComparePreset::HeadWorktree));
+    assert!(
+        rt.state.outbox.is_empty(),
+        "the default compare is already open: {:?}",
+        rt.state.outbox
+    );
+}
+
+#[test]
+fn the_ignore_whitespace_toggle_changes_the_open_comparison() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    assert!(
+        rt.find(IGNORE_WHITESPACE_KEY).is_some(),
+        "the toolbar offers the whitespace toggle"
+    );
+
+    click(&mut rt, IGNORE_WHITESPACE_KEY);
+
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        commands.len(),
+        2,
+        "turning a flag on replaces the open stream: {commands:?}"
+    );
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Worktree, false, true),
+        "the comparison is re-subscribed with whitespace ignored: {commands:?}"
+    );
+
+    rt.state.sync_panes();
+    assert!(
+        rt.state.outbox.is_empty(),
+        "a flag change is subscribed once: {:?}",
+        rt.state.outbox
+    );
+
+    click(&mut rt, IGNORE_WHITESPACE_KEY);
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Worktree, false, false),
+        "turning it off asks for the plain comparison again: {commands:?}"
+    );
+}
+
+#[test]
+fn the_merge_base_toggle_is_offered_only_for_a_revision_base() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    assert!(
+        rt.find(MERGE_BASE_KEY).is_some(),
+        "a HEAD base can compare from the merge base"
+    );
+
+    click(&mut rt, MERGE_BASE_KEY);
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Worktree, true, false),
+        "the toggle asks the daemon for the merge base: {commands:?}"
+    );
+
+    click(&mut rt, preset_key(ComparePreset::IndexWorktree));
+    assert!(
+        rt.find(MERGE_BASE_KEY).is_none(),
+        "an index base has no merge base, so the control is not offered"
+    );
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        subscribed_compare(&commands),
+        (DiffEndpoint::Index, DiffEndpoint::Worktree, false, false),
+        "switching to an index base drops the merge base it cannot use: {commands:?}"
+    );
+}
+
+#[test]
+fn a_reconnect_resubscribes_the_selected_compare() {
+    let mut rt = runtime_with(shell_with_pane_data());
+    click(&mut rt, preset_key(ComparePreset::HeadIndex));
+    take_outbox(&mut rt.state);
+    deliver(
+        &mut rt.state,
+        DaemonEvent::Diff(DiffEvent::Subscribed {
+            subscription_id: "diff-sub-2".to_string(),
+            slot: 5,
+        }),
+    );
+
+    drop_socket(&mut rt.state);
+    connect(&mut rt.state);
+    take_outbox(&mut rt.state);
+
+    assert!(
+        rt.state.sync_panes(),
+        "the reconnect reissues the open panes"
+    );
+    let commands = take_outbox(&mut rt.state);
+    assert_eq!(
+        subscribed_compare(&commands),
+        (head_rev(), DiffEndpoint::Index, false, false),
+        "the reconnect subscribes the comparison the user selected, not HEAD..worktree: {commands:?}"
     );
 }

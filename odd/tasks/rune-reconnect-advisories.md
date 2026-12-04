@@ -88,6 +88,18 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         per-pane or shell-level reconnecting banner needs new state and a new string, which S5
         assigns to the shell banner unit T7 (`AppState::last_error`); T2 defers it there instead of
         inventing a second string source in `ui::shell`.
+        T7 verified that evidence and closed the item as far as the outage goes: the pill is
+        mounted in every panel (`crates/paseo-ui/src/ui/sidebar.rs:16-28`) and reads "Connecting"
+        with its "attempt N" detail, or "Offline" with the failure reason, for the whole time the
+        socket is down (`:34-60`), so the shell already marks the reconnecting state without new UI.
+        One narrow window stays a deviation: between `Connected` and the reissued answers landing
+        the pill reads "Online" while the panes still show the previous socket's data. A marker
+        there needs a per-pane "answer pending" flag, and the flags that already say so are private
+        (`ExplorerState::pending`, `FileState::request_id`/`subscribe_pending`,
+        `DiffState::subscribe_pending`, `GitState::status_pending`/`pr_pending`); their modules
+        (`explorer/state.rs`, `files/state.rs`, `diff/state.rs`, `git/state.rs`) are outside T7's
+        edit surfaces, and a shell-level guess would also fire on ordinary refreshes, so T7 added
+        none and S3's marker stays a deviation in that window.
      2. A task under review reads `in progress (in review, uncommitted)` rather than "in review":
         the ledger grammar only accepts `pending`, `in progress`, `done`, `blocked` or `dropped`
         (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
@@ -174,6 +186,30 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         failed labels so a compare can be switched again while one loads. This is not S10 #12's
         toolbar overlap advisory (`odd/tasks/rune-files-diff-git.md:169`), which is about the shell's
         title bar and stays out of scope.
+     8. S5's shell banner introduces no user-visible string and no dismiss control. The banner
+        repeats `AppState::last_error` exactly as discovery or the daemon produced it
+        (`crates/paseo-ui/src/ui/shell.rs:885-901`): no label, no prefix, no rewording, and that
+        message is the only text it draws, so there is nothing to list as a new string. Its
+        producers are the `RpcError` arm (`crates/paseo-ui/src/state.rs:433`), an unmatched cancel
+        failure (`:916`) and the discovery/endpoint failures in `setup`
+        (`crates/paseo-ui/src/ui/app.rs:379,388`); only `Connected` clears it
+        (`crates/paseo-ui/src/state.rs:350`). It mounts no element at all without an error, so the
+        existing scenes keep the exact layout they had (pinned by
+        `a_shell_without_an_error_renders_no_banner` over every entry of `ui::app::SCENES`), and it
+        sits between the title/facts header and the panel body
+        (`crates/paseo-ui/src/ui/shell.rs:848-850`) inside `main_pane`, so the same row appears on
+        the timeline, files, diff and git panels and above the terminal split (pinned by
+        `the_error_banner_stays_visible_on_every_panel_and_scene`). No dismiss control is offered,
+        on purpose: `last_error` carries no identity beyond its text and has no clearing event other
+        than a new session, so a dismissal remembered as the dismissed string would hide a repeat of
+        the same failure -- the common case, because a retried request reports the same message --
+        with no way back until a different string arrived. The banner instead stays up across a
+        socket loss and goes away exactly when the error does (pinned by
+        `a_daemon_error_is_shown_verbatim_in_the_shell`,
+        `the_error_banner_disappears_when_the_connection_returns` and
+        `a_daemon_error_outlives_the_socket_and_clears_when_the_connection_returns`). The diff pane's
+        own failure label is a different source (`DiffState::apply_refused` sets
+        `DiffUpdate::Failed`), so the banner never repeats it.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -194,11 +230,11 @@ T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delega
 T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: done (`8f067a37f`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/explorer.rs`, `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
 
-T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: done (`a028603cd`).
     Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/state/tests.rs`, `crates/paseo-ui/src/ui/tests.rs`.
 
-T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: pending.
-    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
+T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
 T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: pending.
     Files: `crates/paseo-ui/tests/e2e_panes.rs`, `odd/tasks/rune-reconnect-advisories.md`.
@@ -613,3 +649,62 @@ L9 (T6 delivered, uncommitted at the time of writing; the parent supplies the ha
       that also lives in the main pane has to share that vertical space with the diff toolbar's two
       rows (54 points at the default window) and must not repeat a diff failure the pane already
       shows through `state_label`.
+
+L10 (T7 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first: four runtime tests in `crates/paseo-ui/src/ui/tests.rs` (still the home of the
+      shell tests) and one state test in `crates/paseo-ui/src/state/tests.rs` --
+      `a_daemon_error_is_shown_verbatim_in_the_shell` (`:1603`),
+      `the_error_banner_stays_visible_on_every_panel_and_scene` (`:1633`),
+      `the_error_banner_disappears_when_the_connection_returns` (`:1663`),
+      `a_shell_without_an_error_renders_no_banner` (`:1703`, preserve) and
+      `a_daemon_error_outlives_the_socket_and_clears_when_the_connection_returns`
+      (`state/tests.rs:1724`, preserve). The panel/scene test loops over `ui::app::SCENES`, so a
+      scene added later is covered without touching this unit.
+    - RED, compile, observed before the banner existed: `cargo test --lib --no-fail-fast` exit 101
+      with `error[E0432]: unresolved imports super::shell::ERROR_BANNER_KEY,
+      super::shell::ERROR_BANNER_TEXT_KEY` at `ui/tests.rs:11`.
+    - RED, assertions, observed with only the two key constants in place: `cargo test --lib
+      --no-fail-fast` exit 101 with 282 passed and 3 failed, every one on the missing element --
+      `a_daemon_error_is_shown_verbatim_in_the_shell` on "the failed request raises the banner",
+      `the_error_banner_stays_visible_on_every_panel_and_scene` on "the banner shows on the Timeline
+      panel" and `the_error_banner_disappears_when_the_connection_returns` on "the seeded error
+      raises the banner". Re-verified against the final test text with the view wiring removed:
+      `cargo test --lib --no-fail-fast ui::tests::` 37 passed, 3 failed, the same three, panicking at
+      `ui/tests.rs:1623`, `:1641` and `:1669`. The
+      preserve test passed on the old code, which is the differential pin for the untouched scenes.
+    - Gotcha, hit while wiring: `Runtime::frame` re-runs the view only after a handler change or
+      `Runtime::invalidate`, so a test that assigns `rt.state.app.last_error` directly must call
+      `rt.invalidate()` before its frame or the tree keeps the previous shape. The live path needs
+      nothing extra: `ui::app::poll` returns `true` and asks for a frame.
+    - GREEN, observed after the implementation, in `crates/paseo-ui`: `cargo test --lib
+      --no-fail-fast` 285 unit passed, 0 failed; `cargo test --no-fail-fast` 285 unit + 7 loopback +
+      1 e2e headless + 1 e2e panes + 1 e2e terminal = 295 passed, 0 failed (baseline 290 plus the 5
+      new tests); `cargo clippy --all-targets` no code warning (only the pre-existing manifest
+      warning that `tests/e2e_headless.rs` is in two targets); `cargo fmt --check` and `cargo build`
+      exit 0.
+    - Delivered: `ERROR_BANNER_KEY` (`crates/paseo-ui/src/ui/shell.rs:109`) and
+      `ERROR_BANNER_TEXT_KEY` (`:111`) with the private `error_banner` builder (`:885-901`), which
+      returns `None` without an error and otherwise draws one danger-filled row (`k.c.danger.bg`)
+      and the message in `k.c.danger.fg` with `.max_lines(3)`; `main_pane` appends it between the
+      title/facts header and the panel body (`:848-850`), so no panel, scene or terminal split loses
+      it. `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/app.rs`, `sidebar.rs` and
+      `ui/mod.rs` are untouched: the banner reads the existing field, and the key constants live in
+      `ui::shell`, so no module line changed.
+    - Preserve: `a_shell_without_an_error_renders_no_banner` asserts every entry of `ui::app::SCENES`
+      seeds no error and mounts neither the banner nor its text, so the scene instances are the ones
+      the previous units pinned; `demo_scene_renders_projects_workspaces_agents_and_connection`,
+      `offline_and_empty_scenes_render_their_connection_state`, the T5/T6 control tests and the
+      reconnect tests pass unchanged. The banner row is the only element the change adds, and it is
+      absent whenever `last_error` is `None`.
+    - No probe: no deterministic scene seeds `last_error` (`crates/paseo-ui/src/state/fixtures.rs`
+      sets none) and `setup` returns before it resolves an endpoint when the process is headless
+      (`crates/paseo-ui/src/ui/app.rs:372-374`), so `--snap` cannot produce an error; `--scene chat`
+      is not a scene either (`SCENES` lists demo, streaming, offline, empty, terminal, files, diff
+      and git). The banner is covered by the headless runtime tests above only, and no probe was
+      faked.
+    - S3 marker: closed as far as the outage goes and recorded in S9 item 1 -- the sidebar pill
+      already says "Connecting"/"Offline" on every panel while the socket is down, and the short
+      window between `Connected` and the answers landing stays a deviation because the "answer
+      pending" flags are private to modules outside this unit's edit surfaces.
+    - T8 should know: `Runtime::invalidate()` is how a directly mutated `rt.state` reaches the tree,
+      and the banner needs no new scene to be exercised headlessly.

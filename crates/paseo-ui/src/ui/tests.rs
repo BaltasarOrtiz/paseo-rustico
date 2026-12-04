@@ -2,12 +2,12 @@
 
 use rune::{App, Env, Runtime};
 
-use super::app::SCENE_CWD;
+use super::app::{SCENE_CWD, SCENES as SHELL_SCENES};
 use super::composer::COMPOSER_COLUMN_KEY;
 use super::composer::{SEND_KEY, STOP_KEY};
 use super::diff::{CLOSE_KEY, IGNORE_WHITESPACE_KEY, MERGE_BASE_KEY, preset_key};
 use super::explorer::REFRESH_KEY;
-use super::shell::{Panel, ShellState, app_spec, view};
+use super::shell::{ERROR_BANNER_KEY, ERROR_BANNER_TEXT_KEY, Panel, ShellState, app_spec, view};
 use super::theme;
 use super::timeline::{
     LOAD_OLDER_KEY, PERMISSION_BANNER_KEY, TIMELINE_COLUMN_KEY, TIMELINE_HEAD_KEY, TIMELINE_KEY,
@@ -1592,4 +1592,131 @@ fn a_reconnect_resubscribes_the_selected_compare() {
         (head_rev(), DiffEndpoint::Index, false, false),
         "the reconnect subscribes the comparison the user selected, not HEAD..worktree: {commands:?}"
     );
+}
+
+/// The daemon failure the banner repeats.
+const BANNER_ERROR: &str = "read_directory failed: permission denied (os error 13)";
+/// A second, different daemon failure.
+const OTHER_BANNER_ERROR: &str = "checkout_status failed: not a git repository";
+
+#[test]
+fn a_daemon_error_is_shown_verbatim_in_the_shell() {
+    let mut rt = runtime(build_demo_scene());
+    assert!(
+        rt.find(ERROR_BANNER_KEY).is_none(),
+        "a shell with no error draws no banner"
+    );
+
+    deliver(
+        &mut rt.state,
+        DaemonEvent::RpcError {
+            request_id: String::from("req-1"),
+            error: BANNER_ERROR.to_string(),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.app.last_error.as_deref(), Some(BANNER_ERROR));
+    assert!(
+        rt.find(ERROR_BANNER_KEY).is_some(),
+        "the failed request raises the banner"
+    );
+    assert_eq!(
+        text_of(&rt, ERROR_BANNER_TEXT_KEY).as_deref(),
+        Some(BANNER_ERROR),
+        "the banner repeats the message exactly and adds no label of its own"
+    );
+}
+
+#[test]
+fn the_error_banner_stays_visible_on_every_panel_and_scene() {
+    for panel in [Panel::Timeline, Panel::Files, Panel::Diff, Panel::Git] {
+        let mut shell = ShellState::new(build_demo_scene());
+        shell.show_panel(panel);
+        shell.app.last_error = Some(BANNER_ERROR.to_string());
+        let rt = runtime_with(shell);
+        assert!(
+            rt.find(ERROR_BANNER_KEY).is_some(),
+            "the banner shows on the {panel:?} panel"
+        );
+        assert_eq!(
+            text_of(&rt, ERROR_BANNER_TEXT_KEY).as_deref(),
+            Some(BANNER_ERROR),
+            "the banner keeps the message on the {panel:?} panel"
+        );
+    }
+
+    for (name, scene) in SHELL_SCENES {
+        let mut shell = ShellState::new(AppState::new());
+        scene(&mut shell);
+        shell.app.last_error = Some(BANNER_ERROR.to_string());
+        let rt = runtime_with(shell);
+        assert!(
+            rt.find(ERROR_BANNER_KEY).is_some(),
+            "the banner shows in the {name} scene"
+        );
+    }
+}
+
+#[test]
+fn the_error_banner_disappears_when_the_connection_returns() {
+    let mut shell = ShellState::new(build_demo_scene());
+    shell.app.last_error = Some(BANNER_ERROR.to_string());
+    let mut rt = runtime_with(shell);
+    assert!(
+        rt.find(ERROR_BANNER_KEY).is_some(),
+        "the seeded error raises the banner"
+    );
+
+    deliver(
+        &mut rt.state,
+        DaemonEvent::Connected(Box::new(ServerInfo::base("srv-1"))),
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.app.last_error, None, "the live socket clears it");
+    assert!(
+        rt.find(ERROR_BANNER_KEY).is_none(),
+        "the banner goes away with the error it shows"
+    );
+
+    deliver(
+        &mut rt.state,
+        DaemonEvent::RpcError {
+            request_id: String::from("req-2"),
+            error: OTHER_BANNER_ERROR.to_string(),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+
+    assert_eq!(
+        text_of(&rt, ERROR_BANNER_TEXT_KEY).as_deref(),
+        Some(OTHER_BANNER_ERROR),
+        "the next failure replaces the dismissed one verbatim"
+    );
+}
+
+#[test]
+fn a_shell_without_an_error_renders_no_banner() {
+    for (name, scene) in SHELL_SCENES {
+        let mut shell = ShellState::new(AppState::new());
+        scene(&mut shell);
+        assert_eq!(
+            shell.app.last_error, None,
+            "the {name} scene seeds no daemon error"
+        );
+        let rt = runtime_with(shell);
+        assert!(
+            rt.find(ERROR_BANNER_KEY).is_none(),
+            "the {name} scene draws no banner and keeps its layout"
+        );
+        assert_eq!(
+            text_of(&rt, ERROR_BANNER_TEXT_KEY),
+            None,
+            "the {name} scene draws no banner text"
+        );
+    }
 }

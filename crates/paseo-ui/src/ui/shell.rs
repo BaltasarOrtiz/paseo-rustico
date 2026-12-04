@@ -105,6 +105,11 @@ pub struct ShellState {
 /// Delay before a measured terminal size reaches the daemon.
 pub const RESIZE_DEBOUNCE_SECONDS: f64 = 0.1;
 
+/// Key of the shell banner that shows `AppState::last_error`.
+pub const ERROR_BANNER_KEY: &str = "paseo_error_banner";
+/// Key of the message the banner repeats verbatim.
+pub const ERROR_BANNER_TEXT_KEY: &str = "paseo_error_banner_text";
+
 impl ShellState {
     /// Wraps a domain state in a fresh shell.
     pub fn new(app: AppState) -> Self {
@@ -821,30 +826,29 @@ fn main_pane(state: &ShellState, k: &Kit, dark: bool) -> El {
         Panel::Diff => diff_pane(state, k, dark),
         Panel::Git => git_pane(state, k, dark),
     };
-    let conversation = col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .px(16.0)
-                .pt(12.0)
-                .child(
-                    text(state.active_title())
-                        .key(MAIN_TITLE_KEY)
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(state.facts_line())
-                        .key(MAIN_FACTS_KEY)
-                        .font(theme::mono(k))
-                        .color(k.c.text_muted),
-                ),
-        )
-        .child(body);
+    let mut conversation = col().w_full().h_full().min_h(0.0).child(
+        col()
+            .w_full()
+            .gap(2.0)
+            .px(16.0)
+            .pt(12.0)
+            .child(
+                text(state.active_title())
+                    .key(MAIN_TITLE_KEY)
+                    .font(k.ty.body_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(state.facts_line())
+                    .key(MAIN_FACTS_KEY)
+                    .font(theme::mono(k))
+                    .color(k.c.text_muted),
+            ),
+    );
+    if let Some(banner) = error_banner(state, k) {
+        conversation = conversation.child(banner);
+    }
+    let conversation = conversation.child(body);
     let panes = if state.terminal_open && state.panel == Panel::Timeline {
         SplitPane::vertical(
             state.terminal_ratio,
@@ -871,6 +875,34 @@ fn main_pane(state: &ShellState, k: &Kit, dark: bool) -> El {
                 .child(panes),
         )
         .child(col().w_full().px(16.0).pb(12.0).child(composer(state, k)))
+}
+
+/// Banner row for the last daemon error, or nothing while the shell has none.
+///
+/// The message is repeated exactly as discovery or the daemon produced it: the banner adds no
+/// label and never rewords it. Without an error it mounts no element at all, so the shell keeps
+/// the layout it had before this control existed, on every panel and in every scene.
+fn error_banner(state: &ShellState, k: &Kit) -> Option<El> {
+    let message = state.app.last_error.as_deref()?;
+    Some(
+        col().w_full().px(16.0).pt(8.0).child(
+            row()
+                .key(ERROR_BANNER_KEY)
+                .w_full()
+                .gap(6.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.danger.bg)
+                .child(
+                    text(message)
+                        .key(ERROR_BANNER_TEXT_KEY)
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .max_lines(3),
+                ),
+        ),
+    )
 }
 
 /// App specification wiring the bundled fonts, the live bridge and the CLI scenes.

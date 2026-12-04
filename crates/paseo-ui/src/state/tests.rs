@@ -1719,3 +1719,29 @@ fn every_new_daemon_session_bumps_the_socket_epoch() {
         "a reconnect is a new session"
     );
 }
+
+#[test]
+fn a_daemon_error_outlives_the_socket_and_clears_when_the_connection_returns() {
+    let mut state = AppState::new();
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-1"))));
+    state.apply_event(DaemonEvent::RpcError {
+        request_id: "req-1".to_string(),
+        error: "read_directory failed".to_string(),
+    });
+    assert_eq!(state.last_error.as_deref(), Some("read_directory failed"));
+
+    state.apply_event(DaemonEvent::Disconnected {
+        reason: "eof".to_string(),
+    });
+    assert_eq!(
+        state.last_error.as_deref(),
+        Some("read_directory failed"),
+        "losing the socket keeps the last failure on screen"
+    );
+
+    state.apply_event(DaemonEvent::Connected(Box::new(ServerInfo::base("srv-2"))));
+    assert_eq!(
+        state.last_error, None,
+        "the returning connection clears the failure"
+    );
+}

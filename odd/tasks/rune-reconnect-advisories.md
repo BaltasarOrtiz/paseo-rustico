@@ -1,0 +1,188 @@
+# Rune reconnect and the deferred advisories
+
+Objective: make the three shipped Rune panes (`crates/paseo-ui`: files/diff/git and the terminal) truthful across a daemon reconnect and close the recorded deferred advisories, with no new wire family and no new dependency.
+Branch: rust-rewrite. Delivery: one conventional commit per work unit, local only; no push, PR or merge without explicit word.
+Test runner: at the repository root `cargo fmt --check` and `cargo test --workspace --no-fail-fast`; for the UI crate, inside `crates/paseo-ui`, `cargo fmt --check`, `cargo test --no-fail-fast`, `cargo clippy --all-targets`, `cargo build`. `crates/paseo-ui` is excluded from the root workspace (`Cargo.toml:10-12`), so `cargo test -p paseo-ui` does not resolve (observed: exit 101, ``error: package ID specification `paseo-ui` did not match any packages``, Log L2). PATH must include `$HOME/.cargo/bin`.
+
+## Specs
+
+S1. Scope, quoted verbatim.
+
+    User request 1 (verbatim): "Necesito que me digas todo lo ultimo que se hizo en este proyecto, y que es lo siguiente pendiente, podes utilizar subagentes para delegar tareas como corresponda y analizar de forma completa lo proximo a implementar."
+
+    User request 2 (verbatim): "Dale recorda hacer uso de la skill de feature-ledger a traves de aperture por las dudas, pero si continua con lo que decis."
+
+    Assistant proposal the user approved (quoted as context, verbatim): "Reconexión y resuscripción más los advisories diferidos... Es una fase chica o mediana (unas 6 a 8 unidades), sin protocolo ni dependencias nuevas y con bajo riesgo."
+
+    The advisories this phase closes, quoted verbatim with their source:
+
+    - `odd/tasks/rune-files-diff-git.md:165-166` (S10 #10): "The comparison is fixed to `HEAD`..worktree with `mergeBase: false` and `ignoreWhitespace: false`; no control changes it in this phase."
+    - `odd/tasks/rune-files-diff-git.md:167-168` (S10 #11): "The explorer has no refresh affordance and the diff pane has no close, so their refresh/generation and unsubscribe paths run only in tests (`ExplorerState::refresh`, `DiffState::close`)."
+    - `odd/tasks/rune-files-diff-git.md:170-171` (S10 #13): "After a reconnect the pane subscriptions are not re-established and the panes keep their data, the same class as the terminal phase's deferred gap 10."
+    - `odd/tasks/rune-terminal-widget.md:176-177` (S11 #10): "After a reconnect the socket's attachments are dropped and the pane keeps the parsed screen; nothing re-attaches automatically, so the user must close and reopen the pane."
+    - `odd/tasks/rune-terminal-widget.md:180-181` (S11 #12): "The 8 MiB pending cap drops bytes from the front, which can cut a UTF-8 character or an escape sequence; the parser recovers but the dropped bytes are gone."
+    - `odd/tasks/rune-ui-vertical-slice.md:73` (S11 #10): "Deferred after review: `AppState::last_error` (discovery/TLS and unmatched RPC failures) has no banner in the shell yet."
+
+S2. Reconnect contract, with evidence.
+
+    - The daemon builds a fresh `SocketState` for every socket (`crates/paseo-daemon/src/ws.rs:118-210`, allocated at `:189-209`); that state owns the timelines, event subscriptions, terminal directories, terminal streams, checkout diffs, file subscriptions and modern diff subscriptions (`crates/paseo-daemon/src/ws.rs:1073-1117`), and all of it dies with the socket. `file.subscribe`, `diff.subscribe`, the terminal directory and the terminal stream subscriptions must therefore be re-established by the client after a reconnect; nothing on the daemon side restores them.
+    - PTYs are process-wide (`crates/paseo-daemon/src/state.rs:231,336`), so a terminal session survives the socket drop; its frames replay only after a new subscribe (`crates/paseo-daemon/src/ws.rs:796` `terminal_resync`, `:688` `restore_frames`).
+    - Client loop: `Connecting` then `Connected` on the same task, then `drive_session` (`crates/paseo-ui/src/data/client.rs:696,711,714`); `Disconnected` on drop (`:727-729`); backoff from `ReconnectPolicy` 1 s growing to a 15 s cap (`:44-48`, `:109-114`, `:735-738`).
+    - `send_bootstrap` (`crates/paseo-ui/src/data/client.rs:936-970`) re-sends `session.events` subscription, `fetch_workspaces`, `fetch_agents` and the retained timeline subscription (`desired_timeline_agents`, `:491`, `:965-972`). `SessionState::begin_session` (`:634-639`) clears terminal slots, terminal requests and diff frames.
+    - Offline commands are dropped, not queued: `handle_offline_command` (`crates/paseo-ui/src/data/client.rs:506-583`) records only `SetTimelineSubscription`; explorer, file, diff, checkout, `FetchTimeline`, attach and resize fall into a no-op arm (`:568-582`).
+    - UI side: `apply_connection_loss` (`crates/paseo-ui/src/state.rs:311-315`) stores the status and calls `terminal.drop_attachments()` only. The `Connected` branch (`:333-341`) clears `last_error` (`:339`) and returns `commands_on_reconnect` (`:691-708`), which emits only `SetTimelineSubscription` plus `FetchTimeline`.
+
+S3. Reconnect behavior rules.
+
+    - On connection loss every pane's subscription handle is invalidated as stale: `files.subscription_id` and `request_id` (`crates/paseo-ui/src/files/state.rs:69-70`), `diff.subscription_id`/`slot`/`revision`/`assembler` (`crates/paseo-ui/src/diff/state.rs:42-45`), `explorer.pending` (`crates/paseo-ui/src/explorer/state.rs:59`) and the terminal slot (`crates/paseo-ui/src/terminal/state.rs:41`).
+    - On `Connected` each active pane re-issues exactly one request: the explorer listings of every expanded directory and the open file through `ReadDirectory`/`ReadFile` plus `SubscribeFile`, the active comparison through `SubscribeDiff`, the checkout status and PR checks, `SubscribeTerminals` and the re-attach of the active terminal.
+    - Data stays visible but is marked as reconnecting until fresh answers land; a pane never shows an empty surface for data it already had.
+    - A stale answer from a previous socket is never merged: the guards are the explorer generation (`crates/paseo-ui/src/explorer/state.rs:61`, `apply` `:129-141`) and the file subscription/request ids (`crates/paseo-ui/src/files/state.rs:104-111,157-161`), extended to the diff and git handles for this phase.
+    - No duplicate request per reconnect. The shell markers that must be reset are `subscribed_explorer` (`crates/paseo-ui/src/ui/shell.rs:76,411`), `subscribed_git` (`:78,422`), `subscribed_diff` (`:80,438`) and `subscribed_terminals` (`:88,480`); `sync_panes` returns early while the connection is not online (`:400`) and never resets them today.
+    - The known duplicate `SetTimelineSubscription` + `FetchTimeline` pair on first connect (`odd/tasks/rune-ui-vertical-slice.md:75-76`, S11 #12) is out of scope unless this phase's code touches it.
+
+S4. Terminal rules.
+
+    - After `Connected` the pane re-subscribes the terminal directory and re-attaches the active session exactly once. Today `sync_terminals` (`crates/paseo-ui/src/ui/shell.rs:474-490`) and `sync_terminal_view` (`:509-545`) only attach when `terminal.active.is_none()` (`:518-527`), while `drop_attachments` (`crates/paseo-ui/src/terminal/state.rs:376-382`) keeps both `active` and the parsed screen, which is the deferred gap itself.
+    - Re-attach resumes from the daemon's replay; the replayed frames replace the screen instead of being appended to it (`replaying`, `crates/paseo-ui/src/terminal/state.rs:45`).
+    - The 8 MiB pending cap trims at a UTF-8 character boundary and never inside an escape sequence; the exact trim rule is the design of the unit that implements it (assumption: a boundary-aware trim needs the parser's own state, which is not yet exposed).
+    - Assumption, unverified: the terminal viewport's ownership is silently replaced by the next claimant (`crates/paseo-ui/src/terminal/session.rs:49-50`, `resize_claim` `:249-253`), so a re-attach needs a fresh resize claim rather than a replayed one.
+
+S5. Affordances.
+
+    - Explorer refresh control: bumps the generation and re-requests the root plus every expanded directory through the existing `ExplorerState::refresh` (`crates/paseo-ui/src/explorer/state.rs:74,113`).
+    - Diff close control: releases the stream through the existing `DiffState::close` path, which today runs only in tests.
+    - Diff compare controls: base and head through the existing `DiffEndpoint` (`rev`/`index`/`worktree`/`empty`), with `mergeBase` and `ignoreWhitespace` toggles; exactly one subscription per distinct compare and the previous one released (`crates/paseo-ui/src/diff/state.rs:42-44`, `apply_revision` `:106-111`).
+    - Error banner in the shell for `AppState::last_error`, cleared when the connection returns. The field is `crates/paseo-ui/src/state.rs:273`, set at `:422` (RPC error) and `:905`, and from `crates/paseo-ui/src/ui/app.rs:379,388`; it is cleared only at `:339` today and has no banner.
+    - Strings: reuse the existing upstream strings where one exists; every new string this phase introduces is listed in the deviation register (S9) with its reason.
+
+S6. Out of scope: git writes and worktrees; agent actions; command palette and settings; terminal selection/copy/kill/rename UI; key modifier encoding (`odd/tasks/rune-terminal-widget.md` S11 #9, #11, #13); the toolbar overlap advisory (`odd/tasks/rune-files-diff-git.md:169`, S10 #12); any new wire family or dependency; the five Windows-only `paseo-daemon` baseline failures (Log L2); P7 and TLS.
+
+S7. Architecture and build rules.
+
+    - `crates/paseo-ui` only, plus its tests; the daemon, the protocol crates and `rune-kit` are not edited in this phase.
+    - No new dependency: the production set stays `futures-util`, `paseo-proto`, `paseo-store`, `rune`, `rune-kit`, `rune-theme-opencode`, `serde`, `serde_json`, `thiserror`, `tokio`, `tokio-tungstenite`, `tracing`, `tracing-subscriber`, `uuid`, `vt100` (`crates/paseo-ui/Cargo.toml`).
+    - `unsafe_code = "forbid"` and `clippy::pedantic` stay clean with the existing `too_many_lines = 100` (`crates/paseo-ui/Cargo.toml:31,35`).
+    - `docs/coding-standards.md:11` ("No "while I'm at it" cleanups - make the change you came for") and `:54` ("Every fallible user action owns explicit pending, success, and failure UI") apply; the file's language-specific rules target the TypeScript host, so the Rust conventions come from the sibling ledgers' S8.
+    - Every new pane state keeps the existing shape (`<domain>::state` owns the data, `ui::shell` only composes and issues commands).
+
+S8. Tests (RED-first).
+
+    - Every unit starts with failing tests at the lowest level that observes the rule: pane state unit tests for invalidation, generation and subscription-id guards, the terminal trim rule and the banner state.
+    - One end-to-end test stops and restarts the in-process daemon on the same address and asserts that every pane re-subscribes and recovers, reusing the `tests/e2e_panes.rs` harness (`crates/paseo-ui/tests/e2e_panes.rs:59-107`, `pump_until` `:140-166`) and the restart pattern of `reconnects_cleanly_after_daemon_restart` (`crates/paseo-ui/tests/daemon_client.rs:438-480`), which today asserts only `Connected`/`Disconnected`.
+    - Assertions go through the public interface: state transitions and emitted `ClientCommand`s, never private fields.
+    - Shared code (`ui::shell`'s `sync_*`) gets a differential pin of the old behavior: one script runs the previous code and the new code on the same input and compares stdout, stderr and exit code, with no committed test that reads git history.
+
+S9. Deliberate divergences, filled with evidence as each unit lands (never silently):
+     1. <none yet>
+
+S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
+
+## Tasks
+
+T1. Pane state invalidation on connection loss and generation guards. S2, S3, S8. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/files/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/terminal/state.rs`, their `state/tests.rs` modules.
+
+T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`, `crates/paseo-ui/src/ui/app.rs`.
+
+T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/session.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
+
+T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
+
+T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/explorer.rs`, `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/explorer/state.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
+
+T6. Diff compare controls: base and head, `mergeBase` and `ignoreWhitespace`, one subscription per compare. S5. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/ui/diff.rs`, `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/diff/state.rs`, `crates/paseo-ui/src/diff/state/tests.rs`.
+
+T7. Shell banner for `AppState::last_error`, cleared on `Connected`. S5. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/app.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/ui/shell/tests.rs`.
+
+T8. Reconnect end-to-end proof against a restarted live daemon, then closure. S1, S6, S7, S8, S9, S10. Route: delegated (gentle-ai-worker). Status: pending.
+    Files: `crates/paseo-ui/tests/e2e_panes.rs`, `odd/tasks/rune-reconnect-advisories.md`.
+
+## Log
+
+L1 (user request, verbatim; indented so the linter does not read its lines as log entries):
+
+    Message 1: "Necesito que me digas todo lo ultimo que se hizo en este proyecto, y que es lo siguiente
+    pendiente, podes utilizar subagentes para delegar tareas como corresponda y analizar de forma
+    completa lo proximo a implementar."
+
+    Message 2: "Dale recorda hacer uso de la skill de feature-ledger a traves de aperture por las dudas,
+    pero si continua con lo que decis."
+
+    The assistant proposal the user approved, quoted as context: "Reconexión y resuscripción más los
+    advisories diferidos... Es una fase chica o mediana (unas 6 a 8 unidades), sin protocolo ni
+    dependencias nuevas y con bajo riesgo."
+
+    Both messages are reproduced verbatim in S1 as well.
+
+L2 (baseline, observed 2026-12-04 on Linux; rustc 1.100.1 and cargo 1.100.1 via rustup): the working
+    tree was dirty only with CRLF-only churn on 242 files (`git diff --ignore-cr-at-eol` was empty
+    beforehand) and was clean after `git checkout -- .`; HEAD `40ef200e7` on `rust-rewrite`.
+    Root workspace: `cargo fmt --check` exit 0; `cargo test --workspace --no-fail-fast` 1191 passed,
+    5 failed. The five failures are all in `paseo-daemon`, Windows-specific and out of scope:
+    `git::tests::a_write_argv_refuses_every_other_shape`,
+    `git::tests::an_untracked_list_skips_an_empty_or_escaping_path` (expects no `H:/abs.txt`),
+    `terminal::manager::tests::normalization_resolves_dots_without_touching_the_root` (`H:/proj` vs
+    `H:\\proj`), `terminal::manager::tests::a_batch_script_runs_with_a_spaced_path_and_metacharacter_arguments`,
+    `tests/terminals.rs` `capture_serves_the_requested_lines_and_counts_every_one`.
+    `crates/paseo-ui`, run from inside the crate: `cargo test --no-fail-fast` exit 0 with 247 passed and
+    0 failed (237 unit, 7 loopback, 1 e2e headless, 1 e2e panes, 1 e2e terminal); `cargo clippy
+    --all-targets` exit 0 with 0 warnings; `cargo build` exit 0; `cargo fmt --check` exit 0.
+    The three root `-p paseo-ui` forms fail by construction, each exit 101 with
+    ``error: package ID specification `paseo-ui` did not match any packages`` and
+    ``help: a package with a similar name exists: `paseo-cli` ``, because `paseo-ui` is excluded from the
+    root workspace (`Cargo.toml:10-12`): observed for `cargo test -p paseo-ui --no-fail-fast`,
+    `cargo clippy -p paseo-ui --all-targets` and `cargo build -p paseo-ui`. The crate-local commands
+    above are the observed green ones and the header's runner names them.
+
+L3 (exploration, read-only; facts carry `path:line`):
+    - Client loop: `Connecting` → `Connected` at `crates/paseo-ui/src/data/client.rs:696,711`, then
+      `drive_session` at `:714`; `Disconnected` at `:727-729`; backoff `:735-738`; `ReconnectPolicy`
+      1 s → 15 s cap at `:44-48,109-114`. `send_bootstrap` `:936-970` resends `session.events`,
+      `fetch_workspaces`, `fetch_agents` and the retained timeline subscription
+      (`desired_timeline_agents` `:491,965-972`). `SessionState::begin_session` `:634-639` clears
+      terminal slots, terminal requests and diff frames. `handle_offline_command` `:506-583` records
+      only `SetTimelineSubscription`; explorer/file/diff/checkout/`FetchTimeline`/attach/resize are a
+      no-op arm `:568-582`.
+    - UI side: `apply_connection_loss` `crates/paseo-ui/src/state.rs:311-315` sets the status and calls
+      `terminal.drop_attachments()` only; the `Connected` branch `:333-341` clears `last_error` at `:339`
+      and returns `commands_on_reconnect` `:691-708`, which emits only `SetTimelineSubscription` +
+      `FetchTimeline`.
+    - Blocking markers: `sync_panes` `crates/paseo-ui/src/ui/shell.rs:396-455` returns early when the
+      connection is not online (`:400`) and never resets `subscribed_explorer` (`:76,411`),
+      `subscribed_git` (`:78,422`) or `subscribed_diff` (`:80,438`); `sync_terminals` `:474-490` against
+      `subscribed_terminals` (`:88,480`); `sync_terminal_view` `:509-545` re-attaches only while
+      `terminal.active.is_none()` (`:518-527`), while `drop_attachments`
+      `crates/paseo-ui/src/terminal/state.rs:376-382` keeps `active` and the screen. `ui/app.rs` `poll`
+      `:395-420` drives the `sync_*` calls.
+    - Pane state: explorer `pending` `crates/paseo-ui/src/explorer/state.rs:59`, `generation` `:61`,
+      `apply` `:129-141` drops other generations, `open_scope` `:74` and `refresh` `:113` bump it,
+      untouched on disconnect. Files `subscription_id` `crates/paseo-ui/src/files/state.rs:69` is never
+      cleared on disconnect; staleness by `subscription_id` `:157-161` and `request_id` `:104-111`.
+      Diff `subscription_id`/`slot`/`revision` `crates/paseo-ui/src/diff/state.rs:42-44`,
+      `apply_revision` `:106-111`, `DiffState::close` exists but is test-only. Git filters by cwd
+      `crates/paseo-ui/src/git/state.rs:58,70`. Terminal `slot` `crates/paseo-ui/src/terminal/state.rs:41`,
+      `replaying` `:45`, `drop_attachments` `:376-382`.
+    - `last_error` producers: field `crates/paseo-ui/src/state.rs:273`, set at `:422` and `:905`, and
+      from `crates/paseo-ui/src/ui/app.rs:379,388`; cleared only at `:339`; no banner anywhere in the
+      shell.
+    - Tests: `crates/paseo-ui/tests/daemon_client.rs:438-480` `reconnects_cleanly_after_daemon_restart`
+      restarts an in-process `DaemonHarness` on the same address and asserts only `Connected`/`Disconnected`;
+      e2e harnesses `crates/paseo-ui/tests/e2e_panes.rs:59-107` (`pump_until` `:140-166`),
+      `tests/e2e_headless.rs:192-348`, `tests/e2e_terminal.rs:76-135`. No test asserts pane
+      re-subscription after a reconnect.
+    - Daemon: a fresh `SocketState` per socket (`crates/paseo-daemon/src/ws.rs:118-210`, allocated
+      `:189-209`) owns timelines, event subscriptions, terminal directories, terminal streams, checkout
+      diffs, files and modern diffs (`:1073-1117`), all dropped with the socket, so file, diff and
+      terminal subscriptions must be re-established; PTYs are process-wide
+      (`crates/paseo-daemon/src/state.rs:231,336`), so PTY sessions survive a socket drop and replay only
+      after a new subscribe (`terminal_resync` `ws.rs:796`, `restore_frames` `:688`).
+    - Assumption, unverified: terminal viewport ownership is silently replaced by the next claimant
+      (`crates/paseo-ui/src/terminal/session.rs:49-50`, `resize_claim` `:249-253`). Unverified: whether
+      the daemon prunes its diff and file caches when a socket closes.

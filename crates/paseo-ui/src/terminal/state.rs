@@ -15,6 +15,15 @@ pub const DEFAULT_FLUSH_BUDGET: usize = 256 * 1024;
 /// Most output held for one terminal while the pane is busy, before the oldest bytes are dropped.
 pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bytes examined on either side of a trim when it looks for an escape-sequence boundary.
+///
+/// Bounds the extra work a trim may do: a sequence whose start or terminator lies further away
+/// than this is left to the parser, which recovers from the partial bytes.
+const ESCAPE_SCAN_WINDOW: usize = 4 * 1024;
+
+/// The `ESC` byte that opens every escape sequence and aborts every control string.
+const ESC: u8 = 0x1B;
+
 /// Largest replay geometry the pane will adopt, so malformed metadata cannot allocate the world.
 pub const MAX_REPLAY_ROWS: u16 = 1000;
 /// Largest replay width the pane will adopt.
@@ -152,10 +161,7 @@ impl TerminalState {
             return;
         }
         session.pending.extend_from_slice(bytes);
-        if session.pending.len() > MAX_PENDING_BYTES {
-            let excess = session.pending.len() - MAX_PENDING_BYTES;
-            session.pending.drain(..excess);
-        }
+        trim_pending(&mut session.pending);
     }
 
     fn on_replay(&mut self, terminal_id: &str, step: ReplayStep) {
@@ -603,6 +609,123 @@ const fn wire_size(size: Size) -> TerminalSize {
         rows: size.rows,
         cols: size.cols,
     }
+}
+
+/// Drops the oldest queued bytes until the buffer fits [`MAX_PENDING_BYTES`].
+///
+/// The cap and the drop-from-the-front policy are unchanged; only the front itself moves. A front
+/// that lands inside a UTF-8 character or inside an escape sequence would hand the parser a
+/// fragment it can never reconstruct, so it advances to the next safe point instead.
+fn trim_pending(pending: &mut Vec<u8>) {
+    if pending.len() <= MAX_PENDING_BYTES {
+        return;
+    }
+    let front = safe_front(pending, pending.len() - MAX_PENDING_BYTES);
+    pending.drain(..front);
+}
+
+/// First byte a trimmed buffer may keep, at or after `cut`.
+///
+/// The rule has two steps and never looks further than [`ESCAPE_SCAN_WINDOW`] in either
+/// direction:
+///
+/// 1. Step past UTF-8 continuation bytes, so the front is never a lone `0b10xxxxxx` fragment.
+/// 2. If the last `ESC` within the window behind that front still opens a sequence at it, skip
+///    forward to the byte after that sequence's terminator, so no front is the tail of a `CSI`,
+///    `OSC`, `DCS` or similar.
+///
+/// When neither step finds a safe point inside the window the caller keeps the UTF-8 boundary
+/// alone; the parser recovers from the partial bytes as it does today.
+fn safe_front(bytes: &[u8], cut: usize) -> usize {
+    let front = skip_continuation(bytes, cut);
+    let behind = front.saturating_sub(ESCAPE_SCAN_WINDOW);
+    let Some(escape) = bytes[behind..front].iter().rposition(|byte| *byte == ESC) else {
+        return front;
+    };
+    let (state, _) = scan_control(&bytes[behind + escape..front], Scan::Ground);
+    if state == Scan::Ground {
+        return front;
+    }
+    let ahead = (front + ESCAPE_SCAN_WINDOW).min(bytes.len());
+    let (_, restart) = scan_control(&bytes[front..ahead], state);
+    restart.map_or(front, |offset| skip_continuation(bytes, front + offset))
+}
+
+/// First index at or after `start` that is not a UTF-8 continuation byte.
+fn skip_continuation(bytes: &[u8], start: usize) -> usize {
+    let mut index = start;
+    while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+        index += 1;
+    }
+    index
+}
+
+/// How terminal control syntax reads at one point of the queued output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    /// Ordinary text: no escape sequence is open.
+    Ground,
+    /// An `ESC` was read and its sequence is still open.
+    Escape,
+    /// A control sequence (`CSI`) is collecting parameters and intermediates.
+    Control,
+    /// An `OSC` string is collecting its payload.
+    Osc,
+    /// A `DCS`, `SOS`, `PM` or `APC` string is collecting its payload.
+    String,
+}
+
+/// Reads `bytes` as terminal control syntax and reports the state it ends in.
+///
+/// It also reports the first index at which a sequence that was already open closes, which is the
+/// restart the trim looks for; that index is only tracked when the scan starts out of ground.
+fn scan_control(bytes: &[u8], mut state: Scan) -> (Scan, Option<usize>) {
+    let closing = state != Scan::Ground;
+    let mut restart = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            Scan::Ground => {
+                if byte == ESC {
+                    state = Scan::Escape;
+                }
+            }
+            Scan::Escape => {
+                state = match byte {
+                    ESC | 0x20..=0x2F => Scan::Escape,
+                    b'[' => Scan::Control,
+                    b']' => Scan::Osc,
+                    b'P' | b'X' | b'^' | b'_' => Scan::String,
+                    _ => Scan::Ground,
+                };
+            }
+            Scan::Control => {
+                state = match byte {
+                    ESC => Scan::Escape,
+                    0x40..=0x7E => Scan::Ground,
+                    _ => Scan::Control,
+                };
+            }
+            Scan::Osc | Scan::String => {
+                let bell = state == Scan::Osc && byte == 0x07;
+                let terminator = byte == ESC && bytes.get(index + 1) == Some(&b'\\');
+                if bell || terminator {
+                    if terminator {
+                        index += 1;
+                    }
+                    state = Scan::Ground;
+                } else if byte == ESC {
+                    state = Scan::Escape;
+                }
+            }
+        }
+        index += 1;
+        if closing && restart.is_none() && state == Scan::Ground {
+            restart = Some(index);
+        }
+    }
+    (state, restart)
 }
 
 fn sort_terminals(terminals: &mut [TerminalInfo]) {

@@ -1,6 +1,6 @@
 //! Terminal state tests: directory, attach flow, output batching, replay and lifecycle.
 
-use super::{DEFAULT_FLUSH_BUDGET, TerminalState, scope_key};
+use super::{DEFAULT_FLUSH_BUDGET, MAX_PENDING_BYTES, TerminalState, scope_key};
 use crate::data::client::ClientCommand;
 use crate::data::terminal::{ReplayStep, TerminalEvent};
 use crate::terminal::Size;
@@ -38,6 +38,17 @@ fn attach(state: &mut TerminalState, id: &str, size: Size) {
 fn text(state: &TerminalState, id: &str) -> String {
     let session = state.session(id).expect("session exists");
     session.screen.row_text(0)
+}
+
+fn output(state: &mut TerminalState, id: &str, bytes: &[u8]) {
+    state.apply(TerminalEvent::Output {
+        terminal_id: id.to_string(),
+        bytes: bytes.to_vec(),
+    });
+}
+
+fn pending<'a>(state: &'a TerminalState, id: &str) -> &'a [u8] {
+    &state.session(id).expect("session exists").pending
 }
 
 #[test]
@@ -540,6 +551,93 @@ fn a_reattach_leaves_an_exited_terminal_alone() {
     let session = state.session("t1").expect("session kept for its exit");
     assert!(session.exited);
     assert_eq!(session.error.as_deref(), Some("shell exited"));
+}
+
+#[test]
+fn a_cap_trim_keeps_the_front_on_a_character_boundary() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", "x\u{20ac}".as_bytes());
+    output(&mut state, "t1", &vec![b'a'; MAX_PENDING_BYTES - 1]);
+    // Three bytes over the cap, so the cap drops three bytes: the first two bytes of the euro
+    // sign are gone and a front left there would be a lone continuation byte.
+    let kept = pending(&state, "t1");
+    assert_eq!(
+        &kept[..1],
+        b"a",
+        "the front starts on a whole character, not on a continuation byte"
+    );
+    assert_eq!(kept.len(), MAX_PENDING_BYTES - 1);
+}
+
+#[test]
+fn a_cap_trim_skips_the_rest_of_a_control_sequence() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", b"\x1b[38;5;196m");
+    output(&mut state, "t1", &vec![b'a'; MAX_PENDING_BYTES - 7]);
+    // Four bytes over the cap lands on the `5` of `\x1b[38;5;196m`, so the retained front would be
+    // the tail of a `CSI` that never had one.
+    let kept = pending(&state, "t1");
+    assert_eq!(
+        kept.len(),
+        MAX_PENDING_BYTES - 7,
+        "the rest of the control sequence is dropped with its front"
+    );
+    assert_eq!(&kept[..4], b"aaaa", "the front starts after the terminator");
+}
+
+#[test]
+fn a_cap_trim_skips_the_rest_of_a_control_string() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", b"\x1b]0;window title\x07");
+    output(&mut state, "t1", &vec![b'a'; MAX_PENDING_BYTES - 13]);
+    // Four bytes over the cap lands on the payload of a `\x1b]` string, whose terminator is the
+    // `BEL` seventeen bytes in.
+    let kept = pending(&state, "t1");
+    assert_eq!(kept.len(), MAX_PENDING_BYTES - 13);
+    assert_eq!(&kept[..4], b"aaaa", "the whole string is dropped");
+}
+
+#[test]
+fn a_cap_trim_stops_looking_for_a_terminator_after_the_window() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", b"\x1b[38;");
+    output(&mut state, "t1", &vec![b'1'; MAX_PENDING_BYTES - 2]);
+    // Three bytes over the cap lands inside a `CSI` that no terminator closes: the trim keeps the
+    // character boundary only and lets the parser recover.
+    let kept = pending(&state, "t1");
+    assert_eq!(kept.len(), MAX_PENDING_BYTES, "the bounded scan gives up");
+    assert_eq!(&kept[..1], b"8", "the character boundary alone is kept");
+}
+
+#[test]
+fn a_buffer_at_the_cap_keeps_every_byte() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", "x\u{20ac}".as_bytes());
+    output(&mut state, "t1", &vec![b'a'; MAX_PENDING_BYTES - 4]);
+    let kept = pending(&state, "t1");
+    assert_eq!(
+        kept.len(),
+        MAX_PENDING_BYTES,
+        "a full buffer is not trimmed"
+    );
+    assert_eq!(&kept[..4], "x\u{20ac}".as_bytes());
+}
+
+#[test]
+fn a_buffer_over_the_cap_drops_only_the_oldest_bytes() {
+    let mut state = TerminalState::default();
+    attach(&mut state, "t1", Size::new(5, 20));
+    output(&mut state, "t1", b"0123456789");
+    output(&mut state, "t1", &vec![b'a'; MAX_PENDING_BYTES]);
+    let kept = pending(&state, "t1");
+    assert_eq!(kept.len(), MAX_PENDING_BYTES, "the cap still holds");
+    assert_eq!(&kept[..1], b"a", "the oldest bytes are the ones dropped");
+    assert_eq!(&kept[kept.len() - 1..], b"a", "the newest bytes are kept");
 }
 
 #[test]

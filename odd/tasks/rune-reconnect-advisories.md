@@ -92,7 +92,8 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         the ledger grammar only accepts `pending`, `in progress`, `done`, `blocked` or `dropped`
         (`references/ledger-format.md`, enforced by `scripts/ledger-check.mjs`), and a `done` task
         must carry its commit hash, which the parent supplies after the commit. The parenthetical
-        records the real state until then; T2 carried it until `d92fe342e`, T3 carries it now.
+        records the real state until then; T2 carried it until `d92fe342e`, T3 until `2a5e0b589`, T4
+        carries it now.
      3. S4's viewport assumption is verified, and the paths it cites move: the claim lives in
         `crates/paseo-daemon/src/terminal/session.rs`, not in
         `crates/paseo-ui/src/terminal/session.rs`, which does not exist (read only, no daemon edit).
@@ -109,6 +110,21 @@ S9. Deliberate divergences, filled with evidence as each unit lands (never silen
         `Connected` can land in the same `ui::app::poll` batch and the markers would then never
         reset. T3 adds no user-visible string: the re-subscribe and the re-attach reuse the
         existing surfaces and labels.
+     4. S4 leaves the exact trim rule to the unit that implements it; T4 chose the two-step rule it
+        states in the code (`crates/paseo-ui/src/terminal/state.rs:614-729`): 1. step past UTF-8
+        continuation bytes (`0b10xxxxxx`), so the new front is never a lone character fragment;
+        2. if the last `ESC` inside the 4 KiB window behind that front still opens a sequence at it,
+        skip forward to the byte after that sequence's terminator, so no front is the tail of a
+        `CSI`/`OSC`/`DCS`/`SOS`/`PM`/`APC`. The window is `ESCAPE_SCAN_WINDOW = 4 * 1024` (`:22`)
+        on each side; when neither step finds a safe point inside it, the front keeps the UTF-8
+        boundary alone and the parser recovers from the partial bytes exactly as it did before this
+        unit. Chosen over reaching into the parser, whose state is not exposed (the same assumption
+        S4 records), and over an unbounded rescan, which would let one trim cost the whole 8 MiB
+        buffer. The cap, the drop-from-the-front policy and the byte accounting of data under the
+        cap are unchanged (`trim_pending`, `:619-625`, moves only the front index) and are pinned by
+        `a_buffer_at_the_cap_keeps_every_byte`,
+        `a_buffer_over_the_cap_drops_only_the_oldest_bytes` and
+        `a_cap_trim_stops_looking_for_a_terminator_after_the_window`.
 
 S10. Closure: full verification, a probe against a real daemon, an independent read-only review of the complete diff, one bounded correction batch and one scoped recheck, then the closing Log entry and `docs: record ...` commit. Expected Risk: `none`, or item 3 (contracts others consume) only if a client-visible contract changes; the closing entry names which one and why.
 
@@ -120,10 +136,10 @@ T1. Pane state invalidation on connection loss and generation guards. S2, S3, S8
 T2. Shell re-issue of the explorer, file, git and diff requests after `Connected`, without duplicates. S3, S8. Route: delegated (gentle-ai-worker). Status: done (`d92fe342e`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`.
 
-T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
+T3. Terminal directory and active-terminal re-attach, with the screen replaced by the replay. S3, S4, S8. Route: delegated (gentle-ai-worker). Status: done (`2a5e0b589`).
     Files: `crates/paseo-ui/src/ui/shell.rs`, `crates/paseo-ui/src/ui/tests.rs`, `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`, `crates/paseo-ui/src/state.rs`, `crates/paseo-ui/src/state/tests.rs`.
 
-T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: pending.
+T4. Pending cap trims at a UTF-8 and escape-sequence boundary. S4. Route: delegated (gentle-ai-worker). Status: in progress (in review, uncommitted).
     Files: `crates/paseo-ui/src/terminal/state.rs`, `crates/paseo-ui/src/terminal/state/tests.rs`.
 
 T5. Explorer refresh and diff close affordances. S5. Route: delegated (gentle-ai-worker). Status: pending.
@@ -331,3 +347,37 @@ L6 (T3 delivered, uncommitted at the time of writing; the parent supplies the ha
       while `replaying` still wait for `ReplayStep::End`, so a boundary-aware trim must not change
       either invariant; its tests can reuse `attach`/`text` from `terminal/state/tests.rs` and need
       no shell fixture.
+
+L7 (T4 delivered, uncommitted at the time of writing; the parent supplies the hash after the commit):
+    - Tests first, in `crates/paseo-ui/src/terminal/state/tests.rs`, all on `TerminalEvent::Output`
+      against the public `TerminalSession::pending` field: `a_cap_trim_keeps_the_front_on_a_character_boundary`
+      (`:557`), `a_cap_trim_skips_the_rest_of_a_control_sequence` (`:574`),
+      `a_cap_trim_skips_the_rest_of_a_control_string` (`:591`),
+      `a_cap_trim_stops_looking_for_a_terminator_after_the_window` (`:604`), plus the two preserve
+      tests `a_buffer_at_the_cap_keeps_every_byte` (`:617`) and
+      `a_buffer_over_the_cap_drops_only_the_oldest_bytes` (`:632`).
+    - RED, observed before the implementation, `cargo test --lib --no-fail-fast terminal::state::tests`
+      exit 101 with 23 passed and 3 failed:
+      `a_cap_trim_keeps_the_front_on_a_character_boundary` panicked at `tests.rs:565` on
+      `assert_eq!(&kept[..1], b"a", "the front starts on a whole character, not on a continuation
+      byte")` with `left: [172], right: [97]`, i.e. the old trim left the euro sign's last
+      continuation byte at the front; `a_cap_trim_skips_the_rest_of_a_control_sequence` panicked at
+      `:582` with `left: 8388608, right: 8388601`, the old trim dropped only the four bytes of the
+      excess and kept `;5;196m`, the tail of a `CSI`; `a_cap_trim_skips_the_rest_of_a_control_string`
+      panicked at `:599` with `left: 8388608, right: 8388595`, the same fragment inside an `OSC`
+      string. The two preserve tests and the bounded-scan test passed on the old code, which is the
+      differential pin for the cap, the drop-from-the-front policy and the bounded fallback.
+    - GREEN, observed after the implementation: `cargo test --lib --no-fail-fast
+      terminal::state::tests` 26 passed, 0 failed; the whole crate `cargo test --no-fail-fast` 264
+      unit + 7 loopback + 1 e2e headless + 1 e2e panes + 1 e2e terminal = 274 passed, 0 failed
+      (baseline 268 plus the 6 new tests); `cargo clippy --all-targets` no code warning (only the
+      pre-existing manifest warning that `tests/e2e_headless.rs` is in two targets); `cargo fmt
+      --check` and `cargo build` exit 0.
+    - Delivered: `trim_pending` (`crates/paseo-ui/src/terminal/state.rs:619-625`) replaces the
+      inline drain in `on_output` (`:164`), `safe_front` (`:639-652`) applies the two-step rule,
+      `skip_continuation` (`:655-661`) moves past `0b10xxxxxx` bytes, and `scan_control` (`:682-729`)
+      with `enum Scan` (`:665-676`) is the bounded `ESC` state machine (`Escape`, `Control`, `Osc`,
+      `String`, `Ground`). `ESCAPE_SCAN_WINDOW = 4 * 1024` (`:22`) bounds both directions; the
+      decision and its alternatives are recorded in S9 item 4. The parser, the cap value and the
+      shell are untouched.
+    - Deviations: none beyond the design decision in S9 item 4; no new string and no dependency.
